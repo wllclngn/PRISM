@@ -1,0 +1,82 @@
+
+METRIC syn_latency_us
+  [cell=a]
+    1.8.0 vs 1.0.0 [N=3/3]: mean 130.667 (128..133) vs 102.667 (101..104) | cliff +1.00 (large) | mw p=0.100 | perm p=0.100 | power 3
+    1.8.0 vs 1.1.0 [N=3/3]: mean 130.667 (128..133) vs 98 (96..101) | cliff +1.00 (large) | mw p=0.100 | perm p=0.100 | power 2
+    1.8.0 vs 1.2.0 [N=3/3]: mean 130.667 (128..133) vs 99.6667 (95..104) | cliff +1.00 (large) | mw p=0.100 | perm p=0.100 | power 3
+    1.8.0 vs 1.3.0 [N=3/3]: mean 130.667 (128..133) vs 98.3333 (95..104) | cliff +1.00 (large) | mw p=0.100 | perm p=0.100 | power 3
+    1.8.0 vs 1.4.0 [N=3/3]: mean 130.667 (128..133) vs 97.3333 (96..100) | cliff +1.00 (large) | mw p=0.077 | perm p=0.100 | power 3
+    1.8.0 vs 1.5.0 [N=3/3]: mean 130.667 (128..133) vs 98 (95..103) | cliff +1.00 (large) | mw p=0.100 | perm p=0.100 | power 3
+    1.8.0 vs 1.6.0 [N=3/3]: mean 130.667 (128..133) vs 128 (126..129) | cliff +0.56 (large) | mw p=0.376 | perm p=0.300 | power 9
+    1.8.0 vs 1.7.0 [N=3/3]: mean 130.667 (128..133) vs 128 (127..129) | cliff +0.67 (large) | mw p=0.268 | perm p=0.300 | power 8
+    1.8.0 vs 1.9.0 [N=3/3]: mean 130.667 (128..133) vs 131.333 (129..133) | cliff -0.22 (small) | mw p=0.825 | perm p=0.800 | power >20
+    1.8.0 vs 1.10.0 [N=3/3]: mean 130.667 (128..133) vs 129.333 (126..133) | cliff +0.22 (small) | mw p=0.825 | perm p=0.800 | power >20
+    1.8.0 vs 1.11.0 [N=3/3]: mean 130.667 (128..133) vs 131 (128..135) | cliff +0.00 (negligible) | mw p=1.000 | perm p=1.000 | power >20
+    MCB (higher=better): 1.0.0=not-best 1.1.0=not-best 1.2.0=not-best 1.3.0=not-best 1.4.0=not-best 1.5.0=not-best 1.6.0=not-best 1.7.0=not-best 1.8.0=tied 1.9.0=tied 1.10.0=tied 1.11.0=tied
+  [cell=b]
+    1.7.0 vs 1.0.0 [N=3/3]: mean 131 (127..134) vs 99.6667 (98..101) | cliff +1.00 (large) | mw p=0.100 | perm p=0.100 | power 3
+    1.7.0 vs 1.1.0 [N=3/3]: mean 131 (127..134) vs 100 (96..102) | cliff +1.00 (large) | mw p=0.077 | perm p=0.100 | power 3
+    1.7.0 vs 1.2.0 [N=3/3]: mean 131 (127..134) vs 103.667 (102..105) | cliff +1.00 (large) | mw p=0.100 | perm p=0.100 | power 3
+    1.7.0 vs 1.3.0 [N=3/3]: mean 131 (127..134) vs 99.6667 (97..103) | cliff +1.00 (large) | mw p=0.100 | perm p=0.100 | power 3
+    1.7.0 vs 1.4.0 [N=3/3]: mean 131 (127..134) vs 99.3333 (97..101) | cliff +1.00 (large) | mw p=0.100 | perm p=0.100 | power 3
+    1.7.0 vs 1.5.0 [N=3/3]: mean 131 (127..134) vs 98.3333 (95..101) | cliff +1.00 (large) | mw p=0.100 | perm p=0.100 | power 3
+    1.7.0 vs 1.6.0 [N=3/3]: mean 131 (127..134) vs 128.333 (126..131) | cliff +0.56 (large) | mw p=0.400 | perm p=0.400 | power 17
+    1.7.0 vs 1.8.0 [N=3/3]: mean 131 (127..134) vs 133 (130..135) | cliff -0.44 (medium) | mw p=0.507 | perm p=0.600 | power >20
+    1.7.0 vs 1.9.0 [N=3/3]: mean 131 (127..134) vs 130.333 (125..134) | cliff +0.11 (negligible) | mw p=1.000 | perm p=1.000 | power >20
+    1.7.0 vs 1.10.0 [N=3/3]: mean 131 (127..134) vs 128 (127..130) | cliff +0.56 (large) | mw p=0.354 | perm p=0.400 | power 12
+    1.7.0 vs 1.11.0 [N=3/3]: mean 131 (127..134) vs 132 (130..134) | cliff -0.11 (negligible) | mw p=1.000 | perm p=0.900 | power >20
+    MCB (higher=better): 1.0.0=not-best 1.1.0=not-best 1.2.0=not-best 1.3.0=not-best 1.4.0=not-best 1.5.0=not-best 1.6.0=not-best 1.7.0=tied 1.8.0=tied 1.9.0=tied 1.10.0=not-best 1.11.0=tied
+  [cell=c]
+    1.8.0 vs 1.0.0 [N=3/3]: mean 131.667 (130..134) vs 97.3333 (95..101) | cliff +1.00 (large) | mw p=0.100 | perm p=0.100 | power 3
+    1.8.0 vs 1.1.0 [N=3/3]: mean 131.667 (130..134) vs 103.667 (101..105) | cliff +1.00 (large) | mw p=0.077 | perm p=0.100 | power 2
+    1.8.0 vs 1.2.0 [N=3/3]: mean 131.667 (130..134) vs 98 (96..101) | cliff +1.00 (large) | mw p=0.100 | perm p=0.100 | power 2
+    1.8.0 vs 1.3.0 [N=3/3]: mean 131.667 (130..134) vs 100 (98..102) | cliff +1.00 (large) | mw p=0.100 | perm p=0.100 | power 2
+    1.8.0 vs 1.4.0 [N=3/3]: mean 131.667 (130..134) vs 102 (97..105) | cliff +1.00 (large) | mw p=0.100 | perm p=0.100 | power 3
+    1.8.0 vs 1.5.0 [N=3/3]: mean 131.667 (130..134) vs 98.3333 (95..101) | cliff +1.00 (large) | mw p=0.100 | perm p=0.100 | power 3
+    1.8.0 vs 1.6.0 [N=3/3]: mean 131.667 (130..134) vs 130 (130..130) | cliff +0.67 (large) | mw p=0.197 | perm p=0.400 | power 10
+    1.8.0 vs 1.7.0 [N=3/3]: mean 131.667 (130..134) vs 127.667 (125..132) | cliff +0.56 (large) | mw p=0.400 | perm p=0.300 | power 9
+    1.8.0 vs 1.9.0 [N=3/3]: mean 131.667 (130..134) vs 132.333 (130..134) | cliff -0.11 (negligible) | mw p=1.000 | perm p=1.000 | power >20
+    1.8.0 vs 1.10.0 [N=3/3]: mean 131.667 (130..134) vs 129 (125..133) | cliff +0.56 (large) | mw p=0.400 | perm p=0.400 | power 17
+    1.8.0 vs 1.11.0 [N=3/3]: mean 131.667 (130..134) vs 131 (127..134) | cliff +0.00 (negligible) | mw p=1.000 | perm p=1.000 | power >20
+    MCB (higher=better): 1.0.0=not-best 1.1.0=not-best 1.2.0=not-best 1.3.0=not-best 1.4.0=not-best 1.5.0=not-best 1.6.0=not-best 1.7.0=not-best 1.8.0=tied 1.9.0=tied 1.10.0=tied 1.11.0=tied
+  [cell=d]
+    1.0.0 vs 1.1.0 [N=3/3]: mean 101.667 (99..104) vs 102.333 (98..105) | cliff -0.22 (small) | mw p=0.825 | perm p=0.900 | power >20
+    1.0.0 vs 1.2.0 [N=3/3]: mean 101.667 (99..104) vs 100.333 (96..105) | cliff +0.11 (negligible) | mw p=1.000 | perm p=0.800 | power >20
+    1.0.0 vs 1.3.0 [N=3/3]: mean 101.667 (99..104) vs 100.667 (97..104) | cliff +0.22 (small) | mw p=0.825 | perm p=0.800 | power >20
+    1.0.0 vs 1.4.0 [N=3/3]: mean 101.667 (99..104) vs 96.6667 (95..99) | cliff +0.89 (large) | mw p=0.121 | perm p=0.200 | power 4
+    1.0.0 vs 1.5.0 [N=3/3]: mean 101.667 (99..104) vs 101.667 (96..105) | cliff -0.22 (small) | mw p=0.825 | perm p=1.000 | power >20
+    1.0.0 vs 1.6.0 [N=3/3]: mean 101.667 (99..104) vs 100.667 (98..104) | cliff +0.22 (small) | mw p=0.825 | perm p=0.800 | power >20
+    1.0.0 vs 1.7.0 [N=3/3]: mean 101.667 (99..104) vs 97 (95..101) | cliff +0.78 (large) | mw p=0.184 | perm p=0.200 | power 7
+    1.0.0 vs 1.8.0 [N=3/3]: mean 101.667 (99..104) vs 103.333 (102..105) | cliff -0.44 (medium) | mw p=0.507 | perm p=0.500 | power 18
+    1.0.0 vs 1.9.0 [N=3/3]: mean 101.667 (99..104) vs 100.667 (99..103) | cliff +0.22 (small) | mw p=0.825 | perm p=0.800 | power >20
+    1.0.0 vs 1.10.0 [N=3/3]: mean 101.667 (99..104) vs 100 (95..103) | cliff +0.22 (small) | mw p=0.825 | perm p=0.700 | power >20
+    1.0.0 vs 1.11.0 [N=3/3]: mean 101.667 (99..104) vs 100.333 (95..104) | cliff +0.11 (negligible) | mw p=1.000 | perm p=0.900 | power >20
+    MCB (higher=better): 1.0.0=tied 1.1.0=tied 1.2.0=tied 1.3.0=tied 1.4.0=not-best 1.5.0=tied 1.6.0=tied 1.7.0=not-best 1.8.0=tied 1.9.0=not-best 1.10.0=not-best 1.11.0=tied
+
+METRIC syn_rate_hz
+  [cell=a]
+    1.0.0 vs 1.1.0 [N=3/3]: mean 61 (60..62) vs 60.6667 (59..62) | cliff +0.11 (negligible) | mw p=1.000 | perm p=1.000 | power >20
+    1.0.0 vs 1.2.0 [N=3/3]: mean 61 (60..62) vs 61.3333 (61..62) | cliff -0.22 (small) | mw p=0.814 | perm p=1.000 | power >20
+    1.0.0 vs 1.3.0 [N=3/3]: mean 61 (60..62) vs 60 (59..61) | cliff +0.56 (large) | mw p=0.369 | perm p=0.500 | power 12
+    1.0.0 vs 1.4.0 [N=3/3]: mean 61 (60..62) vs 61.3333 (61..62) | cliff -0.22 (small) | mw p=0.814 | perm p=1.000 | power >20
+    1.0.0 vs 1.5.0 [N=3/3]: mean 61 (60..62) vs 60 (58..62) | cliff +0.33 (medium) | mw p=0.653 | perm p=0.700 | power >20
+    1.0.0 vs 1.6.0 [N=3/3]: mean 61 (60..62) vs 59.3333 (58..62) | cliff +0.44 (medium) | mw p=0.500 | perm p=0.400 | power 15
+    1.0.0 vs 1.7.0 [N=3/3]: mean 61 (60..62) vs 60.3333 (58..62) | cliff +0.11 (negligible) | mw p=1.000 | perm p=0.900 | power >20
+    1.0.0 vs 1.8.0 [N=3/3]: mean 61 (60..62) vs 60 (59..61) | cliff +0.56 (large) | mw p=0.369 | perm p=0.500 | power 12
+    1.0.0 vs 1.9.0 [N=3/3]: mean 61 (60..62) vs 48 (47..49) | cliff +1.00 (large) | mw p=0.100 | perm p=0.100 | power 2
+    1.0.0 vs 1.10.0 [N=3/3]: mean 61 (60..62) vs 47.3333 (47..48) | cliff +1.00 (large) | mw p=0.077 | perm p=0.100 | power 2
+    1.0.0 vs 1.11.0 [N=3/3]: mean 61 (60..62) vs 46.3333 (46..47) | cliff +1.00 (large) | mw p=0.077 | perm p=0.100 | power 2
+    MCB (higher=better): 1.0.0=tied 1.1.0=tied 1.2.0=tied 1.3.0=not-best 1.4.0=tied 1.5.0=tied 1.6.0=tied 1.7.0=tied 1.8.0=not-best 1.9.0=not-best 1.10.0=not-best 1.11.0=not-best
+  [cell=b]
+    1.2.0 vs 1.0.0 [N=3/3]: mean 60 (58..61) vs 59.3333 (58..61) | cliff +0.22 (small) | mw p=0.814 | perm p=1.000 | power >20
+    1.2.0 vs 1.1.0 [N=3/3]: mean 60 (58..61) vs 60 (59..61) | cliff +0.11 (negligible) | mw p=1.000 | perm p=1.000 | power >20
+    1.2.0 vs 1.3.0 [N=3/3]: mean 60 (58..61) vs 60.6667 (58..62) | cliff -0.44 (medium) | mw p=0.494 | perm p=0.600 | power >20
+    1.2.0 vs 1.4.0 [N=3/3]: mean 60 (58..61) vs 60.3333 (59..62) | cliff -0.11 (negligible) | mw p=1.000 | perm p=1.000 | power >20
+    1.2.0 vs 1.5.0 [N=3/3]: mean 60 (58..61) vs 60.6667 (58..62) | cliff -0.44 (medium) | mw p=0.494 | perm p=0.600 | power >20
+    1.2.0 vs 1.6.0 [N=3/3]: mean 60 (58..61) vs 58.6667 (58..59) | cliff +0.44 (medium) | mw p=0.494 | perm p=0.400 | power 13
+    1.2.0 vs 1.7.0 [N=3/3]: mean 60 (58..61) vs 59.3333 (59..60) | cliff +0.33 (medium) | mw p=0.653 | perm p=0.800 | power >20
+    1.2.0 vs 1.8.0 [N=3/3]: mean 60 (58..61) vs 61 (61..61) | cliff -0.33 (medium) | mw p=0.505 | perm p=1.000 | power 16
+    1.2.0 vs 1.9.0 [N=3/3]: mean 60 (58..61) vs 49 (47..50) | cliff +1.00 (large) | mw p=0.072 | perm p=0.100 | power 3
+    1.2.0 vs 1.10.0 [N=3/3]: mean 60 (58..61) vs 48 (47..49) | cliff +1.00 (large) | mw p=0.077 | perm p=0.100 | power 3
+    1.2.0 vs 1.11.0 [N=3/3]: mean 60 (58..61) vs 47.6667 (46..50) | cliff +1.00 (large) | mw p=0.077 | perm p=0.100 | power 3
+    MCB (higher=better): 1.0.0=not-best 1.1.0=not-best 1.2.0=tied 1.3.0=tied 1.4.0=tied 1.5.0=tied 1.6.0=not-best 1.7.0=not-best 1.8.0=tied 1.9.0=not-best 1.10.0=not-best 1.11.0=not-best

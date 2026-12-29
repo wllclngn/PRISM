@@ -1,0 +1,66 @@
+# SYS: A session of the box as its user uses it, under each arm of the field
+# at the box's width. The arm loads, settles 10s, the Python's settle for
+# the Adaptive Layer, and holds for --duration with no workload of PRISM's
+# own beside the user's. The scheduler's output is the session's record,
+# kept beside its scheduler and named with the load's pid in the --json
+# document, so a reader takes it with no glob. PROBED is the same session
+# with the probe the Python's --with-probe ran beside it, unpinned, waking
+# every 10ms to an absolute deadline.
+name = "sys"
+title = "SYS"
+iterations = 1
+widths = "max"
+settle = 10
+
+[[cell]]
+name = "session"
+title = "SESSION"
+needs = "duration"
+
+[[cell.phase]]
+name = "session"
+seconds = "{duration}"
+
+[[cell]]
+name = "probed"
+title = "PROBED SESSION"
+opt_in = true
+needs = "duration"
+
+[[cell.phase]]
+name = "session"
+seconds = "{duration}"
+proc = [{ run = ["probe", "probe"], stop = true, series = "latency" }]
+
+[[cell.reading]]
+name = "latency_p99_us"
+label = "P99"
+of = "latency"
+stat = "quantile"
+q = 0.99
+unit = "us"
+help = "the probe's wakeup lateness at p99 (us)"
+
+[[cell.reading]]
+name = "latency_median_us"
+label = "MEDIAN"
+of = "latency"
+stat = "quantile"
+q = 0.5
+unit = "us"
+help = "the probe's median wakeup lateness (us)"
+
+[[cell.reading]]
+name = "latency_worst_us"
+label = "WORST"
+of = "latency"
+stat = "max"
+unit = "us"
+help = "the probe's worst wakeup lateness (us)"
+
+[[cell.reading]]
+name = "samples"
+label = "SAMPLES"
+of = "latency"
+stat = "count"
+help = "the probe's wakes"

@@ -1,0 +1,11 @@
+
+TRAJECTORY syn_latency_us (12 version values, 4 cells)
+  jump 1.5.0 -> 1.6.0: p_dense=0.003 p_sparse=0.003, cells moved 3/4, median |delta| 1.00
+    top: [cell=a] delta -1.00
+    top: [cell=c] delta -1.00
+    top: [cell=b] delta -1.00
+
+TRAJECTORY syn_rate_hz (12 version values, 2 cells)
+  jump 1.8.0 -> 1.9.0: p_dense=0.007 p_sparse=0.007, cells moved 2/2, median |delta| 1.00
+    top: [cell=a] delta +1.00
+    top: [cell=b] delta +1.00

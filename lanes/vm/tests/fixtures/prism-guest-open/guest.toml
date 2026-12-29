@@ -1,0 +1,31 @@
+name = "prism-guest-open"
+
+[image]
+disk = "8G"
+packages = ["inetutils"]
+steps = [
+    "sudo blkid -L prism-kept >/dev/null || sudo mkfs.btrfs -q -L prism-kept /dev/vdb",
+    "sudo mkdir -p /kept && printf '%s\\n' 'LABEL=prism-kept /kept btrfs defaults,nofail 0 0' | sudo tee -a /etc/fstab >/dev/null",
+]
+rebooted = ["hostname >/dev/null", "findmnt -n /kept >/dev/null"]
+
+[machine]
+memory = "2G"
+cpus = 4
+sockets = 2
+cores = 2
+threads = 1
+qemu = ["-qmp", "unix:{run}/qmp.sock,server=on,wait=off"]
+
+[[disk]]
+name = "kept"
+size = "1G"
+keep = true
+
+[run]
+root = true
+network = true
+bound = 300
+env = { PRISM_GUEST_WORD = "set" }
+push = ["."]
+pull = ["/var/tmp/prism-guest-open"]

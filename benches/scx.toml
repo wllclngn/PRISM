@@ -1,0 +1,36 @@
+# SCX CI: What sched-ext/scx's CI asks of a scheduler (ci.yml's test-vm),
+# asked of every sched_ext arm of the field at each width of the sweep.
+# stress-ng's affinity churn starts and the scheduler loads under it, as
+# test-vm starts them; 45s from the scheduler's start, its load inside them as
+# CI's timeout counts them, PRISM stops it with SIGTERM. Its own exit status
+# is CI's grade: 0 holds, and any other, or a death by a signal, fails. A stop
+# PRISM's bound runs out on fails as PRISM's own, its exit unread, where CI
+# waits on the exit. stress-ng's exit is not CI's grade; an exit of its own
+# but 0 fails the load as stress-ng's, since the scheduler then held on a
+# box with no stress.
+#
+# Past CI, the scheduler's output (its stdout and stderr in the one file) is
+# scanned as the Python's functional leg scanned it, its head and tail are
+# kept in the report, and the kernel's log fails a load on a crash through
+# the hold and its stop. EEVDF loads nothing, so it is no arm here. Each
+# iteration is one CI run on a fresh load, and the bench runs no cell.
+name = "scx"
+title = "SCX CI"
+iterations = 1
+widths = "sweep"
+order = "rotate"
+settle = 0
+
+[arm]
+under = ["stress-ng", "-t", "31", "--aggressive", "-M", "-c", "{cpus}", "-f", "{cpus}", "--affinity", "1", "--affinity-delay", "1", "--affinity-pin"]
+hold = 45
+stop = "SIGTERM"
+bound = 30
+exit = [0]
+head = 40
+tail = 24
+
+[arm.scan]
+fail = ["BUG:", "WARNING:"]
+any_case = ["error", "stall", "timeout"]
+except = ["Speculative Return Stack Overflow", "RETBleed", "spectre", "retbleed", "mitigation"]

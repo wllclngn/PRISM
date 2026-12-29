@@ -1,0 +1,81 @@
+//! The guest's first process where it waits on a scheduler, driven as a
+//! program of the box's own: tests/init.c takes the process in whole but for
+//! the call that powers a guest off, and gives its functions a stand-in for a
+//! scheduler.
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use common::{fixture, printed, said};
+
+/// tests/init.c built as the box's own program, each warning an error.
+fn built(dir: &Path) -> PathBuf {
+    let to = dir.join("init");
+    let gcc = Command::new("gcc").args(["-O2", "-Wall", "-Wextra", "-Werror", "-pthread", "-o"]).arg(&to).arg("tests/init.c").output().expect("gcc runs");
+    assert!(gcc.status.success(), "gcc tests/init.c:\n{}", String::from_utf8_lossy(&gcc.stderr));
+    to
+}
+
+/// attach_hold_s stops the thread that loads a scheduler and no other of its
+/// program's, for its time, and then lets the load go on to its end.
+#[test]
+fn a_held_load_stands_still_while_every_other_thread_of_its_program_runs_on() {
+    let dir = fixture("init-held");
+    let init = built(&dir);
+    let object = dir.join("anon_inode:bpf-map");
+    let hold = |ms: &str, object: &str, dies: &str| {
+        let mut run = Command::new(&init);
+        run.args(["hold", ms, object, dies]);
+        printed(run)
+    };
+    let number = |out: &str, key: &str| said(out, key).parse::<i64>().unwrap_or_else(|_| panic!("{key} is a number in:\n{out}"));
+
+    // The time is the hold's, the first thread took no step in it and the
+    // other took its turns, one a ms where the box is idle.
+    let out = hold("600", object.to_str().unwrap(), "0");
+    assert!(number(&out, "HELD ") >= 600 && number(&out, "STOOD ") >= 550, "{out}");
+    assert!(number(&out, "TURNS ") >= 60, "{out}");
+    assert_eq!((said(&out, "END "), said(&out, "WHY ")), ("0", ""), "let go, it runs to its own end: {out}");
+
+    // A program that ends itself in the hold, as one with a watchdog of its
+    // own does, is waited for no longer and leaves the end it chose.
+    let out = hold("30000", object.to_str().unwrap(), "200");
+    assert!((200..30_000).contains(&number(&out, "HELD ")), "{out}");
+    assert_eq!(said(&out, "END "), "sig6", "{out}");
+
+    // One that never has a BPF object was never held, and is said so.
+    let out = hold("600", "-", "0");
+    assert_eq!((number(&out, "HELD "), said(&out, "WHY "), said(&out, "END ")), (-1, "its program had no BPF object", "3"), "{out}");
+}
+
+/// stall and sysrq hold by the kernel's own word for why it put a scheduler
+/// out, the last such line of its log.
+#[test]
+fn the_kernels_reason_is_read_off_the_last_line_that_puts_a_scheduler_out() {
+    let dir = fixture("init-reason");
+    let init = built(&dir);
+    let log = dir.join("kmsg.txt");
+    let reason = |text: &str| {
+        fs::write(&log, text).unwrap();
+        let mut run = Command::new(&init);
+        run.arg("reason").arg(&log);
+        said(&printed(run), "REASON ").to_string()
+    };
+    let enabled = "[    2.100000] sched_ext: BPF scheduler \"pandemonium\" enabled\n";
+    let ended = |why: &str| format!("[   14.200000] sched_ext: BPF scheduler \"pandemonium\" disabled ({why})\n");
+    let stalled = format!("{}[   14.200001] sched_ext: pandemonium: vmm-init[91] failed to run for 10.112s\n", ended("runnable task stall"));
+    assert_eq!(reason(&format!("{enabled}{stalled}")), "runnable task stall");
+    assert_eq!(reason(&format!("{enabled}{}", ended("disabled by sysrq-S"))), "disabled by sysrq-S");
+    // The last of several, a restart's own ending ahead of it.
+    assert_eq!(reason(&format!("{enabled}{}{enabled}{stalled}", ended("unregistered from user space"))), "runnable task stall");
+    // A scheduler that still runs has none, and a sub-scheduler's ending is
+    // not the scheduler's.
+    assert_eq!(reason(enabled), "");
+    assert_eq!(reason(&format!("{enabled}[    9.000000] sched_ext: BPF sub-scheduler \"inner\" disabled (runnable task stall)\n")), "");
+    // A line that ends the log without a break, and one cut ahead of its end.
+    assert_eq!(reason(ended("runnable task stall").trim_end()), "runnable task stall");
+    assert_eq!(reason("sched_ext: BPF scheduler \"pandemonium\" disabled (runnable ta\n"), "");
+}

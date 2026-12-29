@@ -1,0 +1,28 @@
+# PRISM's suite, which `prism suite run` runs from this folder. `prism suite --help` has every word of the file.
+project = "prism"
+
+[[step]]
+name = "lint"
+run = ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]
+limit = "15m"
+needs = { programs = ["cargo"] }
+box = "hold"
+
+[[step]]
+name = "tests"
+run = ["cargo", "test", "--workspace", "--no-fail-fast"]
+limit = "30m"
+needs = { programs = ["cargo", "gcc", "nm", "git", "bsdtar", "sublimation", "setarch", "script", "flock", "unshare"] }
+box = "hold"
+
+[[step]]
+name = "release"
+run = ["cargo", "build", "--release", "-p", "prism"]
+limit = "20m"
+needs = { programs = ["cargo"] }
+box = "hold"
+
+[[step]]
+name = "install"
+run = ["/usr/bin/python3", "-I", "tests/install_check.py"]
+limit = "1m"

@@ -1,0 +1,166 @@
+vm-matrix report for sched-ext/scx#3966
+title: scx_pandemonium: BPF verifier error on the bpf-next tree
+url: https://github.com/sched-ext/scx/issues/3966
+source: @DIR@/ticket.toml
+generated: 2026-12-22 03:04:05
+result: 1 MATCH, 1 MISMATCH, 1 INCOMPLETE, 1 NOT RUN of 4 cells
+
+MATRIX
+  kernel    scheduler  verdict     reps  reaped      veristat                                               attach  phases                                                                                                 detach  notes
+  bpf-next  baseline   MATCH       2/2   clean-exit  failure (pandemonium_enqueue, pandemonium_select_cpu)  fail    skip                                                                                                   skip
+  bpf-next  eevdf      NOT RUN     0/0   -           -                                                      -       -                                                                                                      -       1 run of another revision not counted, newest 20261220-090000Z-rep0: kernel sha 111111111111
+  stock     baseline   MISMATCH    1/2   clean-exit  success                                                ok      fail: strand=fail                                                                                      ok      phases: expected ok, got fail (strand=fail); splats: WARNING 2, lockdep 1
+  stock     eevdf      INCOMPLETE  0/1   stall       absent                                                 skip    fail: strand=absent, ioflood=absent, idleping=absent, lockblock=absent, affinity=absent, mixed=absent  absent  no @@END, stream ended mid-record; reaped stall; kernel panic on the console; splats: BUG 1, Oops 1, Kernel panic 1
+
+KERNELS
+  label     kind   release                  commit                     source                                                                     note
+  bpf-next  git    7.4.0-rc1-gd346f5906967  d346f5906967               https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf-next.git (master)  the failing tree
+  stock     image  7.3.9-arch1-1            image sha256 c6e0c01b48a5  tests/fixtures/vmlinuz, modules tests/fixtures
+  bpf-next: bzimage_sha256=abababababab cc=gcc compiler=gcc (GCC) 15.2.1 20260209 key=0123456789abcdef
+  stock: image_sha256=c6e0c01b48a5
+
+SCHEDULERS
+  label     kind   source                                  ops          args       note
+  baseline  cargo  /srv/personal@44e2d858abc3:PANDEMONIUM  pandemonium  --verbose  the tree before the fix
+  eevdf     none   kernel default                          any          -
+  baseline: binary_sha256=cdcdcdcdcdcd binary_size=5242880 key=89abcdef01234567 provenance=/srv/personal at 44e2d858abc3, PANDEMONIUM source=commit tree_unchanged=true
+  baseline: pinned src/bpf/main.bpf.c sha256 7bc2c7375985875e
+  eevdf: provenance=none: the kernel's own scheduler source=none
+
+CELL bpf-next x baseline
+  verdict: MATCH
+  run: 20261222-010230Z-rep1 (rep 1; batch of 2, 2/2 MATCH)
+  dir: @DIR@/.cache/prism/vm-matrix/tickets/sched-ext-scx-3966/runs/bpf-next__baseline/20261222-010230Z-rep1
+  reaped: clean-exit after 41.3 s
+  booted: 7.4.0-rc1-gd346f5906967, 2 cpus, btf yes, sched_ext yes, scratch ext4
+  kernel commit: d346f59069676eda84b3313cbd2c2ab21045d3ee
+  scheduler: binary=pandemonium binary_sha256=cdcdcdcdcdcd binary_size=5242880 commit=44e2d858abc3 key=89abcdef01234567 kind=cargo label=baseline ops=pandemonium package= path=PANDEMONIUM provenance=/srv/personal at 44e2d858abc3, PANDEMONIUM repo=/srv/personal source=commit tree_unchanged=true url=
+  expected against got
+    field       expected                                     got                                          result
+    veristat    failure                                      failure                                      ok
+    fail_progs  pandemonium_enqueue, pandemonium_select_cpu  pandemonium_enqueue, pandemonium_select_cpu  ok
+    error       The sequence of 8193 jumps is too complex    found in veristat-v.log                      ok
+    attach      fail                                         fail                                         ok
+  phases
+    phase      result  ms    detail
+    veristat   fail    412   2 of 3 programs failed
+    attach     fail    1503  the scheduler exited 1
+    strand     skip    -
+    ioflood    skip    -
+    idleping   skip    -
+    lockblock  skip    -
+    affinity   skip    -
+    mixed      skip    -
+    detach     skip    -
+  attach: state disabled, 1503 ms, scheduler exit 1
+  veristat: failure, rc 1, verbose rc 1
+    program                 verdict  insns   states  peak_states
+    pandemonium_select_cpu  failure  131072  8193    512
+    pandemonium_enqueue     failure  0       0       0
+    pandemonium_dispatch    success  4521    301     77
+  verifier errors
+    pandemonium_enqueue: no verifier log: the program failed before the kernel verified it
+    pandemonium_select_cpu: The sequence of 8193 jumps is too complex.
+    pandemonium_select_cpu: processed 131072 insns (limit 1000000) max_states_per_insn 12 total_states 8193 peak_states 512 mark_read 3
+  kernel signatures: none on the console or kmsg
+  sched_ext in kmsg (2 lines)
+    [    1.200000] sched_ext: BPF scheduler "pandemonium" enabled
+    [    2.500000] sched_ext: pandemonium: load failed
+  montauk: no capture: montauk did not run (no load phase ran)
+  other reps in the batch
+    run                    verdict  reaped      notes
+    20261222-010000Z-rep0  MATCH    clean-exit
+
+CELL bpf-next x eevdf
+  verdict: NOT RUN
+  no run of the current revision under @DIR@/.cache/prism/vm-matrix/tickets/sched-ext-scx-3966/runs
+  stale: 1 run of another revision not counted, newest 20261220-090000Z-rep0: kernel sha 111111111111
+  expected: nothing asserted
+
+CELL stock x baseline
+  verdict: MISMATCH
+  run: 20261222-020300Z-rep1 (rep 1; batch of 2, 1/2 MATCH; 2 earlier runs not counted)
+  dir: @DIR@/.cache/prism/vm-matrix/tickets/sched-ext-scx-3966/runs/stock__baseline/20261222-020300Z-rep1
+  reaped: clean-exit after 152.8 s
+  booted: 7.3.9-arch1-1, 2 cpus, btf yes, sched_ext yes, scratch ext4
+  modules: ext4 loaded, virtio_blk loaded, virtio_pci builtin
+  scheduler: binary=pandemonium binary_sha256=cdcdcdcdcdcd binary_size=5242880 commit=44e2d858abc3 key=89abcdef01234567 kind=cargo label=baseline ops=pandemonium package= path=PANDEMONIUM provenance=/srv/personal at 44e2d858abc3, PANDEMONIUM repo=/srv/personal source=commit tree_unchanged=true url=
+  expected against got
+    field     expected  got                 result
+    veristat  success   success             ok
+    attach    ok        ok                  ok
+    phases    ok        fail (strand=fail)  MISMATCH
+    detach    ok        ok                  ok
+  phases
+    phase      result  ms     detail
+    veristat   ok      388
+    attach     ok      312
+    strand     fail    20004  pand-strand-load exited 3
+    ioflood    ok      20004
+    idleping   ok      20004
+    lockblock  ok      20004
+    affinity   ok      20004
+    mixed      ok      20004
+    detach     ok      95
+  attach: state enabled, ops pandemonium, 312 ms, pid 214, scheduler exit 0
+  detach: state disabled, 95 ms
+  health after each load phase
+    phase      state    ops          alive
+    strand     enabled  pandemonium  1
+    ioflood    enabled  pandemonium  1
+    idleping   enabled  pandemonium  1
+    lockblock  enabled  pandemonium  1
+    affinity   enabled  pandemonium  1
+    mixed      enabled  pandemonium  1
+  veristat: success, rc 0, verbose rc 0
+    program                            verdict  insns  states  peak_states
+    main.bpf.o/pandemonium_select_cpu  success  9000   640     81
+    aux.bpf.o/pandemonium_exit         success  12     2       1
+  kernel signatures on the console or kmsg
+    signature  console  kmsg
+    WARNING    2        1
+    lockdep    1        1
+  sched_ext in kmsg (2 lines)
+    [    1.200000] sched_ext: BPF scheduler "pandemonium" enabled
+    [   70.100000] sched_ext: BPF scheduler "pandemonium" disabled (unregistered from user space)
+  montauk: 48211 events over 62.1 s; 99.95% of events kept, 12 dropped; offenders 1 high, 0 med, 1 low; first high: sched_latency task pand-strand-load wait_p99_ms=41.5
+    a lossy capture, 12 events dropped: A report below reads what it kept, and what one finds missing may have been dropped
+    report         class    verdict
+    summary        summary  48211 events over 62.1 s
+    sched_latency  sched    p99 4.1 ms
+    kick           -        none
+  truncated: kmsg.txt: tail of 231 bytes kept, original 5242880
+  other reps in the batch
+    run                    verdict  reaped      notes
+    20261222-020000Z-rep0  MATCH    clean-exit
+
+CELL stock x eevdf
+  verdict: INCOMPLETE
+  run: 20261222-030000Z-rep0 (rep 0; batch of 1, 0/1 MATCH)
+  dir: @DIR@/.cache/prism/vm-matrix/tickets/sched-ext-scx-3966/runs/stock__eevdf/20261222-030000Z-rep0
+  reaped: stall after 180.4 s
+  incomplete: no @@END, stream ended mid-record
+  incomplete: reaped stall
+  incomplete: kernel panic on the console
+  booted: 7.3.9-arch1-1, 2 cpus, btf ?, sched_ext ?, scratch ?
+  scheduler: kind=none label=eevdf ops= provenance=none: the kernel's own scheduler source=none
+  expected against got
+    nothing asserted for this cell
+  phases
+    phase      result  ms  detail
+    veristat   absent  -
+    attach     skip    -
+    strand     absent  -
+    ioflood    absent  -
+    idleping   absent  -
+    lockblock  absent  -
+    affinity   absent  -
+    mixed      absent  -
+    detach     absent  -
+  veristat: absent
+  kernel signatures on the console (no kmsg.txt arrived)
+    signature     console  kmsg
+    BUG           1        -
+    Oops          1        -
+    Kernel panic  1        -
+  montauk: no capture

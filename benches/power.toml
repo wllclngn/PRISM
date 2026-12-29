@@ -1,0 +1,192 @@
+# THE POWER BENCH: What a scheduler's placement costs in package energy, at
+# the box's width. Each timed run is recorded by montauk, scraping every
+# 250ms with its thermal collector sampling at the same rate: J_PKG is the
+# rise of its cumulative RAPL counter over the run, and PKG TEMP the run's
+# mean of the hottest CPU sensor. The box rests 30 seconds ahead of every run,
+# under the arm loaded and outside the recording, so each starts from the same
+# quiet and no reading holds the rest.
+#
+# The iterations rotate: Each is a pass over the field, each arm loaded once
+# in it and the order turned by one each pass, so no arm always runs on a box
+# the arm before it warmed. Each reading is the mean over the iterations with
+# its spread.
+
+name = "power"
+title = "POWER"
+iterations = 3
+widths = "max"
+order = "rotate"
+columns = "arms"
+
+# The paced cell's pool is the width less two and its jobs twice the pool,
+# as the media bench's.
+
+[[scaled]]
+name = "workers"
+per_cpu = 1
+plus = -2
+at_least = 2
+
+[[scaled]]
+name = "jobs"
+per_cpu = 2
+plus = -4
+at_least = 4
+
+[calibrate]
+run = ["game", "--calibrate"]
+gives = ["ipu"]
+drift = 0.05
+
+[[counter]]
+series = "energy"
+family = "montauk_package_energy_joules_total"
+
+[[counter]]
+series = "temp"
+family = "montauk_thermal_cpu_temperature_celsius"
+
+[[reading]]
+name = "wall_s"
+label = "WALL"
+of = "wall_s"
+stat = "sum"
+pool = "mean"
+unit = "s"
+digits = 2
+help = "the run's wall time, its process's start to its end (s)"
+
+[[reading]]
+name = "j_pkg"
+label = "J_PKG"
+of = "energy"
+stat = "sum"
+pool = "mean"
+unit = "J"
+digits = 2
+better = "lower"
+help = "package energy over the run, the rise of montauk's package energy counter (J)"
+
+[[reading]]
+name = "avg_w"
+label = "AVG W"
+of = "energy"
+stat = "sum"
+per = "wall_s"
+pool = "mean"
+unit = "W"
+digits = 2
+better = "lower"
+help = "package energy over the run's wall time (W)"
+
+[[reading]]
+name = "pkg_temp"
+label = "PKG TEMP"
+of = "temp"
+stat = "mean"
+pool = "mean"
+unit = "C"
+digits = 1
+help = "the hottest CPU sensor's mean over the run, montauk's thermal collector (C)"
+
+# IDLE FLOOR: Nothing but a 30-second sleep, where a restless scheduler keeps
+# cores out of their deepest idle state and the package draws more.
+
+[[cell]]
+name = "idle_floor"
+title = "IDLE FLOOR"
+rest = 30
+
+[[cell.phase]]
+name = "run"
+proc = [{ run = ["sleep", "30"], span = "wall_s", timeout = 60 }]
+
+# MESSAGING: The fork-thread bench's storm in threads, 24 groups of 20
+# senders each writing 6000 messages to every one of 20 receivers: 57,600,000
+# messages under a high-cadence wake load.
+
+[[cell]]
+name = "messaging"
+title = "MESSAGING"
+rest = 30
+
+[[cell.phase]]
+name = "run"
+proc = [{ run = ["work", "messaging", "--threads", "--groups", "24", "--loops", "6000"], span = "wall_s", timeout = 600 }]
+
+[[cell.reading]]
+name = "j_per_message"
+label = "J/MESSAGE"
+of = "energy"
+stat = "sum"
+scale = 1.736111111111111e-2
+pool = "mean"
+unit = "uJ"
+digits = 2
+better = "lower"
+help = "package energy per message of the storm's 57,600,000 (uJ)"
+
+# PACED: The media bench's paced game at 144 Hz for 30 seconds, its work per
+# frame calibrated on EEVDF before the first arm loads: Fixed work at a fixed
+# rate on a partly loaded box, where placement decides how many cores wake,
+# how deep idle goes and how high clocks run. Its warm-up is none, so every
+# frame the recording's energy holds is counted. A frame later than 110% of
+# its period is late, and a run under 300 frames, ten a second, fails.
+
+[[cell]]
+name = "paced"
+title = "PACED"
+rest = 30
+
+[[cell.phase]]
+name = "run"
+proc = [{ run = ["game", "--ipu", "{ipu}", "--duration", "30", "--warmup", "0", "--workers", "{workers}", "--jobs", "{jobs}", "--cap-hz", "144", "--out", "{series:frames}"], span = "wall_s", timeout = 90 }]
+
+[[cell.reading]]
+name = "frames"
+of = "frames"
+stat = "count"
+at_least = 300
+void = true
+pool = "mean"
+help = "frames presented, the first to the last"
+
+[[cell.reading]]
+name = "j_per_frame"
+label = "J/FRAME"
+of = "energy"
+stat = "sum"
+per = "frames"
+scale = 1000
+pool = "mean"
+unit = "mJ"
+digits = 2
+better = "lower"
+help = "package energy per frame presented (mJ)"
+
+[[cell.reading]]
+name = "late_pct"
+label = "LATE FRAMES"
+of = "frames"
+stat = "above"
+over = 7638888.889
+per = "frames"
+scale = 100
+pool = "mean"
+unit = "%"
+digits = 2
+better = "lower"
+help = "share of frames later than 110% of the 144 Hz period"
+
+[[cell.reading]]
+name = "low1"
+label = "1% LOW FPS (p99)"
+of = "frames"
+stat = "quantile"
+q = 0.99
+invert = true
+scale = 1e9
+pool = "mean"
+digits = 1
+better = "higher"
+help = "the p99 frame time as frames a second"

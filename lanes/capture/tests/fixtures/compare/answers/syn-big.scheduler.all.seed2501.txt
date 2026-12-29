@@ -1,0 +1,8 @@
+
+METRIC syn_wait_us
+  [cell=heavy commit=unknown version=unknown]
+    eevdf vs other (bpf) [N=12/12]: mean 97.25 (92..105) vs 102.667 (95..110) | cliff -0.60 (large) | mw p=0.014 | perm p=0.010 | power 13
+    MCB (lower=better): eevdf=best other (bpf)=not-best
+  [cell=light commit=unknown version=unknown]
+    eevdf vs other (bpf) [N=12/12]: mean 100.417 (93..109) vs 104.167 (95..113) | cliff -0.38 (medium) | mw p=0.124 | perm p=0.110 | power >20
+    MCB (lower=better): eevdf=tied other (bpf)=tied

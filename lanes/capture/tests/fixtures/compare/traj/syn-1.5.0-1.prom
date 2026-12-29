@@ -1,0 +1,8 @@
+# TYPE syn_latency_us gauge
+syn_latency_us{cell="a",version="1.5.0"} 103
+syn_latency_us{cell="b",version="1.5.0"} 95
+syn_latency_us{cell="c",version="1.5.0"} 95
+syn_latency_us{cell="d",version="1.5.0"} 96
+# TYPE syn_rate_hz gauge
+syn_rate_hz{cell="a",version="1.5.0"} 62
+syn_rate_hz{cell="b",version="1.5.0"} 62

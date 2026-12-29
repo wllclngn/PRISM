@@ -1,0 +1,120 @@
+# WORKLOAD: An operator's command under each arm of the field at the box's
+# width, each iteration a fresh load of every arm with the order turned by
+# one. The command runs through sh as the invoking user, never as root, and
+# its exit status and wall seconds are its readings, so a test that passes
+# under one build and fails under another is a number like any other. Its
+# stdout and stderr are kept with the iteration in one file, in the order
+# written. It leads a process group of its own, and what is left of the group
+# is stopped when it ends, at --duration's cap or by itself: A process it
+# spawned and left behind would run on under the next arm. The cap stops it
+# with SIGTERM and reads -15. A command sh finds no program for is refused
+# before the first load, so 127 is always the command's own.
+#
+# THE RECORDED DRAW: One more run of the command under a montauk recording,
+# ahead of the timed runs, its own tree traced and its affinity its own, with
+# montauk pinned to the width's last CPU: Unpinned, montauk is placed by the
+# arm under test, beside the command it measures, and a saturating load
+# starves it of the time to keep up. The capture carries the per-switch
+# stream, without which a sched_ext arm's thread ledger cannot split a
+# thread's time, and the queue each wake went to, which parts a wake that cut
+# from one that waited its turn. The draw's own exit status and seconds print
+# beside its wake to run, read from montauk's query face, and the capture's
+# completeness, so two arms' wake to run compares only at like completeness,
+# and montauk's thread ledger of the command prints whole. A capture changes
+# the timing of what it records, so the draw's seconds are not a timed run's;
+# where the timed runs failed and the draw did not, the report says the
+# capture holds no failing run.
+name = "workload"
+title = "WORKLOAD"
+iterations = 1
+widths = "max"
+order = "rotate"
+settle = 2
+
+[[cell]]
+name = "command"
+title = "COMMAND"
+needs = "cmd"
+
+[cell.trace]
+pattern = "{program:cmd}"
+sched_detail = true
+probes = ["dsq"]
+pinned = true
+
+[[cell.phase]]
+name = "command"
+proc = [{ run = ["sh", "-c", "{cmd}"], as_user = true, span = "seconds", status = "exit_status", output = true, timeout = "{duration}", signal = "SIGTERM" }]
+
+[[cell.reading]]
+name = "exit_status"
+label = "EXIT"
+of = "exit_status"
+stat = "max"
+help = "the command's highest exit status, a signal that ended it negated"
+
+[[cell.reading]]
+name = "runs"
+of = "exit_status"
+stat = "count"
+help = "the command's runs"
+
+[[cell.reading]]
+name = "passed"
+label = "PASSED"
+of = "exit_status"
+stat = "equal"
+over = 0
+out_of = "runs"
+help = "the command's runs that exited 0"
+
+[[cell.reading]]
+name = "seconds"
+label = "SECONDS"
+of = "seconds"
+stat = "mean"
+unit = "s"
+digits = 3
+help = "the command's wall seconds"
+
+[[draw_reading]]
+name = "waits"
+label = "WAITS"
+query = ["--select", "sched.wake2run", "--value", "runtime_ns"]
+stat = "n"
+help = "waits to run of the command's tree the capture timed, a wake's or a requeue's"
+
+[[draw_reading]]
+name = "wake2run_p50_ns"
+label = "WAKE2RUN P50"
+query = ["--select", "sched.wake2run", "--value", "runtime_ns"]
+stat = "p50"
+unit = "ns"
+help = "the command's tree's wake-to-run wait, p50 (ns)"
+
+[[draw_reading]]
+name = "wake2run_p99_ns"
+label = "WAKE2RUN P99"
+query = ["--select", "sched.wake2run", "--value", "runtime_ns"]
+stat = "p99"
+unit = "ns"
+help = "the command's tree's wake-to-run wait, p99 (ns)"
+
+[[draw_reading]]
+name = "wake2run_max_ns"
+label = "WAKE2RUN WORST"
+query = ["--select", "sched.wake2run", "--value", "runtime_ns"]
+stat = "max"
+unit = "ns"
+help = "the command's tree's wake-to-run wait, worst (ns)"
+
+[[draw_reading]]
+name = "completeness"
+label = "CAPTURE COMPLETENESS"
+capture = "capture_completeness"
+digits = 3
+help = "share of the offered events the capture kept"
+
+[[draw_report]]
+label = "THREAD LEDGER"
+report = "thread-ledger"

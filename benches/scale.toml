@@ -1,0 +1,915 @@
+# THE SCALE BENCH: Throughput and latency at each width, every cell's
+# iterations under one load of each arm. A cell saturates the width with one
+# stress worker pinned to each CPU, then measures through the probe, the
+# frame loop, the IPC pairs or the launcher. Every latency is microseconds.
+#
+# A cell with a [cell.trace] takes a recorded draw unless --no-trace: One more run
+# ahead of its timed ones under a montauk recording. A probe cell's load runs
+# on every CPU of the width but the last and montauk alone on that one, so
+# the recording keeps up with a load that saturates every CPU it has.
+#
+# The processes a cell launches as applications, the burst's storm, the
+# long-runners and the frame loops, each run --startup 0.014 first: 14ms of CPU
+# time, the start of the Python harness's python3 -c children, ahead of the
+# clock they are timed on.
+
+name = "scale"
+title = "SCALE"
+iterations = 1
+widths = "sweep"
+settle = 5
+hist_edges = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000,
+              20000, 50000, 100000, 200000, 500000, 1000000]
+
+# LATENCY: The unpinned probe's wake lateness under full load, after a
+# warmup the scheduler classifies the load in.
+
+[[cell]]
+name = "latency"
+title = "LATENCY"
+background = [{ run = ["probe", "stress-worker", "--cpu", "{cpu}"], each_cpu = true }]
+
+[cell.trace]
+pattern = "prism-,{scheduler}"
+classes = "sched,fork,exec,exit,comm"
+sched_detail = true
+probes = ["storm", "dsq"]
+drain = true
+pid = "latency"
+
+[[cell.phase]]
+name = "warmup"
+seconds = 3
+proc = [{ run = ["probe", "probe"], stop = true }]
+
+[[cell.phase]]
+name = "measure"
+seconds = 15
+proc = [{ run = ["probe", "probe"], stop = true, series = "latency" }]
+
+[[cell.reading]]
+name = "samples"
+label = "SAMPLES"
+of = "latency"
+stat = "count"
+help = "latency samples collected"
+
+[[cell.reading]]
+name = "latency_median_us"
+label = "MEDIAN"
+of = "latency"
+stat = "quantile"
+q = 0.5
+unit = "us"
+better = "lower"
+help = "median wake latency (us)"
+
+[[cell.reading]]
+name = "latency_p99_us"
+label = "P99"
+of = "latency"
+stat = "quantile"
+q = 0.99
+unit = "us"
+better = "lower"
+help = "p99 wake latency (us)"
+
+[[cell.reading]]
+name = "latency_worst_us"
+label = "WORST"
+of = "latency"
+stat = "max"
+unit = "us"
+better = "lower"
+help = "worst wake latency (us)"
+
+[[cell.reading]]
+name = "latency"
+of = "latency"
+stat = "hist"
+help = "wake latency distribution (us)"
+
+# COMPILE: The command --cmd gives, timed as the invoking user, after the one
+# --clean-cmd gives. One clean and build that nothing times goes ahead of the
+# pass's first, so the first timed build reads the caches every later one
+# reads.
+
+[[cell]]
+name = "compile"
+title = "COMPILE"
+needs = "cmd"
+primed = true
+
+[[cell.phase]]
+name = "clean"
+needs = "clean_cmd"
+proc = [{ run = ["sh", "-c", "{clean_cmd}"], as_user = true }]
+
+[[cell.phase]]
+name = "build"
+proc = [{ run = ["sh", "-c", "{cmd}"], as_user = true, span = "wall_s" }]
+
+[[cell.reading]]
+name = "mean_s"
+label = "MEAN"
+of = "wall_s"
+stat = "mean"
+unit = "s"
+digits = 2
+better = "lower"
+help = "wall-clock workload time, mean (s)"
+
+[[cell.reading]]
+name = "stdev_s"
+label = "STDEV"
+of = "wall_s"
+stat = "stdev"
+unit = "s"
+digits = 2
+help = "wall-clock workload time, standard deviation (s)"
+
+# BURST: A storm of short CPU-bound processes, four a CPU and at least eight,
+# fired under full load: Latency before it, through it and after it.
+
+[[cell]]
+name = "burst"
+title = "BURST"
+background = [{ run = ["probe", "stress-worker", "--cpu", "{cpu}"], each_cpu = true }]
+
+[[cell.phase]]
+name = "warmup"
+seconds = 2
+proc = [{ run = ["probe", "probe"], stop = true }]
+
+[[cell.phase]]
+name = "baseline"
+seconds = 5
+proc = [{ run = ["probe", "probe"], stop = true, series = "baseline" }]
+
+[[cell.phase]]
+name = "burst"
+seconds = 10.5
+proc = [
+  { run = ["probe", "probe"], stop = true, series = "burst" },
+  { run = ["work", "burn", "--startup", "0.014", "--seconds", "0.5"], copies = { per_cpu = 4, at_least = 8 }, at = 0.5, timeout = 10, span = "burst_s" },
+]
+
+[[cell.phase]]
+name = "recovery"
+seconds = 5
+proc = [{ run = ["probe", "probe"], stop = true, series = "recovery" }]
+
+[[cell.reading]]
+name = "baseline_p99_us"
+label = "BASE P99"
+of = "baseline"
+stat = "quantile"
+q = 0.99
+unit = "us"
+better = "lower"
+help = "p99 wake latency before the burst (us)"
+
+[[cell.reading]]
+name = "latency_p99_us"
+label = "BURST P99"
+of = "burst"
+stat = "quantile"
+q = 0.99
+unit = "us"
+better = "lower"
+help = "p99 wake latency through the burst (us)"
+
+[[cell.reading]]
+name = "latency_worst_us"
+label = "WORST"
+of = "burst"
+stat = "max"
+unit = "us"
+better = "lower"
+help = "worst wake latency through the burst (us)"
+
+[[cell.reading]]
+name = "recovery_p99_us"
+label = "RECV P99"
+of = "recovery"
+stat = "quantile"
+q = 0.99
+unit = "us"
+better = "lower"
+help = "p99 wake latency after the burst (us)"
+
+[[cell.reading]]
+name = "samples"
+label = "SAMPLES"
+of = "burst"
+stat = "count"
+help = "latency samples collected through the burst"
+
+[[cell.reading]]
+name = "duration_s"
+label = "DURATION"
+of = "burst_s"
+stat = "mean"
+unit = "s"
+digits = 1
+better = "lower"
+help = "seconds from the burst's first start to its last exit"
+
+[[cell.reading]]
+name = "baseline"
+of = "baseline"
+stat = "hist"
+help = "wake latency distribution before the burst (us)"
+
+[[cell.reading]]
+name = "latency"
+of = "burst"
+stat = "hist"
+help = "wake latency distribution through the burst (us)"
+
+# LONGRUN: Long-running CPU-bound processes, one for every two CPUs and at
+# least four, for 20 seconds under full load: The probe's latency beside them
+# and the work each got done, where a starved one reads near zero.
+
+[[cell]]
+name = "longrun"
+title = "LONG-RUN"
+background = [{ run = ["probe", "stress-worker", "--cpu", "{cpu}"], each_cpu = true }]
+
+[cell.trace]
+pattern = "prism-,{scheduler}"
+classes = "sched,fork,exec,exit,comm"
+sched_detail = true
+probes = ["storm", "dsq"]
+drain = true
+pid = "latency"
+
+[[cell.phase]]
+name = "warmup"
+seconds = 2
+proc = [{ run = ["probe", "probe"], stop = true }]
+
+[[cell.phase]]
+name = "run"
+proc = [
+  { run = ["probe", "probe"], stop = true, series = "latency" },
+  { run = ["work", "burn", "--startup", "0.014", "--seconds", "20", "--count"], copies = { per_cpu = 0.5, at_least = 4 }, timeout = 30, series = "work" },
+]
+
+[[cell.reading]]
+name = "latency_p99_us"
+label = "LAT P99"
+of = "latency"
+stat = "quantile"
+q = 0.99
+unit = "us"
+better = "lower"
+help = "p99 wake latency beside the long-runners (us)"
+
+[[cell.reading]]
+name = "latency_worst_us"
+label = "WORST"
+of = "latency"
+stat = "max"
+unit = "us"
+better = "lower"
+help = "worst wake latency beside the long-runners (us)"
+
+[[cell.reading]]
+name = "work_total"
+label = "WORK TOT"
+of = "work"
+stat = "sum"
+pool = "mean"
+better = "higher"
+help = "work units the long-runners did together"
+
+[[cell.reading]]
+name = "work_min"
+label = "WORK MIN"
+of = "work"
+stat = "min"
+better = "higher"
+help = "work units of the long-runner that did least (a starved one reads near zero)"
+
+[[cell.reading]]
+name = "work_max"
+label = "WORK MAX"
+of = "work"
+stat = "max"
+help = "work units of the long-runner that did most"
+
+[[cell.reading]]
+name = "latency"
+of = "latency"
+stat = "hist"
+help = "wake latency distribution beside the long-runners (us)"
+
+# MIXED: The long-runners for 30 seconds, and five seconds in the burst fired
+# among them.
+
+[[cell]]
+name = "mixed"
+title = "MIXED"
+background = [{ run = ["probe", "stress-worker", "--cpu", "{cpu}"], each_cpu = true }]
+
+[cell.trace]
+pattern = "prism-,{scheduler}"
+classes = "sched,fork,exec,exit,comm"
+sched_detail = true
+probes = ["storm", "dsq"]
+drain = true
+pid = "latency"
+
+[[cell.phase]]
+name = "warmup"
+seconds = 2
+proc = [{ run = ["probe", "probe"], stop = true }]
+
+[[cell.phase]]
+name = "run"
+proc = [
+  { run = ["probe", "probe"], stop = true, series = "latency" },
+  { run = ["work", "burn", "--startup", "0.014", "--seconds", "30", "--count"], copies = { per_cpu = 0.5, at_least = 4 }, timeout = 40, series = "work" },
+  { run = ["work", "burn", "--startup", "0.014", "--seconds", "0.5"], copies = { per_cpu = 4, at_least = 8 }, at = 5, timeout = 10, span = "burst_s" },
+]
+
+[[cell.reading]]
+name = "latency_p99_us"
+label = "LAT P99"
+of = "latency"
+stat = "quantile"
+q = 0.99
+unit = "us"
+better = "lower"
+help = "p99 wake latency through the mixed load (us)"
+
+[[cell.reading]]
+name = "latency_worst_us"
+label = "WORST"
+of = "latency"
+stat = "max"
+unit = "us"
+better = "lower"
+help = "worst wake latency through the mixed load (us)"
+
+[[cell.reading]]
+name = "work_total"
+label = "WORK TOT"
+of = "work"
+stat = "sum"
+pool = "mean"
+better = "higher"
+help = "work units the long-runners did together"
+
+[[cell.reading]]
+name = "work_min"
+label = "WORK MIN"
+of = "work"
+stat = "min"
+better = "higher"
+help = "work units of the long-runner that did least"
+
+[[cell.reading]]
+name = "work_max"
+label = "WORK MAX"
+of = "work"
+stat = "max"
+help = "work units of the long-runner that did most"
+
+[[cell.reading]]
+name = "burst_duration_s"
+label = "BURST"
+of = "burst_s"
+stat = "mean"
+unit = "s"
+digits = 1
+better = "lower"
+help = "seconds from the burst's first start to its last exit"
+
+[[cell.reading]]
+name = "latency"
+of = "latency"
+stat = "hist"
+help = "wake latency distribution through the mixed load (us)"
+
+# DEADLINE: Frame loops at 60 fps, one a CPU and at most four, each frame 50
+# work units, under full load: A frame later than 500us is a miss.
+
+[[cell]]
+name = "deadline"
+title = "DEADLINE"
+background = [{ run = ["probe", "stress-worker", "--cpu", "{cpu}"], each_cpu = true }]
+
+[[cell.phase]]
+name = "warmup"
+proc = [{ run = ["work", "frames", "--startup", "0.014", "--fps", "60", "--seconds", "3", "--units", "50"], copies = { per_cpu = 1, at_most = 4 }, timeout = 13 }]
+
+[[cell.phase]]
+name = "measure"
+proc = [{ run = ["work", "frames", "--startup", "0.014", "--fps", "60", "--seconds", "15", "--units", "50"], copies = { per_cpu = 1, at_most = 4 }, timeout = 25, series = "jitter" }]
+
+[[cell.reading]]
+name = "total_frames"
+label = "FRAMES"
+of = "jitter"
+stat = "count"
+help = "frames measured"
+
+[[cell.reading]]
+name = "missed_frames"
+label = "MISSED"
+of = "jitter"
+stat = "above"
+over = 500
+better = "lower"
+help = "frames later than 500us"
+
+[[cell.reading]]
+name = "miss_ratio"
+label = "MISS RATIO"
+of = "jitter"
+stat = "share_above"
+over = 500
+digits = 4
+better = "lower"
+help = "share of frames later than 500us"
+
+[[cell.reading]]
+name = "jitter_median_us"
+label = "MEDIAN"
+of = "jitter"
+stat = "quantile"
+q = 0.5
+unit = "us"
+better = "lower"
+help = "median frame lateness (us)"
+
+[[cell.reading]]
+name = "jitter_p99_us"
+label = "P99"
+of = "jitter"
+stat = "quantile"
+q = 0.99
+unit = "us"
+better = "lower"
+help = "p99 frame lateness (us)"
+
+[[cell.reading]]
+name = "jitter_worst_us"
+label = "WORST"
+of = "jitter"
+stat = "max"
+unit = "us"
+better = "lower"
+help = "worst frame lateness (us)"
+
+[[cell.reading]]
+name = "jitter"
+of = "jitter"
+stat = "hist"
+help = "frame lateness distribution (us)"
+
+# IPC: One pair a primitive passing a token 20000 round trips, then one
+# parent waking a child a CPU 5000 rounds, each alone under full load. Its
+# draw records the IPC processes alone, and its per-process readings are
+# every task of the pairs, each named for its primitive (prism-ipc-pipe,
+# -sock, -evfd and -sem, and the fan-out's -fan), so a query of the draw
+# tells each pair apart. Its draw keeps montauk off the load's CPUs, as a
+# probe cell's does, so a 2-CPU load is the 3-CPU width's draw.
+
+[[cell]]
+name = "ipc"
+title = "IPC"
+background = [{ run = ["probe", "stress-worker", "--cpu", "{cpu}"], each_cpu = true }]
+
+[cell.trace]
+pattern = "prism-ipc"
+sched_detail = true
+drain = true
+comm = "prism-ipc"
+
+[[cell.phase]]
+name = "warmup"
+seconds = 2
+
+[[cell.phase]]
+name = "pipe"
+proc = [{ run = ["work", "ipc", "--primitive", "pipe", "--rounds", "20000"], timeout = 180, series = "pipe" }]
+
+[[cell.phase]]
+name = "socket"
+proc = [{ run = ["work", "ipc", "--primitive", "socket", "--rounds", "20000"], timeout = 180, series = "socket" }]
+
+[[cell.phase]]
+name = "eventfd"
+proc = [{ run = ["work", "ipc", "--primitive", "eventfd", "--rounds", "20000"], timeout = 180, series = "eventfd" }]
+
+[[cell.phase]]
+name = "sem"
+proc = [{ run = ["work", "ipc", "--primitive", "sem", "--rounds", "20000"], timeout = 180, series = "sem" }]
+
+[[cell.phase]]
+name = "fanout"
+proc = [{ run = ["work", "fanout", "--children", "{cpus}", "--rounds", "5000"], timeout = 180, series = "fanout" }]
+
+[[cell.reading]]
+name = "pipe_p50_us"
+label = "PIPE P50"
+of = "pipe"
+stat = "quantile"
+q = 0.5
+unit = "us"
+better = "lower"
+help = "median pipe round trip (us)"
+
+[[cell.reading]]
+name = "pipe_p99_us"
+label = "PIPE P99"
+of = "pipe"
+stat = "quantile"
+q = 0.99
+unit = "us"
+better = "lower"
+help = "p99 pipe round trip (us)"
+
+[[cell.reading]]
+name = "pipe_p999_us"
+of = "pipe"
+stat = "quantile"
+q = 0.999
+unit = "us"
+better = "lower"
+help = "p99.9 pipe round trip (us)"
+
+[[cell.reading]]
+name = "pipe_worst_us"
+of = "pipe"
+stat = "max"
+unit = "us"
+better = "lower"
+help = "worst pipe round trip (us)"
+
+[[cell.reading]]
+name = "socket_p50_us"
+of = "socket"
+stat = "quantile"
+q = 0.5
+unit = "us"
+better = "lower"
+help = "median socket round trip (us)"
+
+[[cell.reading]]
+name = "socket_p99_us"
+label = "SOCKET P99"
+of = "socket"
+stat = "quantile"
+q = 0.99
+unit = "us"
+better = "lower"
+help = "p99 socket round trip (us)"
+
+[[cell.reading]]
+name = "socket_p999_us"
+of = "socket"
+stat = "quantile"
+q = 0.999
+unit = "us"
+better = "lower"
+help = "p99.9 socket round trip (us)"
+
+[[cell.reading]]
+name = "socket_worst_us"
+of = "socket"
+stat = "max"
+unit = "us"
+better = "lower"
+help = "worst socket round trip (us)"
+
+[[cell.reading]]
+name = "eventfd_p50_us"
+of = "eventfd"
+stat = "quantile"
+q = 0.5
+unit = "us"
+better = "lower"
+help = "median eventfd round trip (us)"
+
+[[cell.reading]]
+name = "eventfd_p99_us"
+label = "EVENTFD P99"
+of = "eventfd"
+stat = "quantile"
+q = 0.99
+unit = "us"
+better = "lower"
+help = "p99 eventfd round trip (us)"
+
+[[cell.reading]]
+name = "eventfd_p999_us"
+of = "eventfd"
+stat = "quantile"
+q = 0.999
+unit = "us"
+better = "lower"
+help = "p99.9 eventfd round trip (us)"
+
+[[cell.reading]]
+name = "eventfd_worst_us"
+of = "eventfd"
+stat = "max"
+unit = "us"
+better = "lower"
+help = "worst eventfd round trip (us)"
+
+[[cell.reading]]
+name = "sem_p50_us"
+of = "sem"
+stat = "quantile"
+q = 0.5
+unit = "us"
+better = "lower"
+help = "median semaphore round trip (us)"
+
+[[cell.reading]]
+name = "sem_p99_us"
+label = "SEM P99"
+of = "sem"
+stat = "quantile"
+q = 0.99
+unit = "us"
+better = "lower"
+help = "p99 semaphore round trip (us)"
+
+[[cell.reading]]
+name = "sem_p999_us"
+of = "sem"
+stat = "quantile"
+q = 0.999
+unit = "us"
+better = "lower"
+help = "p99.9 semaphore round trip (us)"
+
+[[cell.reading]]
+name = "sem_worst_us"
+of = "sem"
+stat = "max"
+unit = "us"
+better = "lower"
+help = "worst semaphore round trip (us)"
+
+[[cell.reading]]
+name = "fanout_p50_us"
+of = "fanout"
+stat = "quantile"
+q = 0.5
+unit = "us"
+better = "lower"
+help = "median fan-out round (us)"
+
+[[cell.reading]]
+name = "fanout_p99_us"
+label = "FANOUT P99"
+of = "fanout"
+stat = "quantile"
+q = 0.99
+unit = "us"
+better = "lower"
+help = "p99 fan-out round (us)"
+
+[[cell.reading]]
+name = "fanout_p999_us"
+of = "fanout"
+stat = "quantile"
+q = 0.999
+unit = "us"
+better = "lower"
+help = "p99.9 fan-out round (us)"
+
+[[cell.reading]]
+name = "fanout_worst_us"
+of = "fanout"
+stat = "max"
+unit = "us"
+better = "lower"
+help = "worst fan-out round (us)"
+
+# LAUNCH: /usr/bin/true spawned and waited for 100 times in a row under full
+# load, after three seconds of the same.
+
+[[cell]]
+name = "launch"
+title = "LAUNCH"
+background = [{ run = ["probe", "stress-worker", "--cpu", "{cpu}"], each_cpu = true }]
+
+[cell.trace]
+pattern = "prism-,{scheduler}"
+classes = "sched,fork,exec,exit,comm"
+sched_detail = true
+
+[[cell.phase]]
+name = "warmup"
+proc = [{ run = ["work", "launch", "--seconds", "3", "--", "/usr/bin/true"], timeout = 30 }]
+
+[[cell.phase]]
+name = "measure"
+proc = [{ run = ["work", "launch", "--count", "100", "--", "/usr/bin/true"], timeout = 120, series = "launch" }]
+
+[[cell.reading]]
+name = "launches"
+label = "LAUNCHES"
+of = "launch"
+stat = "count"
+help = "launches timed"
+
+[[cell.reading]]
+name = "launch_mean_us"
+label = "MEAN"
+of = "launch"
+stat = "mean"
+unit = "us"
+better = "lower"
+help = "mean launch, spawn to exit (us)"
+
+[[cell.reading]]
+name = "launch_median_us"
+label = "MEDIAN"
+of = "launch"
+stat = "quantile"
+q = 0.5
+unit = "us"
+better = "lower"
+help = "median launch, spawn to exit (us)"
+
+[[cell.reading]]
+name = "launch_p99_us"
+label = "P99"
+of = "launch"
+stat = "quantile"
+q = 0.99
+unit = "us"
+better = "lower"
+help = "p99 launch, spawn to exit (us)"
+
+[[cell.reading]]
+name = "launch_worst_us"
+label = "WORST"
+of = "launch"
+stat = "max"
+unit = "us"
+better = "lower"
+help = "worst launch, spawn to exit (us)"
+
+[[cell.reading]]
+name = "launch"
+of = "launch"
+stat = "hist"
+help = "launch distribution, spawn to exit (us)"
+
+# THE RECORDED DRAWS: What montauk reads of each draw's capture. The wake to
+# run and the stalled wakes are the measured tasks', the probe's own process
+# or the IPC pairs' tasks; the migrations are every traced process's.
+# WAKE2RUN is montauk's, from sched_waking to the switch-in, a remote wake's
+# IPI in it. WAKEUP TO RUN is each sched_wakeup closed at the task's next
+# run, the query that leaves out a preempted task requeued with no wakeup.
+# The stalled wakes' verdict names what held them, the three causes montauk
+# ranks first beside it.
+
+[[draw_reading]]
+name = "wake2run_p50_us"
+label = "WAKE2RUN P50"
+report = "sched"
+gauge = "montauk_analysis_wake2run_us"
+labels = 'quantile="0.5"'
+per_pid = true
+unit = "us"
+digits = 1
+help = "the measured tasks' median wake to run (us)"
+
+[[draw_reading]]
+name = "wake2run_p99_us"
+label = "WAKE2RUN P99"
+report = "sched"
+gauge = "montauk_analysis_wake2run_us"
+labels = 'quantile="0.99"'
+per_pid = true
+unit = "us"
+help = "the measured tasks' p99 wake to run (us)"
+
+[[draw_reading]]
+name = "wake2run_p999_us"
+label = "WAKE2RUN P99.9"
+report = "sched"
+gauge = "montauk_analysis_wake2run_us"
+labels = 'quantile="0.999"'
+per_pid = true
+unit = "us"
+help = "the measured tasks' p99.9 wake to run (us)"
+
+[[draw_reading]]
+name = "wakeups"
+label = "WAKEUPS"
+query = ["--select", "sched.wakeup", "--by", "pid", "--pair", "wake2run"]
+stat = "n"
+per_pid = true
+help = "the measured tasks' wakeups closed at their next run"
+
+[[draw_reading]]
+name = "wakeup_p50_us"
+label = "WAKEUP TO RUN P50"
+query = ["--select", "sched.wakeup", "--by", "pid", "--pair", "wake2run"]
+stat = "p50"
+scale = 0.001
+per_pid = true
+unit = "us"
+digits = 1
+help = "the measured tasks' median wakeup to their next run (us)"
+
+[[draw_reading]]
+name = "wakeup_p99_us"
+label = "WAKEUP TO RUN P99"
+query = ["--select", "sched.wakeup", "--by", "pid", "--pair", "wake2run"]
+stat = "p99"
+scale = 0.001
+per_pid = true
+unit = "us"
+help = "the measured tasks' p99 wakeup to their next run (us)"
+
+[[draw_reading]]
+name = "tickfloor_pct"
+label = "TICK-FLOOR WAKES"
+report = "sched"
+gauge = "montauk_analysis_wake2run_tickfloor_pct"
+per_pid = true
+unit = "%"
+digits = 2
+help = "share of the measured tasks' wakes that waited a tick or more"
+
+[[draw_reading]]
+name = "preempt_starved_pct"
+label = "PREEMPT-STARVED"
+report = "dispatch-stall"
+gauge = "montauk_analysis_dispatch_preempt_pct"
+per_pid = true
+unit = "%"
+help = "share of the measured tasks' stalled wakes no preemption reached"
+
+[[draw_reading]]
+name = "order_starved_pct"
+label = "ORDER-STARVED"
+report = "dispatch-stall"
+gauge = "montauk_analysis_dispatch_order_pct"
+per_pid = true
+unit = "%"
+help = "share of the measured tasks' stalled wakes passed over in dispatch order"
+
+[[draw_reading]]
+name = "passover_p99"
+label = "PASS-OVERS P99"
+report = "dispatch-stall"
+gauge = "montauk_analysis_dispatch_passover_p99"
+per_pid = true
+help = "p99 dispatches that passed over a stalled wake of the measured tasks"
+
+[[draw_reading]]
+name = "dark_pct"
+label = "DARK"
+report = "dispatch-stall"
+gauge = "montauk_analysis_dispatch_dark_pct"
+per_pid = true
+unit = "%"
+help = "share of the measured tasks' stalled wakes that waited on a dark CPU"
+
+[[draw_reading]]
+name = "migration_rate_hz"
+label = "MIGRATIONS/S"
+report = "locality"
+gauge = "montauk_analysis_locality_migration_rate_hz"
+help = "migrations a second, every traced process"
+
+[[draw_reading]]
+name = "local_pct"
+label = "CACHE-LOCAL MOVES"
+report = "locality"
+gauge = "montauk_analysis_locality_local_pct"
+unit = "%"
+digits = 1
+help = "share of migrations that stayed in their L2 or L3, every traced process"
+
+[[draw_reading]]
+name = "completeness"
+label = "CAPTURE COMPLETENESS"
+capture = "capture_completeness"
+digits = 3
+help = "share of the offered events the capture kept"
+
+[[draw_verdict]]
+label = "dispatch-stall, measured tasks"
+report = "dispatch-stall"
+per_pid = true
+offenders = 3
+
+[[draw_verdict]]
+label = "locality, traced"
+report = "locality"
+

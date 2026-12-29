@@ -1,0 +1,181 @@
+# THE FORK-THREAD BENCH: Rusty Russell's hackbench as perf bench sched
+# messaging runs it, work's messaging mode: 24 groups of 20 senders and 20
+# receivers, 960 workers passing 100-byte messages over a socketpair a
+# receiver, in threads sharing one address space and in processes, the fork
+# arm. It runs at the box's width. A pass loads each arm once and runs every
+# cell under it, the arms' order turned each pass, so two builds of one
+# scheduler interleave as an A/B needs them to.
+#
+# A timed run is 6000 loops under a montauk metrics recording with the
+# system-wide PMU open: Its cycles, instructions, cache misses, CPU migrations
+# and context switches are each counter's rise over the run, every task on the
+# box counted, the scheduler's own process and montauk among them. Each
+# reading is the median of the iterations'.
+#
+# A cell's draw is a 1500-loop storm on every CPU but the last and montauk
+# alone on that one: The storm's wake to run and its cross-domain share from
+# montauk's sched report, beside how much of the offered stream the capture
+# kept, then montauk's locality report, the storm's migrations by the cache
+# tier they crossed and its migration rate.
+
+name = "fork_thread"
+title = "FORK-THREAD"
+iterations = 1
+widths = "max"
+order = "rotate"
+columns = "arms"
+
+[[counter]]
+series = "cycles"
+family = "montauk_pmu_cycles_total"
+
+[[counter]]
+series = "instructions"
+family = "montauk_pmu_instructions_total"
+
+[[counter]]
+series = "cache_misses"
+family = "montauk_pmu_cache_misses_total"
+
+[[counter]]
+series = "migrations"
+family = "montauk_pmu_cpu_migrations_total"
+
+[[counter]]
+series = "switches"
+family = "montauk_pmu_context_switches_total"
+
+[[reading]]
+name = "seconds"
+label = "TIME"
+of = "elapsed"
+stat = "quantile"
+q = 0.5
+scale = 1e-6
+unit = "s"
+digits = 3
+better = "lower"
+help = "the storm's wall time, from the wake that starts every worker to the last one reaped (s)"
+
+[[reading]]
+name = "cycles"
+label = "CYCLES"
+of = "cycles"
+stat = "quantile"
+q = 0.5
+better = "lower"
+help = "CPU cycles over the run, montauk's system-wide PMU"
+
+[[reading]]
+name = "instructions"
+label = "INSTRUCTIONS"
+of = "instructions"
+stat = "quantile"
+q = 0.5
+help = "instructions retired over the run, montauk's system-wide PMU"
+
+[[reading]]
+name = "ipc"
+label = "IPC"
+of = "instructions"
+stat = "quantile"
+q = 0.5
+per = "cycles"
+digits = 3
+better = "higher"
+help = "instructions per cycle over the run, montauk's system-wide PMU"
+
+[[reading]]
+name = "cache_misses"
+label = "CACHE MISSES"
+of = "cache_misses"
+stat = "quantile"
+q = 0.5
+better = "lower"
+help = "last-level cache misses over the run, montauk's system-wide PMU"
+
+[[reading]]
+name = "cpu_migrations"
+label = "CPU MIGRATIONS"
+of = "migrations"
+stat = "quantile"
+q = 0.5
+better = "lower"
+help = "CPU migrations over the run, montauk's system-wide PMU"
+
+[[reading]]
+name = "context_switches"
+label = "CONTEXT SWITCHES"
+of = "switches"
+stat = "quantile"
+q = 0.5
+better = "lower"
+help = "context switches over the run, montauk's system-wide PMU"
+
+# THREAD: The storm in threads of one process, one address space, where a
+# scheduler's placement pays for what the workers share.
+
+[[cell]]
+name = "thread_g24"
+title = "THREAD G24"
+
+[cell.trace]
+pattern = "prism-"
+classes = "sched,fork,exec,exit,comm"
+sched_detail = true
+probes = ["dsq"]
+drain = true
+
+[[cell.phase]]
+name = "run"
+proc = [{ run = ["work", "messaging", "--threads", "--groups", "24", "--loops", "6000"], draw = ["work", "messaging", "--threads", "--groups", "24", "--loops", "1500"], timeout = 600, series = "elapsed" }]
+
+# PROC: The storm in processes, each its own address space: The fork arm,
+# where a scatter costs no shared working set.
+
+[[cell]]
+name = "proc_g24"
+title = "PROC G24"
+
+[cell.trace]
+pattern = "prism-"
+classes = "sched,fork,exec,exit,comm"
+sched_detail = true
+probes = ["dsq"]
+drain = true
+
+[[cell.phase]]
+name = "run"
+proc = [{ run = ["work", "messaging", "--groups", "24", "--loops", "6000"], draw = ["work", "messaging", "--groups", "24", "--loops", "1500"], timeout = 600, series = "elapsed" }]
+
+# THE RECORDED DRAWS: What montauk reads of each draw's capture, every traced
+# process's.
+
+[[draw_reading]]
+name = "wake2run_p99_us"
+label = "WAKE2RUN P99"
+report = "sched"
+gauge = "montauk_analysis_wake2run_us"
+labels = 'quantile="0.99"'
+unit = "us"
+help = "the storm's p99 wake to run (us)"
+
+[[draw_reading]]
+name = "cross_domain_pct"
+label = "CROSS-DOMAIN"
+report = "sched"
+gauge = "montauk_analysis_wake2run_crossdomain_pct"
+unit = "%"
+digits = 1
+help = "share of the storm's wakes that ran on a cross-domain CPU"
+
+[[draw_reading]]
+name = "completeness"
+label = "CAPTURE COMPLETENESS"
+capture = "capture_completeness"
+digits = 3
+help = "share of the offered events the capture kept"
+
+[[draw_report]]
+label = "LOCALITY"
+report = "locality"

@@ -1,0 +1,22 @@
+[package]
+name = "prism"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+prism-core = { path = "../core" }
+prism-arms = { path = "../lanes/arms" }
+prism-bench = { path = "../lanes/bench" }
+prism-capture = { path = "../lanes/capture" }
+prism-host = { path = "../lanes/host" }
+prism-records = { path = "../lanes/records" }
+prism-sched = { path = "../lanes/sched" }
+prism-suite = { path = "../lanes/suite" }
+prism-vm = { path = "../lanes/vm" }
+prism-work = { path = "../lanes/work" }
+
+[lints]
+workspace = true

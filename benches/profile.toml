@@ -1,0 +1,331 @@
+# THE END-USER PROFILE: The short pass a user runs when the box stutters or
+# lags under load, every arm of the field and EEVDF beside them, and its
+# report the one file they send. Seven cells, each its recorded draw alone at
+# the box's width: The fork-thread storm in threads and in processes, the IPC
+# pairs under full load, pcpu's burst, contention's sojourn pressure, the cold
+# wake and the cpu_release storm, each the draw its own bench records.
+#
+# Each draw's load runs on every CPU of the width but the last, montauk alone
+# on that one. Every read of a draw names each process by montauk's hash of
+# its name, as montauk's --redact does, and the report names no process PRISM
+# reads itself, so the file holds no name of the user's. Each draw ends on
+# montauk's digest of its recording, which names a scheduler that left during
+# it: A draw whose run failed prints its digest too.
+#
+# The storm runs under EEVDF as under each arm: EEVDF's wake to run under the
+# same flood is the reference, and its storm and kick readings reading none
+# is what EEVDF does. The cold wake and the storm run under the powersave
+# governor, each CPU's own put back after.
+
+name = "profile"
+title = "END-USER PROFILE"
+iterations = 1
+widths = "max"
+redact = true
+# On a box without montauk, or with one behind its repo, the pass offers to
+# install it first, and asks up front whether it goes once the report is
+# written.
+install_montauk = true
+
+# FORK-THREAD: The messaging storm at 24 groups and 1500 loops, in threads of
+# one process and in processes, as fork-thread's draws run it.
+
+[[cell]]
+name = "thread_g24"
+title = "FORK-THREAD THREADS G24"
+draw_only = true
+
+[cell.trace]
+pattern = "prism-"
+classes = "sched,fork,exec,exit,comm"
+sched_detail = true
+probes = ["dsq"]
+drain = true
+
+[[cell.phase]]
+name = "run"
+proc = [{ run = ["work", "messaging", "--threads", "--groups", "24", "--loops", "1500"], timeout = 600 }]
+
+[[cell]]
+name = "proc_g24"
+title = "FORK-THREAD PROCESSES G24"
+draw_only = true
+
+[cell.trace]
+pattern = "prism-"
+classes = "sched,fork,exec,exit,comm"
+sched_detail = true
+probes = ["dsq"]
+drain = true
+
+[[cell.phase]]
+name = "run"
+proc = [{ run = ["work", "messaging", "--groups", "24", "--loops", "1500"], timeout = 600 }]
+
+# IPC: One pair a primitive passing a token 20000 round trips, then one
+# parent waking a child a CPU 5000 rounds, beside a stress worker on every
+# CPU, as scale's ipc cell runs them.
+
+[[cell]]
+name = "ipc"
+title = "IPC"
+draw_only = true
+background = [{ run = ["probe", "stress-worker", "--cpu", "{cpu}"], each_cpu = true }]
+
+[cell.trace]
+pattern = "prism-ipc"
+sched_detail = true
+drain = true
+comm = "prism-ipc"
+
+[[cell.phase]]
+name = "warmup"
+seconds = 2
+
+[[cell.phase]]
+name = "pipe"
+proc = [{ run = ["work", "ipc", "--primitive", "pipe", "--rounds", "20000"], timeout = 180 }]
+
+[[cell.phase]]
+name = "socket"
+proc = [{ run = ["work", "ipc", "--primitive", "socket", "--rounds", "20000"], timeout = 180 }]
+
+[[cell.phase]]
+name = "eventfd"
+proc = [{ run = ["work", "ipc", "--primitive", "eventfd", "--rounds", "20000"], timeout = 180 }]
+
+[[cell.phase]]
+name = "sem"
+proc = [{ run = ["work", "ipc", "--primitive", "sem", "--rounds", "20000"], timeout = 180 }]
+
+[[cell.phase]]
+name = "fanout"
+proc = [{ run = ["work", "fanout", "--children", "{cpus}", "--rounds", "5000"], timeout = 180 }]
+
+# BURST: The probe before, through and after a storm of 0.5s tasks, twenty a
+# CPU and at least a hundred, fired under full load, as pcpu's burst runs
+# it: Whether a task queued for one CPU is left there.
+
+[[cell]]
+name = "burst"
+title = "BURST"
+draw_only = true
+background = [{ run = ["probe", "stress-worker", "--cpu", "{cpu}"], each_cpu = true }]
+
+[cell.trace]
+pattern = "prism-,{scheduler}"
+sched_detail = true
+drain = true
+
+[[cell.phase]]
+name = "warmup"
+seconds = 3
+proc = [{ run = ["probe", "probe"], stop = true }]
+
+[[cell.phase]]
+name = "baseline"
+seconds = 5
+proc = [{ run = ["probe", "probe"], stop = true }]
+
+[[cell.phase]]
+name = "burst"
+seconds = 15.5
+proc = [
+  { run = ["probe", "probe"], stop = true },
+  { run = ["work", "burn", "--startup", "0.014", "--seconds", "0.5", "--late"], copies = { per_cpu = 20, at_least = 100 }, at = 0.5, timeout = 60 },
+]
+
+[[cell.phase]]
+name = "recovery"
+seconds = 5
+proc = [{ run = ["probe", "probe"], stop = true }]
+
+# SOJOURN PRESSURE: Four 10-second batch tasks a CPU, the probe beside them
+# from five seconds in, the probe alone traced, as contention's sojourn
+# pressure runs it.
+
+[[cell]]
+name = "sojourn_pressure"
+title = "SOJOURN PRESSURE"
+draw_only = true
+
+[cell.trace]
+pattern = "prism-probe"
+sched_detail = true
+drain = true
+
+[[cell.phase]]
+name = "flood"
+proc = [
+  { run = ["work", "burn", "--startup", "0.014", "--seconds", "10", "--count"], copies = { per_cpu = 4 }, timeout = 20 },
+  { run = ["probe", "probe", "--interval-us", "1000"], at = 5, stop = true },
+]
+
+# COLD WAKE: CPU 1 let go cold between bursts for 60 seconds, as coldwake's
+# COLD runs it, the kick probes armed.
+
+[[cell]]
+name = "cold_wake"
+title = "COLD WAKE"
+draw_only = true
+governor = "powersave"
+
+[cell.trace]
+pattern = "prism-"
+sched_detail = true
+probes = ["storm"]
+drain = true
+
+[[cell.phase]]
+name = "cycle"
+proc = [{ run = ["load", "cold", "--core", "1", "--dwell-ms", "2000", "--sizes", "100000,500000,1000000,4000000,16000000,50000000", "--mem-sizes", "32768,262144,2097152,8388608,33554432,134217728", "--seconds", "60"], timeout = 90 }]
+
+# STORM: The cpu_release flood for 30 seconds, a SCHED_FIFO thread on every
+# CPU of the load waking each 100us beside four busy threads a CPU, the kick
+# probes armed: Each wake takes its CPU from sched_ext, which hands what was
+# queued there back to the scheduler.
+
+[[cell]]
+name = "storm"
+title = "STORM"
+draw_only = true
+governor = "powersave"
+
+[cell.trace]
+pattern = "prism-"
+probes = ["storm"]
+drain = true
+
+[[cell.phase]]
+name = "flood"
+proc = [{ run = ["load", "storm", "--seconds", "30", "--busy-per-cpu", "4", "--sleep-us", "100", "--spin-us", "10"], timeout = 60 }]
+
+# THE RECORDED DRAWS: What montauk reads of each capture, every traced
+# task's. A reading a capture does not carry reads nothing, and a row no arm
+# read is left out of the table.
+
+[[draw_reading]]
+name = "wake2run_p99_us"
+label = "WAKE2RUN P99"
+report = "sched"
+gauge = "montauk_analysis_wake2run_us"
+labels = 'quantile="0.99"'
+unit = "us"
+help = "the traced tasks' p99 wake to run (us)"
+
+[[draw_reading]]
+name = "wake2run_worst_us"
+label = "WAKE2RUN WORST"
+report = "sched"
+gauge = "montauk_analysis_wake2run_us"
+labels = 'quantile="worst"'
+unit = "us"
+help = "the traced tasks' longest wake to run (us)"
+
+[[draw_reading]]
+name = "cross_domain_pct"
+label = "CROSS-DOMAIN"
+report = "sched"
+gauge = "montauk_analysis_wake2run_crossdomain_pct"
+unit = "%"
+digits = 1
+help = "share of the traced tasks' wakes that ran on a cross-domain CPU"
+
+[[draw_reading]]
+name = "tickfloor_pct"
+label = "TICK-FLOOR WAKES"
+report = "sched"
+gauge = "montauk_analysis_wake2run_tickfloor_pct"
+unit = "%"
+digits = 2
+help = "share of the traced tasks' wakes that waited a tick or more"
+
+[[draw_reading]]
+name = "dark_pct"
+label = "DARK"
+report = "dispatch-stall"
+gauge = "montauk_analysis_dispatch_dark_pct"
+unit = "%"
+help = "share of the traced tasks' stalled wakes that waited on a dark CPU"
+
+[[draw_reading]]
+name = "held_pct"
+label = "HELD"
+report = "dispatch-stall"
+gauge = "montauk_analysis_dispatch_held_pct"
+unit = "%"
+help = "share of the traced tasks' stalled wakes whose CPU a running task held"
+
+[[draw_reading]]
+name = "cold_p99_us"
+label = "COLD P99"
+report = "sched"
+gauge = "montauk_analysis_coldwake_wake2run_us"
+labels = 'quantile="0.99"'
+unit = "us"
+help = "the cold wakes' p99 wake to run (us)"
+
+[[draw_reading]]
+name = "storm_pct"
+label = "STORM"
+report = "storm"
+gauge = "montauk_analysis_storm_pct"
+unit = "%"
+digits = 1
+help = "share of the capture's intervals whose reenqueue rate reached montauk's storm threshold"
+
+[[draw_reading]]
+name = "reenq_peak_per_s"
+label = "REENQUEUES/S PEAK"
+report = "storm"
+gauge = "montauk_analysis_storm_reenq_per_s"
+labels = 'stat="peak"'
+help = "the most reenqueues a second over the capture's intervals"
+
+[[draw_reading]]
+name = "kick_unanswered_pct"
+label = "KICKS UNANSWERED"
+report = "kick-latency"
+gauge = "montauk_analysis_kick_unanswered_pct"
+unit = "%"
+digits = 2
+help = "share of the kicks montauk found unanswered"
+
+[[draw_reading]]
+name = "completeness"
+label = "CAPTURE COMPLETENESS"
+capture = "capture_completeness"
+digits = 3
+help = "share of the offered events the capture kept"
+
+[[draw_verdict]]
+label = "dispatch-stall"
+report = "dispatch-stall"
+offenders = 3
+
+# The storm and kick-latency reports read the storm probes, which the cold
+# wake and the storm alone arm: Under the other draws montauk's verdict would
+# be that it found none, where it measured none.
+[[draw_verdict]]
+label = "storm"
+report = "storm"
+probes = ["storm"]
+
+[[draw_verdict]]
+label = "kick-latency"
+report = "kick-latency"
+offenders = 3
+probes = ["storm"]
+
+[[draw_report]]
+label = "DIGEST"
+digest = true
+
+# THE COMPARISON: Each draw's p99 wake to run under EEVDF, the field's first
+# arm, against every other arm's, lower the better. What an arm stands at
+# against EEVDF is said only where the two captures kept a like share of their
+# events, and past that both readings stay with nothing between them.
+
+[comparison]
+reading = "wake2run_p99_us"
+completeness = "completeness"

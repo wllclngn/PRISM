@@ -1,0 +1,113 @@
+# ARM: What prism arm records under the scheduler the box runs as it stands.
+# Nothing is loaded and the unit that runs the box's scheduler stays up, which
+# no field of a bench does: The case is a program that misbehaves under the
+# scheduler loaded now. No prism bench names this file.
+#
+# COMMAND is prism arm --trace CMD: The command run once through sh as the
+# invoking user under a montauk recording, its own tree traced and its
+# affinity its own, with montauk pinned to the box's last CPU as workload's
+# draw has it. Its exit status and seconds print beside its wake to run and
+# the capture's completeness, and montauk's thread ledger of it prints whole.
+# --duration caps it, with SIGTERM.
+#
+# RUNNING is prism arm --attach NAME --duration SECS: Every process running
+# under a name that holds NAME, recorded for that long and left running. The
+# draw starts nothing, so its recording ends with its length and runs no
+# longer at rest.
+name = "arm"
+title = "ARM"
+iterations = 1
+widths = "max"
+settle = 0
+
+[[cell]]
+name = "command"
+title = "COMMAND"
+needs = "cmd"
+draw_only = true
+
+[cell.trace]
+pattern = "{program:cmd}"
+sched_detail = true
+probes = ["dsq"]
+pinned = true
+
+[[cell.phase]]
+name = "command"
+proc = [{ run = ["sh", "-c", "{cmd}"], as_user = true, span = "seconds", status = "exit_status", output = true, timeout = "{duration}", signal = "SIGTERM" }]
+
+[[cell.reading]]
+name = "exit_status"
+label = "EXIT"
+of = "exit_status"
+stat = "max"
+help = "the command's exit status, a signal that ended it negated"
+
+[[cell.reading]]
+name = "seconds"
+label = "SECONDS"
+of = "seconds"
+stat = "mean"
+unit = "s"
+digits = 3
+help = "the command's wall seconds under the recording"
+
+[[cell]]
+name = "running"
+title = "RUNNING"
+needs = "cmd"
+opt_in = true
+draw_only = true
+
+[cell.trace]
+pattern = "{program:cmd}"
+sched_detail = true
+probes = ["dsq"]
+pinned = true
+
+[[cell.phase]]
+name = "running"
+needs = "duration"
+seconds = "{duration}"
+
+[[draw_reading]]
+name = "waits"
+label = "WAITS"
+query = ["--select", "sched.wake2run", "--value", "runtime_ns"]
+stat = "n"
+help = "waits to run of the traced tree the capture timed, a wake's or a requeue's"
+
+[[draw_reading]]
+name = "wake2run_p50_ns"
+label = "WAKE2RUN P50"
+query = ["--select", "sched.wake2run", "--value", "runtime_ns"]
+stat = "p50"
+unit = "ns"
+help = "the traced tree's wake-to-run wait, p50 (ns)"
+
+[[draw_reading]]
+name = "wake2run_p99_ns"
+label = "WAKE2RUN P99"
+query = ["--select", "sched.wake2run", "--value", "runtime_ns"]
+stat = "p99"
+unit = "ns"
+help = "the traced tree's wake-to-run wait, p99 (ns)"
+
+[[draw_reading]]
+name = "wake2run_max_ns"
+label = "WAKE2RUN WORST"
+query = ["--select", "sched.wake2run", "--value", "runtime_ns"]
+stat = "max"
+unit = "ns"
+help = "the traced tree's wake-to-run wait, worst (ns)"
+
+[[draw_reading]]
+name = "completeness"
+label = "CAPTURE COMPLETENESS"
+capture = "capture_completeness"
+digits = 3
+help = "share of the offered events the capture kept"
+
+[[draw_report]]
+label = "THREAD LEDGER"
+report = "thread-ledger"

@@ -1,0 +1,514 @@
+# THE MEDIA BENCH: Frame pacing and audio under a synthetic game, at the
+# box's own width. framebench runs the task graph Igalia measured on Proton
+# games under sched_ext (LPC 2024, "Using sched_ext to improve frame rates on
+# the SteamDeck", and LPC 2025, "Steps Towards a Gaming-Optimized Scheduler"):
+# A main thread fanning jobs out to a worker pool and joining them by futex, a
+# render thread one frame behind it, a submit thread and a GPU thread chained
+# by futex_wait, a wineserver-style epoll hub every thread round-trips to over
+# pipes, a 1 kHz input timer and a SCHED_FIFO audio period. Its work is a
+# fixed instruction count, so every arm executes the identical frames and the
+# frame rate is the scheduler's result.
+#
+# The count is calibrated on EEVDF before the first arm loads, as {ipu}, and
+# again once the last is down: PRISM warns when the two stand over 5% apart.
+#
+# The iterations rotate: Each is a pass over the field, each arm loaded once
+# in it and the order turned by one each pass. An A/A run in a fixed order
+# measured two identical arms 3% apart at p=0.03, because the arm that always
+# ran first always ran faster; rotation puts every arm in every place alike. A
+# verdict needs --iterations 4 or more, since montauk's permutation test
+# cannot reach p < 0.05 with fewer runs an arm.
+#
+# A silent PipeWire stream plays for the whole run, pw-cat as the invoking
+# user at 48 kHz and a 1,024-frame period. Each timed run is recorded by
+# montauk, and AUDIO MISSED is PipeWire's own count of the cycles the stream,
+# and the driver clocking it, did not finish in over that recording, which
+# spans the run's warm-up where the frame rows start after it. Without a
+# PipeWire session, pw-cat or a montauk that reads PipeWire, the runs carry
+# frames alone and the report says why. AUDIO LATE is another thing: The
+# lateness of framebench's own SCHED_FIFO timer thread.
+#
+# The readings follow the gaming convention: Average FPS is throughput and
+# the 1% low is p99 latency, read both ways in use, the p99 frame time as FPS
+# and the mean of the slowest 1% of frames as FPS. A stutter is CapFrameX's, a
+# frame over 2.5x the moving average of the 20 before it. A job's wake is
+# schbench's, release to the first instruction on the worker. A run under 150
+# frames, ten a second, fails.
+
+name = "media"
+title = "MEDIA"
+iterations = 1
+widths = "max"
+order = "rotate"
+columns = "arms"
+
+# The pool is the width less two, the jobs twice the pool and the contended
+# cells' hogs half the width.
+
+[[scaled]]
+name = "workers"
+per_cpu = 1
+plus = -2
+at_least = 2
+
+[[scaled]]
+name = "jobs"
+per_cpu = 2
+plus = -4
+at_least = 4
+
+[[scaled]]
+name = "hogs"
+per_cpu = 0.5
+at_least = 1
+
+[calibrate]
+run = ["game", "--calibrate"]
+gives = ["ipu"]
+drift = 0.05
+
+[stream]
+node = "prism-stream"
+
+# What every cell reads, each the mean over the iterations with its spread.
+# framebench writes a frame's time, a job's wake and the audio period's
+# lateness in ns, and its seconds measured, stutters and audio priority on
+# stdout.
+
+[[reading]]
+name = "frames"
+of = "frames"
+stat = "count"
+at_least = 150
+void = true
+pool = "mean"
+help = "frames presented past the warm-up"
+
+[[reading]]
+name = "measured_s"
+of = "measured_s"
+stat = "sum"
+pool = "mean"
+help = "seconds measured past the warm-up"
+
+[[reading]]
+name = "fps"
+label = "AVG FPS"
+of = "frames"
+stat = "count"
+per = "measured_s"
+pool = "mean"
+digits = 1
+better = "higher"
+help = "frames a second"
+
+[[reading]]
+name = "low1"
+label = "1% LOW FPS (p99)"
+of = "frames"
+stat = "quantile"
+q = 0.99
+invert = true
+scale = 1e9
+pool = "mean"
+digits = 1
+better = "higher"
+help = "the p99 frame time as frames a second"
+
+[[reading]]
+name = "low1_avg"
+label = "1% LOW FPS (avg)"
+of = "frames"
+stat = "tail_mean"
+q = 0.99
+invert = true
+scale = 1e9
+pool = "mean"
+digits = 1
+better = "higher"
+help = "the mean of the frames at or past the p99 as frames a second"
+
+[[reading]]
+name = "low01"
+label = "0.1% LOW FPS (p99.9)"
+of = "frames"
+stat = "quantile"
+q = 0.999
+invert = true
+scale = 1e9
+pool = "mean"
+digits = 1
+better = "higher"
+help = "the p99.9 frame time as frames a second"
+
+[[reading]]
+name = "ft_p50"
+label = "FRAME TIME p50"
+of = "frames"
+stat = "quantile"
+q = 0.5
+scale = 1e-6
+pool = "mean"
+unit = "ms"
+digits = 2
+better = "lower"
+help = "median frame time (ms)"
+
+[[reading]]
+name = "ft_p99"
+label = "FRAME TIME p99"
+of = "frames"
+stat = "quantile"
+q = 0.99
+scale = 1e-6
+pool = "mean"
+unit = "ms"
+digits = 2
+better = "lower"
+help = "p99 frame time (ms)"
+
+[[reading]]
+name = "ft_max"
+label = "FRAME TIME MAX"
+of = "frames"
+stat = "max"
+scale = 1e-6
+pool = "mean"
+unit = "ms"
+digits = 2
+better = "lower"
+help = "worst frame time (ms)"
+
+[[reading]]
+name = "stutter_pk"
+label = "STUTTERS PER 1K FRAMES"
+of = "stutters"
+stat = "sum"
+per = "frames"
+scale = 1000
+pool = "mean"
+digits = 2
+better = "lower"
+help = "frames over 2.5x the moving average of the 20 before, per 1,000 frames"
+
+[[reading]]
+name = "wake_p50"
+label = "JOB WAKE p50"
+of = "wakes"
+stat = "quantile"
+q = 0.5
+scale = 1e-3
+pool = "mean"
+unit = "us"
+digits = 1
+better = "lower"
+help = "median job wake latency, release to the worker's first instruction (us)"
+
+[[reading]]
+name = "wake_p99"
+label = "JOB WAKE p99"
+of = "wakes"
+stat = "quantile"
+q = 0.99
+scale = 1e-3
+pool = "mean"
+unit = "us"
+digits = 1
+better = "lower"
+help = "p99 job wake latency (us)"
+
+[[reading]]
+name = "wake_p999"
+label = "JOB WAKE p99.9"
+of = "wakes"
+stat = "quantile"
+q = 0.999
+scale = 1e-3
+pool = "mean"
+unit = "us"
+digits = 1
+better = "lower"
+help = "p99.9 job wake latency (us)"
+
+[[reading]]
+name = "audio_p99"
+label = "AUDIO LATE p99"
+of = "audio"
+stat = "quantile"
+q = 0.99
+scale = 1e-3
+pool = "mean"
+unit = "us"
+digits = 1
+better = "lower"
+help = "p99 lateness of framebench's audio period (us)"
+
+[[reading]]
+name = "audio_max"
+label = "AUDIO LATE MAX"
+of = "audio"
+stat = "max"
+scale = 1e-3
+pool = "mean"
+unit = "us"
+digits = 1
+better = "lower"
+help = "worst lateness of framebench's audio period (us)"
+
+[[reading]]
+name = "audio_rt"
+label = "AUDIO RT"
+of = "audio_rt"
+stat = "sum"
+pool = "mean"
+digits = 2
+help = "whether framebench's audio thread ran SCHED_FIFO (1) or not (0)"
+
+[[reading]]
+name = "audio_miss"
+label = "AUDIO MISSED (STREAM)"
+of = "stream_missed"
+stat = "sum"
+pool = "mean"
+digits = 1
+better = "lower"
+help = "cycles the silent stream was woken for and did not finish in, PipeWire's count over the run"
+
+[[reading]]
+name = "audio_miss_drv"
+label = "AUDIO MISSED (DRIVER)"
+of = "driver_missed"
+stat = "sum"
+pool = "mean"
+digits = 1
+better = "lower"
+help = "cycles the graph clocking the stream did not complete, PipeWire's count over the run"
+
+[[counter]]
+series = "stream_missed"
+family = "montauk_pipewire_node_xruns_total"
+labels = { node = "prism-stream" }
+stream = true
+
+[[counter]]
+series = "driver_missed"
+family = "montauk_pipewire_node_xruns_total"
+labels = { node = "{stream_missed.driver}" }
+stream = true
+
+# Every node PipeWire counted a missed cycle against over the run, by its
+# name: A program the user runs is what the silent stream stands in for.
+
+[[counter]]
+series = "node_missed"
+family = "montauk_pipewire_node_xruns_total"
+each = "node"
+label = "AUDIO MISSED BY NODE"
+stream = true
+
+# HEAVY: Uncapped, the pool the width less two: Average FPS and the lows.
+
+[[cell]]
+name = "heavy"
+title = "HEAVY"
+
+[cell.trace]
+pattern = "prism-game,{scheduler}"
+sched_detail = true
+probes = ["storm", "dsq"]
+syscalls = "futex"
+drain = true
+
+[[cell.phase]]
+name = "run"
+proc = [{ run = ["game", "--ipu", "{ipu}", "--duration", "15", "--warmup", "3", "--workers", "{workers}", "--jobs", "{jobs}", "--out", "{series:frames}", "--wake-out", "{series:wakes}", "--audio-out", "{series:audio}"], summary = ["measured_s", "stutters", "audio_rt"], timeout = 78 }]
+
+# CONTENDED: Heavy beside CPU hogs on half the width and a /bin/true spawned
+# and reaped every 20ms, the child-exit wake every launcher produces.
+
+[[cell]]
+name = "contended"
+title = "CONTENDED"
+
+[cell.trace]
+pattern = "prism-game,{scheduler}"
+sched_detail = true
+probes = ["storm", "dsq"]
+syscalls = "futex"
+drain = true
+
+[[cell.phase]]
+name = "run"
+proc = [{ run = ["game", "--ipu", "{ipu}", "--duration", "15", "--warmup", "3", "--workers", "{workers}", "--jobs", "{jobs}", "--bg-hogs", "{hogs}", "--bg-spawn-ms", "20", "--out", "{series:frames}", "--wake-out", "{series:wakes}", "--audio-out", "{series:audio}"], summary = ["measured_s", "stutters", "audio_rt"], timeout = 78 }]
+
+# PACED: Capped at 144 Hz, a box partly loaded: A frame later than 110% of
+# its period is late.
+
+[[cell]]
+name = "paced"
+title = "PACED"
+
+[cell.trace]
+pattern = "prism-game,{scheduler}"
+sched_detail = true
+probes = ["storm", "dsq"]
+syscalls = "futex"
+drain = true
+
+[[cell.phase]]
+name = "run"
+proc = [{ run = ["game", "--ipu", "{ipu}", "--duration", "15", "--warmup", "3", "--workers", "{workers}", "--jobs", "{jobs}", "--cap-hz", "144", "--out", "{series:frames}", "--wake-out", "{series:wakes}", "--audio-out", "{series:audio}"], summary = ["measured_s", "stutters", "audio_rt"], timeout = 78 }]
+
+[[cell.reading]]
+name = "late_pct"
+label = "LATE FRAMES"
+of = "frames"
+stat = "above"
+over = 7638888.889
+per = "frames"
+scale = 100
+pool = "mean"
+unit = "%"
+digits = 2
+better = "lower"
+help = "share of frames later than 110% of the 144 Hz period"
+
+# SLEEP-SPIN: Paced at 144 Hz by a game's own limiter in place of a timer:
+# It sleeps 1ms at a time until 2ms are left, then spins on the clock to the
+# frame's deadline, as Windows games pace and Proton runs them, so the main
+# thread runs CPU-bound for up to 2ms a frame. It runs only when --cells
+# names it.
+
+[[cell]]
+name = "sleep_spin"
+title = "SLEEP-SPIN"
+opt_in = true
+
+[cell.trace]
+pattern = "prism-game,{scheduler}"
+sched_detail = true
+probes = ["storm", "dsq"]
+syscalls = "futex"
+drain = true
+
+[[cell.phase]]
+name = "run"
+proc = [{ run = ["game", "--ipu", "{ipu}", "--duration", "15", "--warmup", "3", "--workers", "{workers}", "--jobs", "{jobs}", "--cap-hz", "144", "--cap-spin-us", "2000", "--out", "{series:frames}", "--wake-out", "{series:wakes}", "--audio-out", "{series:audio}"], summary = ["measured_s", "stutters", "audio_rt"], timeout = 78 }]
+
+[[cell.reading]]
+name = "late_pct"
+label = "LATE FRAMES"
+of = "frames"
+stat = "above"
+over = 7638888.889
+per = "frames"
+scale = 100
+pool = "mean"
+unit = "%"
+digits = 2
+better = "lower"
+help = "share of frames later than 110% of the 144 Hz period"
+
+# The wake modes: The cells above release the workers by one broadcast wake,
+# fsync's shape. These run the same graph under the other release
+# patterns a game's job system may use, each alone and beside the contended
+# cell's load. each: One futex call a worker. spin: Workers poll 50us before
+# they block, so a release inside the window wakes nobody. cascade: Worker 0
+# is woken and each worker wakes the next. They run only when --cells names
+# them, so the default run's history stays comparable.
+
+[[cell]]
+name = "each"
+title = "EACH"
+opt_in = true
+
+[cell.trace]
+pattern = "prism-game,{scheduler}"
+sched_detail = true
+probes = ["storm", "dsq"]
+syscalls = "futex"
+drain = true
+
+[[cell.phase]]
+name = "run"
+proc = [{ run = ["game", "--ipu", "{ipu}", "--duration", "15", "--warmup", "3", "--workers", "{workers}", "--jobs", "{jobs}", "--wake-mode", "each", "--out", "{series:frames}", "--wake-out", "{series:wakes}", "--audio-out", "{series:audio}"], summary = ["measured_s", "stutters", "audio_rt"], timeout = 78 }]
+
+[[cell]]
+name = "spin"
+title = "SPIN"
+opt_in = true
+
+[cell.trace]
+pattern = "prism-game,{scheduler}"
+sched_detail = true
+probes = ["storm", "dsq"]
+syscalls = "futex"
+drain = true
+
+[[cell.phase]]
+name = "run"
+proc = [{ run = ["game", "--ipu", "{ipu}", "--duration", "15", "--warmup", "3", "--workers", "{workers}", "--jobs", "{jobs}", "--wake-mode", "spin", "--out", "{series:frames}", "--wake-out", "{series:wakes}", "--audio-out", "{series:audio}"], summary = ["measured_s", "stutters", "audio_rt"], timeout = 78 }]
+
+[[cell]]
+name = "cascade"
+title = "CASCADE"
+opt_in = true
+
+[cell.trace]
+pattern = "prism-game,{scheduler}"
+sched_detail = true
+probes = ["storm", "dsq"]
+syscalls = "futex"
+drain = true
+
+[[cell.phase]]
+name = "run"
+proc = [{ run = ["game", "--ipu", "{ipu}", "--duration", "15", "--warmup", "3", "--workers", "{workers}", "--jobs", "{jobs}", "--wake-mode", "cascade", "--out", "{series:frames}", "--wake-out", "{series:wakes}", "--audio-out", "{series:audio}"], summary = ["measured_s", "stutters", "audio_rt"], timeout = 78 }]
+
+[[cell]]
+name = "each_contended"
+title = "EACH, CONTENDED"
+opt_in = true
+
+[cell.trace]
+pattern = "prism-game,{scheduler}"
+sched_detail = true
+probes = ["storm", "dsq"]
+syscalls = "futex"
+drain = true
+
+[[cell.phase]]
+name = "run"
+proc = [{ run = ["game", "--ipu", "{ipu}", "--duration", "15", "--warmup", "3", "--workers", "{workers}", "--jobs", "{jobs}", "--bg-hogs", "{hogs}", "--bg-spawn-ms", "20", "--wake-mode", "each", "--out", "{series:frames}", "--wake-out", "{series:wakes}", "--audio-out", "{series:audio}"], summary = ["measured_s", "stutters", "audio_rt"], timeout = 78 }]
+
+[[cell]]
+name = "spin_contended"
+title = "SPIN, CONTENDED"
+opt_in = true
+
+[cell.trace]
+pattern = "prism-game,{scheduler}"
+sched_detail = true
+probes = ["storm", "dsq"]
+syscalls = "futex"
+drain = true
+
+[[cell.phase]]
+name = "run"
+proc = [{ run = ["game", "--ipu", "{ipu}", "--duration", "15", "--warmup", "3", "--workers", "{workers}", "--jobs", "{jobs}", "--bg-hogs", "{hogs}", "--bg-spawn-ms", "20", "--wake-mode", "spin", "--out", "{series:frames}", "--wake-out", "{series:wakes}", "--audio-out", "{series:audio}"], summary = ["measured_s", "stutters", "audio_rt"], timeout = 78 }]
+
+[[cell]]
+name = "cascade_contended"
+title = "CASCADE, CONTENDED"
+opt_in = true
+
+[cell.trace]
+pattern = "prism-game,{scheduler}"
+sched_detail = true
+probes = ["storm", "dsq"]
+syscalls = "futex"
+drain = true
+
+[[cell.phase]]
+name = "run"
+proc = [{ run = ["game", "--ipu", "{ipu}", "--duration", "15", "--warmup", "3", "--workers", "{workers}", "--jobs", "{jobs}", "--bg-hogs", "{hogs}", "--bg-spawn-ms", "20", "--wake-mode", "cascade", "--out", "{series:frames}", "--wake-out", "{series:wakes}", "--audio-out", "{series:audio}"], summary = ["measured_s", "stutters", "audio_rt"], timeout = 78 }]

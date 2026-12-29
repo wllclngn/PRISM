@@ -1,0 +1,19 @@
+# PRISM's own guest: The least machine that proves the doorway on a real boot.
+# Nothing is installed, the network is closed in a run, the folder this file
+# sits in is the tree pushed, and one folder comes back.
+name = "prism-guest"
+
+[image]
+steps = ["printf '%s\\n' {digest} | sudo tee /etc/prism-guest >/dev/null"]
+rebooted = ["test -s /etc/prism-guest"]
+
+[machine]
+memory = "2G"
+cpus = 2
+ports = ["second.log"]
+
+[run]
+bound = 300
+into = "/opt"
+push = ["."]
+pull = ["/var/tmp/prism-guest"]

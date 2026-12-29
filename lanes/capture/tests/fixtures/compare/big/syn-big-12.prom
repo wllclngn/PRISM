@@ -1,0 +1,5 @@
+# TYPE syn_wait_us gauge
+syn_wait_us{cell="light",scheduler="eevdf"} 109
+syn_wait_us{cell="light",scheduler="other (bpf)"} 113
+syn_wait_us{cell="heavy",scheduler="eevdf"} 94
+syn_wait_us{cell="heavy",scheduler="other (bpf)"} 102

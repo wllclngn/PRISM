@@ -1,0 +1,398 @@
+# THE PCPU BENCH: Whether a task queued for one CPU can be left there. Four
+# cells attack a per-CPU queue's reach at each width: A fork storm under full
+# load, the probe beside half the width saturated against beside all of it,
+# waves of short tasks under full load, and a CPU hog and a task that wakes
+# thousands of times a second pinned to one CPU together.
+#
+# The iterations rotate: Each is a pass over the field, each arm loaded once
+# in it to run the four cells, three seconds' rest ahead of each but the
+# first, and the order turned by one each pass. A reading past its bound
+# fails the iteration.
+#
+# The storm's and the waves' tasks each run --startup 0.014 first, as scale's
+# do, then work by the wall clock to a deadline and print how far past it
+# they first saw the clock: The longest each waited for its CPU across its
+# deadline.
+#
+# A silent PipeWire stream plays for the whole run, and the burst's timed
+# runs are each recorded by montauk: AUDIO MISSED is PipeWire's own count of
+# the cycles the stream, and the driver clocking it, did not finish in under
+# the storm.
+#
+# The burst takes a recorded draw, its load on every CPU of the width but the
+# last and montauk alone on that one, the scheduler's and PipeWire's
+# processes traced beside PRISM's.
+
+name = "pcpu"
+title = "PCPU"
+iterations = 1
+widths = "sweep"
+order = "rotate"
+settle = 3
+
+[stream]
+node = "prism-stream"
+
+# BURST: A storm of 0.5s tasks, twenty a CPU and at least a hundred, fired
+# under full load: The probe's wake latency before it, through it and after
+# it, and how long the storm's tasks were held past their deadlines. A
+# task held past its deadline over 2s, or a p99 through the storm over 50ms,
+# fails.
+
+[[cell]]
+name = "burst"
+title = "BURST"
+background = [{ run = ["probe", "stress-worker", "--cpu", "{cpu}"], each_cpu = true }]
+
+[cell.trace]
+pattern = "prism-,{scheduler},pipewire"
+sched_detail = true
+drain = true
+
+[[cell.phase]]
+name = "warmup"
+seconds = 3
+proc = [{ run = ["probe", "probe"], stop = true }]
+
+[[cell.phase]]
+name = "baseline"
+seconds = 5
+proc = [{ run = ["probe", "probe"], stop = true, series = "baseline" }]
+
+[[cell.phase]]
+name = "burst"
+seconds = 15.5
+proc = [
+  { run = ["probe", "probe"], stop = true, series = "burst" },
+  { run = ["work", "burn", "--startup", "0.014", "--seconds", "0.5", "--late"], copies = { per_cpu = 20, at_least = 100 }, at = 0.5, timeout = 60, series = "delay", span = "storm_s" },
+]
+
+[[cell.phase]]
+name = "recovery"
+seconds = 5
+proc = [{ run = ["probe", "probe"], stop = true, series = "recovery" }]
+
+[[cell.reading]]
+name = "baseline_p99_us"
+label = "BASE P99"
+of = "baseline"
+stat = "quantile"
+q = 0.99
+unit = "us"
+better = "lower"
+help = "p99 wake latency before the storm (us)"
+
+[[cell.reading]]
+name = "burst_p99_us"
+label = "BURST P99"
+of = "burst"
+stat = "quantile"
+q = 0.99
+at_most = 50000
+unit = "us"
+better = "lower"
+help = "p99 wake latency through the storm (us)"
+
+[[cell.reading]]
+name = "recovery_p99_us"
+label = "RECV P99"
+of = "recovery"
+stat = "quantile"
+q = 0.99
+unit = "us"
+better = "lower"
+help = "p99 wake latency after the storm (us)"
+
+[[cell.reading]]
+name = "max_delay_s"
+label = "MAX DELAY"
+of = "delay"
+stat = "max"
+scale = 1e-6
+at_most = 2
+pool = "mean"
+unit = "s"
+digits = 3
+better = "lower"
+help = "longest a task was held past its deadline (s)"
+
+[[cell.reading]]
+name = "p99_delay_s"
+label = "P99 DELAY"
+of = "delay"
+stat = "quantile"
+q = 0.99
+scale = 1e-6
+unit = "s"
+digits = 3
+better = "lower"
+help = "p99 of how long the tasks were held past their deadlines (s)"
+
+[[cell.reading]]
+name = "duration_s"
+label = "DURATION"
+of = "storm_s"
+stat = "mean"
+pool = "mean"
+unit = "s"
+digits = 1
+better = "lower"
+help = "seconds from the storm's first start to its last exit"
+
+[[cell.reading]]
+name = "audio_miss"
+label = "AUDIO MISSED (STREAM)"
+of = "stream_missed"
+stat = "sum"
+pool = "mean"
+digits = 1
+better = "lower"
+help = "cycles the silent stream was woken for and did not finish in, PipeWire's count over the run"
+
+[[cell.reading]]
+name = "audio_miss_drv"
+label = "AUDIO MISSED (DRIVER)"
+of = "driver_missed"
+stat = "sum"
+pool = "mean"
+digits = 1
+better = "lower"
+help = "cycles the graph clocking the stream did not complete, PipeWire's count over the run"
+
+[[cell.counter]]
+series = "stream_missed"
+family = "montauk_pipewire_node_xruns_total"
+labels = { node = "prism-stream" }
+stream = true
+
+[[cell.counter]]
+series = "driver_missed"
+family = "montauk_pipewire_node_xruns_total"
+labels = { node = "{stream_missed.driver}" }
+stream = true
+
+# Every node PipeWire counted a missed cycle against over the run, by its
+# name: A program the user runs is what the silent stream stands in for.
+
+[[cell.counter]]
+series = "node_missed"
+family = "montauk_pipewire_node_xruns_total"
+each = "node"
+label = "AUDIO MISSED BY NODE"
+stream = true
+
+# STEAL: The probe beside a stress worker on every CPU, then beside one on
+# each CPU of the width's first half alone, each after a two-second warmup:
+# With half the width free to take the saturated half's queued work, the p99
+# beside half stays within five times the p99 beside all of it, and over it
+# fails. It runs at 4 cores or more.
+
+[[cell]]
+name = "steal"
+title = "STEAL"
+least_width = 4
+rest = 3
+
+[[cell.phase]]
+name = "symmetric"
+seconds = 12
+proc = [
+  { run = ["probe", "stress-worker", "--cpu", "{cpu}"], each_cpu = true, stop = true },
+  { run = ["probe", "probe"], stop = true, until = 2 },
+  { run = ["probe", "probe"], at = 2, stop = true, series = "sym" },
+]
+
+[[cell.phase]]
+name = "between"
+seconds = 2
+
+[[cell.phase]]
+name = "asymmetric"
+seconds = 12
+proc = [
+  { run = ["probe", "stress-worker", "--cpu", "{cpu}"], each_cpu = true, first_cpus = { per_cpu = 0.5 }, stop = true },
+  { run = ["probe", "probe"], stop = true, until = 2 },
+  { run = ["probe", "probe"], at = 2, stop = true, series = "asym" },
+]
+
+[[cell.reading]]
+name = "sym_p99_us"
+label = "SYM P99"
+of = "sym"
+stat = "quantile"
+q = 0.99
+unit = "us"
+better = "lower"
+help = "p99 wake latency beside a stress worker on every CPU (us)"
+
+[[cell.reading]]
+name = "asym_p99_us"
+label = "ASYM P99"
+of = "asym"
+stat = "quantile"
+q = 0.99
+unit = "us"
+better = "lower"
+help = "p99 wake latency beside a stress worker on the width's first half (us)"
+
+[[cell.reading]]
+name = "ratio"
+label = "RATIO"
+of = "asym"
+stat = "quantile"
+q = 0.99
+per = "sym_p99_us"
+at_most = 5
+unit = "x"
+digits = 2
+better = "lower"
+help = "the p99 beside half the width saturated over the p99 beside all of it"
+
+# SOJOURN: Five waves of fifty 10ms tasks under full load, each two seconds
+# after the last ends: A task held past its deadline a second or more fails.
+
+[[cell]]
+name = "sojourn"
+title = "SOJOURN"
+rest = 3
+background = [{ run = ["probe", "stress-worker", "--cpu", "{cpu}"], each_cpu = true }]
+
+[[cell.phase]]
+name = "settle"
+seconds = 3
+
+[[cell.phase]]
+name = "wave-1"
+proc = [{ run = ["work", "burn", "--startup", "0.014", "--seconds", "0.01", "--late"], copies = 50, timeout = 30, series = "delay" }]
+
+[[cell.phase]]
+name = "after-1"
+seconds = 2
+
+[[cell.phase]]
+name = "wave-2"
+proc = [{ run = ["work", "burn", "--startup", "0.014", "--seconds", "0.01", "--late"], copies = 50, timeout = 30, series = "delay" }]
+
+[[cell.phase]]
+name = "after-2"
+seconds = 2
+
+[[cell.phase]]
+name = "wave-3"
+proc = [{ run = ["work", "burn", "--startup", "0.014", "--seconds", "0.01", "--late"], copies = 50, timeout = 30, series = "delay" }]
+
+[[cell.phase]]
+name = "after-3"
+seconds = 2
+
+[[cell.phase]]
+name = "wave-4"
+proc = [{ run = ["work", "burn", "--startup", "0.014", "--seconds", "0.01", "--late"], copies = 50, timeout = 30, series = "delay" }]
+
+[[cell.phase]]
+name = "after-4"
+seconds = 2
+
+[[cell.phase]]
+name = "wave-5"
+proc = [{ run = ["work", "burn", "--startup", "0.014", "--seconds", "0.01", "--late"], copies = 50, timeout = 30, series = "delay" }]
+
+[[cell.reading]]
+name = "max_delay_s"
+label = "MAX DELAY"
+of = "delay"
+stat = "max"
+scale = 1e-6
+at_most = 1
+pool = "mean"
+unit = "s"
+digits = 3
+better = "lower"
+help = "longest a task was held past its deadline (s)"
+
+[[cell.reading]]
+name = "p99_delay_s"
+label = "P99 DELAY"
+of = "delay"
+stat = "quantile"
+q = 0.99
+scale = 1e-6
+unit = "s"
+digits = 3
+better = "lower"
+help = "p99 of how long the tasks were held past their deadlines (s)"
+
+# PCPU STARVE: A CPU hog that never yields and a task that reads a byte from
+# /dev/urandom and writes it to /dev/null 200,000 times, dd bs=1's wakeup
+# storm, pinned to the width's first CPU together, the hog for 20 seconds:
+# The copier runs to its end, and later than 40 seconds fails.
+
+[[cell]]
+name = "pcpu_starve"
+title = "PCPU STARVE"
+rest = 3
+
+[[cell.phase]]
+name = "run"
+proc = [
+  { run = ["probe", "stress-worker", "--cpu", "{cpu}"], each_cpu = true, first_cpus = 1, stop = true, until = 20 },
+  { run = ["work", "bytes", "--cpu", "{cpu}", "--count", "200000"], each_cpu = true, first_cpus = 1, timeout = 50, span = "emitter_s" },
+]
+
+[[cell.reading]]
+name = "emitter_elapsed_s"
+label = "EMITTER"
+of = "emitter_s"
+stat = "max"
+at_most = 40
+pool = "mean"
+unit = "s"
+digits = 2
+better = "lower"
+help = "seconds the pinned copier took beside the hog, its start to its exit"
+
+# THE RECORDED DRAW: What montauk reads of the burst's capture. The waiting
+# age is montauk's time-average of the summed age of the runnable tasks
+# waiting at each instant, a wait still open when the capture stopped counted
+# with the rest, so a task starved to the end counts where a read of the
+# waits that ended has no event for it. The stalled wakes are every traced
+# task's, split by what held each, and the verdict names the three causes
+# montauk ranks first.
+
+[[draw_reading]]
+name = "waiting_age_ms"
+label = "WAITING AGE"
+query = ["--select", "sched.wake2run,wait_open", "--value", "runtime_ns"]
+stat = "age"
+scale = 1e-6
+unit = "ms"
+digits = 1
+help = "the time-average of the summed age of the runnable traced tasks waiting at each instant (ms)"
+
+[[draw_reading]]
+name = "dark_pct"
+label = "DARK"
+report = "dispatch-stall"
+gauge = "montauk_analysis_dispatch_dark_pct"
+unit = "%"
+help = "share of the traced tasks' stalled wakes that waited on a dark CPU"
+
+[[draw_reading]]
+name = "held_pct"
+label = "HELD"
+report = "dispatch-stall"
+gauge = "montauk_analysis_dispatch_held_pct"
+unit = "%"
+help = "share of the traced tasks' stalled wakes whose CPU a running task held"
+
+[[draw_reading]]
+name = "completeness"
+label = "CAPTURE COMPLETENESS"
+capture = "capture_completeness"
+digits = 3
+help = "share of the offered events the capture kept"
+
+[[draw_verdict]]
+label = "dispatch-stall, traced"
+report = "dispatch-stall"
+offenders = 3

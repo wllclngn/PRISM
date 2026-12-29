@@ -1,0 +1,399 @@
+# THE CONTENTION BENCH: Six loads at each width, each written against one of
+# PANDEMONIUM's adaptive mechanisms and run alike under every arm: The regime
+# sweep, the deficit storm, the sojourn pressure, the long-runners beside the
+# probe, a burst and its recovery, and the mixed storm. The bench's verdict is
+# whether each arm held through them, and an arm ejected in one ends its pass
+# there, its failure naming the phase the ejection came in. Each cell's
+# readings are what its probe, long-runners and frame loop print.
+#
+# The iterations rotate, as pcpu's do: Each is a pass over the field, each
+# arm loaded once in it to run the six cells, and the order turned by one
+# each pass.
+#
+# The probe wakes every millisecond and prints how late each wake ran, a wake
+# a stall swallowed counted as its own. The batch loads, the long-runners,
+# the bursts and the sleepers each run --startup 0.014 first, as scale's do,
+# and none is pinned: Each stands for one of the Python harness's python3 -c
+# children. A sleeper wakes every millisecond beside the probe for the wake
+# pressure alone, and no reading reads it.
+#
+# The deficit storm and the sojourn pressure take a recorded draw with the
+# probe alone traced, its load on every CPU of the width but the last and
+# montauk alone on that one.
+
+name = "contention"
+title = "CONTENTION"
+iterations = 1
+widths = "sweep"
+order = "rotate"
+settle = 3
+
+# REGIME SWEEP: Three cycles of 3s idle, then one CPU-bound task a CPU for
+# 3s, then half of them for 3s more. The cell's reading is whether the arm
+# held through it.
+
+[[cell]]
+name = "regime_sweep"
+title = "REGIME SWEEP"
+
+[[cell.phase]]
+name = "light-1"
+seconds = 3
+
+[[cell.phase]]
+name = "load-1"
+proc = [
+  { run = ["work", "burn", "--startup", "0.014", "--seconds", "3"], copies = { per_cpu = 0.5, at_least = 1 }, timeout = 13 },
+  { run = ["work", "burn", "--startup", "0.014", "--seconds", "6"], copies = { per_cpu = 0.5, plus = 0.5 }, timeout = 16 },
+]
+
+[[cell.phase]]
+name = "light-2"
+seconds = 3
+
+[[cell.phase]]
+name = "load-2"
+proc = [
+  { run = ["work", "burn", "--startup", "0.014", "--seconds", "3"], copies = { per_cpu = 0.5, at_least = 1 }, timeout = 13 },
+  { run = ["work", "burn", "--startup", "0.014", "--seconds", "6"], copies = { per_cpu = 0.5, plus = 0.5 }, timeout = 16 },
+]
+
+[[cell.phase]]
+name = "light-3"
+seconds = 3
+
+[[cell.phase]]
+name = "load-3"
+proc = [
+  { run = ["work", "burn", "--startup", "0.014", "--seconds", "3"], copies = { per_cpu = 0.5, at_least = 1 }, timeout = 13 },
+  { run = ["work", "burn", "--startup", "0.014", "--seconds", "6"], copies = { per_cpu = 0.5, plus = 0.5 }, timeout = 16 },
+]
+
+# DEFICIT STORM: After 2s idle, two CPU-bound tasks a CPU and one sleeper a
+# CPU but one beside the probe, for 20s. The probe ends on its own at its
+# 16,384th sample, about 16.4s in, as the Python's did, and the phase waits
+# for it.
+
+[[cell]]
+name = "deficit_storm"
+title = "DEFICIT STORM"
+
+[cell.trace]
+pattern = "prism-probe"
+sched_detail = true
+drain = true
+
+[[cell.phase]]
+name = "warmup"
+seconds = 2
+
+[[cell.phase]]
+name = "storm"
+seconds = 20
+proc = [
+  { run = ["probe", "probe", "--interval-us", "1000"], timeout = 30, series = "latency" },
+  { run = ["work", "burn", "--startup", "0.014", "--seconds", "20"], copies = { per_cpu = 2 }, timeout = 30 },
+  { run = ["work", "frames", "--startup", "0.014", "--fps", "1000", "--seconds", "20", "--units", "0"], copies = { per_cpu = 1, plus = -1 }, timeout = 30 },
+]
+
+[[cell.reading]]
+name = "latency_p99_us"
+label = "P99"
+of = "latency"
+stat = "quantile"
+q = 0.99
+unit = "us"
+better = "lower"
+help = "p99 wake latency (us)"
+
+[[cell.reading]]
+name = "latency_median_us"
+label = "MEDIAN"
+of = "latency"
+stat = "quantile"
+q = 0.5
+unit = "us"
+better = "lower"
+help = "median wake latency (us)"
+
+[[cell.reading]]
+name = "samples"
+label = "SAMPLES"
+of = "latency"
+stat = "count"
+help = "latency samples collected"
+
+# SOJOURN PRESSURE: Four long-running CPU-bound tasks a CPU for 10s, the
+# probe among them for the last 5s: Its latency, and the work the task that
+# did least and the one that did most got done.
+
+[[cell]]
+name = "sojourn_pressure"
+title = "SOJOURN PRESSURE"
+
+[cell.trace]
+pattern = "prism-probe"
+sched_detail = true
+drain = true
+
+[[cell.phase]]
+name = "flood"
+proc = [
+  { run = ["work", "burn", "--startup", "0.014", "--seconds", "10", "--count"], copies = { per_cpu = 4 }, timeout = 20, series = "work" },
+  { run = ["probe", "probe", "--interval-us", "1000"], at = 5, stop = true, series = "latency" },
+]
+
+[[cell.reading]]
+name = "latency_p99_us"
+label = "P99"
+of = "latency"
+stat = "quantile"
+q = 0.99
+unit = "us"
+better = "lower"
+help = "p99 wake latency (us)"
+
+[[cell.reading]]
+name = "samples"
+label = "SAMPLES"
+of = "latency"
+stat = "count"
+help = "latency samples collected"
+
+[[cell.reading]]
+name = "work_min"
+label = "WORK MIN"
+of = "work"
+stat = "min"
+better = "higher"
+help = "work units of the long-runner that did least (a starved one reads near zero)"
+
+[[cell.reading]]
+name = "work_max"
+label = "WORK MAX"
+of = "work"
+stat = "max"
+help = "work units of the long-runner that did most"
+
+# LONGRUN INTERACTIVE: One long-running CPU-bound task for every two CPUs
+# and at least two, for 20s, the probe among them from 3s to 18s: Its latency
+# and the long-runners' work.
+
+[[cell]]
+name = "longrun_interactive"
+title = "LONGRUN INTERACTIVE"
+
+[[cell.phase]]
+name = "run"
+proc = [
+  { run = ["work", "burn", "--startup", "0.014", "--seconds", "20", "--count"], copies = { per_cpu = 0.5, at_least = 2 }, timeout = 30, series = "work" },
+  { run = ["probe", "probe", "--interval-us", "1000"], at = 3, until = 18, stop = true, series = "latency" },
+]
+
+[[cell.reading]]
+name = "latency_p99_us"
+label = "P99"
+of = "latency"
+stat = "quantile"
+q = 0.99
+unit = "us"
+better = "lower"
+help = "p99 wake latency (us)"
+
+[[cell.reading]]
+name = "latency_median_us"
+label = "MEDIAN"
+of = "latency"
+stat = "quantile"
+q = 0.5
+unit = "us"
+better = "lower"
+help = "median wake latency (us)"
+
+[[cell.reading]]
+name = "samples"
+label = "SAMPLES"
+of = "latency"
+stat = "count"
+help = "latency samples collected"
+
+[[cell.reading]]
+name = "work_min"
+label = "WORK MIN"
+of = "work"
+stat = "min"
+better = "higher"
+help = "work units of the long-runner that did least (a starved one reads near zero)"
+
+[[cell.reading]]
+name = "work_max"
+label = "WORK MAX"
+of = "work"
+stat = "max"
+help = "work units of the long-runner that did most"
+
+# BURST RECOVERY: The probe for 5s, then for 10s from a storm of eight short
+# CPU-bound tasks a CPU, then for 5s after it.
+
+[[cell]]
+name = "burst_recovery"
+title = "BURST RECOVERY"
+
+[[cell.phase]]
+name = "baseline"
+seconds = 5
+proc = [{ run = ["probe", "probe", "--interval-us", "1000"], stop = true, series = "baseline" }]
+
+[[cell.phase]]
+name = "burst"
+seconds = 10
+proc = [
+  { run = ["probe", "probe", "--interval-us", "1000"], stop = true, series = "burst" },
+  { run = ["work", "burn", "--startup", "0.014", "--seconds", "0.001"], copies = { per_cpu = 8 }, timeout = 15 },
+]
+
+[[cell.phase]]
+name = "recovery"
+seconds = 5
+proc = [{ run = ["probe", "probe", "--interval-us", "1000"], stop = true, series = "recovery" }]
+
+[[cell.reading]]
+name = "baseline_p99_us"
+label = "BASE P99"
+of = "baseline"
+stat = "quantile"
+q = 0.99
+unit = "us"
+better = "lower"
+help = "p99 wake latency before the burst (us)"
+
+[[cell.reading]]
+name = "burst_p99_us"
+label = "BURST P99"
+of = "burst"
+stat = "quantile"
+q = 0.99
+unit = "us"
+better = "lower"
+help = "p99 wake latency through the burst (us)"
+
+[[cell.reading]]
+name = "recovery_p99_us"
+label = "RECV P99"
+of = "recovery"
+stat = "quantile"
+q = 0.99
+unit = "us"
+better = "lower"
+help = "p99 wake latency after the burst (us)"
+
+# MIXED STORM: One long-running CPU-bound task for every two CPUs and at
+# least two, the probe, one sleeper a CPU but one and a 60 fps frame loop
+# doing no work, all for 30s, and at 5s a storm of four short CPU-bound tasks
+# a CPU: The probe's latency, the long-runners' work, and the frames later
+# than 500us. The probe ends on its own at its 16,384th sample, about 16.4s
+# in, as deficit storm's does.
+
+[[cell]]
+name = "mixed_storm"
+title = "MIXED STORM"
+
+[[cell.phase]]
+name = "storm"
+proc = [
+  { run = ["work", "burn", "--startup", "0.014", "--seconds", "30", "--count"], copies = { per_cpu = 0.5, at_least = 2 }, timeout = 45, series = "work" },
+  { run = ["probe", "probe", "--interval-us", "1000"], timeout = 45, series = "latency" },
+  { run = ["work", "frames", "--startup", "0.014", "--fps", "1000", "--seconds", "30", "--units", "0"], copies = { per_cpu = 1, plus = -1 }, timeout = 45 },
+  { run = ["work", "frames", "--startup", "0.014", "--fps", "60", "--seconds", "30", "--units", "0"], timeout = 45, series = "jitter" },
+  { run = ["work", "burn", "--startup", "0.014", "--seconds", "0.001"], copies = { per_cpu = 4 }, at = 5, timeout = 20 },
+]
+
+[[cell.reading]]
+name = "latency_p99_us"
+label = "P99"
+of = "latency"
+stat = "quantile"
+q = 0.99
+unit = "us"
+better = "lower"
+help = "p99 wake latency (us)"
+
+[[cell.reading]]
+name = "latency_median_us"
+label = "MEDIAN"
+of = "latency"
+stat = "quantile"
+q = 0.5
+unit = "us"
+better = "lower"
+help = "median wake latency (us)"
+
+[[cell.reading]]
+name = "samples"
+label = "SAMPLES"
+of = "latency"
+stat = "count"
+help = "latency samples collected"
+
+[[cell.reading]]
+name = "work_min"
+label = "WORK MIN"
+of = "work"
+stat = "min"
+better = "higher"
+help = "work units of the long-runner that did least (a starved one reads near zero)"
+
+[[cell.reading]]
+name = "work_max"
+label = "WORK MAX"
+of = "work"
+stat = "max"
+help = "work units of the long-runner that did most"
+
+[[cell.reading]]
+name = "deadline_total"
+label = "FRAMES"
+of = "jitter"
+stat = "count"
+help = "frames measured"
+
+[[cell.reading]]
+name = "deadline_misses"
+label = "MISSED"
+of = "jitter"
+stat = "above"
+over = 500
+better = "lower"
+help = "frames later than 500us"
+
+[[cell.reading]]
+name = "deadline_miss_ratio"
+label = "MISS RATIO"
+of = "jitter"
+stat = "share_above"
+over = 500
+digits = 4
+better = "lower"
+help = "share of frames later than 500us"
+
+# THE RECORDED DRAW: The waiting age is montauk's time-average of the summed
+# age of the probe's waits at each instant, a wait still open when the capture
+# stopped counted with the rest. The probe's waits are microseconds, so the
+# age is read in them: In milliseconds every arm's printed as 0.0.
+
+[[draw_reading]]
+name = "waiting_age_us"
+label = "WAITING AGE"
+query = ["--select", "sched.wake2run,wait_open", "--value", "runtime_ns"]
+stat = "age"
+scale = 1e-3
+unit = "us"
+digits = 2
+help = "the time-average of the summed age of the probe's waits at each instant (us)"
+
+[[draw_reading]]
+name = "completeness"
+label = "CAPTURE COMPLETENESS"
+capture = "capture_completeness"
+digits = 3
+help = "share of the offered events the capture kept"

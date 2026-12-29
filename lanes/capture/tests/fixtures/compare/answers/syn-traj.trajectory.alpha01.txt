@@ -1,0 +1,6 @@
+
+TRAJECTORY syn_latency_us (12 version values, 4 cells)
+  no change point at alpha 0.01
+
+TRAJECTORY syn_rate_hz (12 version values, 2 cells)
+  no change point at alpha 0.01

@@ -1,0 +1,29 @@
+# Rust. The workspace builds under /tmp/prism-build (.cargo/config.toml);
+# this catches cargo's default where that file is set aside.
+/target/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# The ledger and the working notes: Local only, as in every project.
+COMMIT_MESSAGE.txt
+ROADMAP.md
+documents/TESTING-FEEDBACK.md
+
+# Editors and tooling
+.claude/
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# What a run leaves never enters the tree. Held to the root, since the
+# tests' fixtures are .prom files.
+/*.prom
+/*.events
+/*.log
+/*.guards
+/*.png
