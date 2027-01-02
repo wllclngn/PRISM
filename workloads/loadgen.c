@@ -1,9 +1,9 @@
 // loadgen: the cold-core loads of PRISM's coldwake bench, the end-user
 // profile's storm and the migration bench's walkers and their neighbours, a
-// pattern a process over the primitives in loadgen_common. montauk's recording
-// of a run of cold, starve or storm is the measurement, so those print
-// nothing. carry, hop and pulse print what they timed or got done once they
-// end, their timings in memory until then, so no write lands inside a timed
+// pattern a process over what common.h declares. montauk's recording of a
+// run of cold, starve or storm is the measurement, so those print nothing.
+// carry, hop and pulse print what they timed or got done once they end,
+// their timings in memory until then, so no write lands inside a timed
 // stretch.
 //
 //   cold --core C --dwell-ms D --sizes N,... --mem-sizes B,... --seconds S
@@ -59,7 +59,7 @@
 // timings at most: carry refuses an S and G that could come to more passes,
 // and hop more rounds.
 #define _GNU_SOURCE
-#include "loadgen_common.h"
+#include "common.h"
 #include <errno.h>
 #include <linux/futex.h>
 #include <pthread.h>
@@ -83,43 +83,6 @@
 #define LINE_WORDS (LINE_BYTES / sizeof(size_t))
 #define WARM_WALKS 3
 #define MAX_TIMINGS 10000000L
-
-static atomic_bool running = true;
-
-static void on_signal(int)
-{
-	atomic_store_explicit(&running, false, memory_order_relaxed);
-}
-
-static void install_signals(void)
-{
-	// No SA_RESTART: A signal ends a sleep or a futex wait, so the loop sees
-	// running at once.
-	struct sigaction sa = {0};
-	sa.sa_handler = on_signal;
-	sigemptyset(&sa.sa_mask);
-	sigaction(SIGINT, &sa, nullptr);
-	sigaction(SIGTERM, &sa, nullptr);
-}
-
-static bool keep_going(void)
-{
-	return atomic_load_explicit(&running, memory_order_relaxed);
-}
-
-static void name_self(const char *name)
-{
-	prctl(PR_SET_NAME, name, 0, 0, 0);
-}
-
-// pin_to, saying whether the kernel took it.
-static bool pinned_to(long cpu)
-{
-	cpu_set_t set;
-	CPU_ZERO(&set);
-	CPU_SET(cpu, &set);
-	return sched_setaffinity(0, sizeof(set), &set) == 0;
-}
 
 static void dwell(long ms)
 {
@@ -201,14 +164,6 @@ static void print_us(const int64_t *ns, size_t n)
 		printf("%.3f\n", (double)ns[i] / 1000.0);
 }
 
-// Asleep to an absolute deadline, or until a signal ends the run.
-static void sleep_until(uint64_t deadline)
-{
-	struct timespec dl = { (time_t)(deadline / NSEC_PER_SEC), (long)(deadline % NSEC_PER_SEC) };
-	while (keep_going() && clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &dl, nullptr) == EINTR)
-		;
-}
-
 // The next of a seeded run of stretches about `ns`, each from half of it to
 // one and a half times it.
 static uint64_t spread(unsigned long *r, uint64_t ns)
@@ -222,7 +177,7 @@ static int run_cold(long core, long dwell_ms, const unsigned long *sizes, int ns
 {
 	install_signals();
 	name_self("prism-cold");
-	if (!pinned_to(core)) {
+	if (!pin_to((int)core)) {
 		perror("load cold: cpu");
 		return 1;
 	}
@@ -368,7 +323,7 @@ static int run_starve(long core, long seconds)
 {
 	install_signals();
 	name_self("prism-starve");
-	if (!pinned_to(core)) {
+	if (!pin_to((int)core)) {
 		perror("load starve: cpu");
 		return 1;
 	}
@@ -681,7 +636,7 @@ static int run_hop(enum distance to, unsigned long bytes, long rounds)
 	size_t done = 0;
 	bool moved = true;
 	for (long i = 0; i < rounds && keep_going(); i++) {
-		moved = pinned_to(home);
+		moved = pin_to(home);
 		if (!moved)
 			break;
 		for (int w = 0; w < WARM_WALKS; w++)
@@ -689,7 +644,7 @@ static int run_hop(enum distance to, unsigned long bytes, long rounds)
 		uint64_t t0 = now_ns();
 		mem_sink = walk(set, lines);
 		uint64_t here = now_ns() - t0;
-		moved = pinned_to(away);
+		moved = pin_to(away);
 		if (!moved)
 			break;
 		t0 = now_ns();
@@ -709,7 +664,7 @@ static int run_pulse(long core, long on_us, long off_us, long seconds)
 	install_signals();
 	name_self("prism-pulse");
 	prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0);
-	if (!pinned_to(core)) {
+	if (!pin_to((int)core)) {
 		perror("load pulse: cpu");
 		return 1;
 	}
@@ -745,17 +700,6 @@ static int usage(void)
 			"       load hop --to sibling|l3|far --mem B --rounds N\n"
 			"       load pulse --core C --on-us N --off-us M --seconds S\n");
 	return 2;
-}
-
-static bool parse_long(const char *s, long lo, long hi, long *out)
-{
-	char *end = nullptr;
-	errno = 0;
-	long v = strtol(s, &end, 10);
-	if (errno || !end || end == s || *end || v < lo || v > hi)
-		return false;
-	*out = v;
-	return true;
 }
 
 // Comma-separated whole numbers, each from 1 to `hi`, at most MAX_SIZES.

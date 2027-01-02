@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 
+use prism_core::paths::TMP;
 use prism_core::user::User;
-use prism_records::{Layout, TMP, file_safe};
+use prism_records::{Layout, file_safe};
 
 fn someone() -> User {
     User { name: "someone".into(), uid: 1234, gid: 1234, home: PathBuf::from("/home/someone") }

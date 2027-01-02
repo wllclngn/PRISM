@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{as_helper, fixture, signal, until_ready};
+use common::{HELPER, as_helper, fixture, on_its_own, signal, until_ready};
 use prism_core::boxlock::{self, BoxLock, Hold, Holder};
 use prism_core::child::{self, Spawn};
 use prism_core::{guard, journal};
@@ -40,14 +40,8 @@ fn helper() {
 fn taken_under(launcher: &[&OsStr], path: &Path) -> (Vec<String>, Vec<String>) {
     let mut words: Vec<OsString> = launcher.iter().map(|word| word.to_os_string()).collect();
     words.push(std::env::current_exe().expect("the test binary").into_os_string());
-    words.extend(["--exact", "helper", "--nocapture", "--test-threads=1", "--quiet"].map(OsString::from));
-    let out = Command::new(&words[0])
-        .args(&words[1..])
-        .env("PRISM_TEST_ROLE", "take")
-        .env("PRISM_TEST_LOCK", path)
-        .env_remove("PRISM_CHILD")
-        .env_remove("PRISM_FLOOR")
-        .env_remove("PRISM_LOG")
+    words.extend(HELPER.map(OsString::from));
+    let out = on_its_own(Command::new(&words[0]).args(&words[1..]).env("PRISM_TEST_ROLE", "take").env("PRISM_TEST_LOCK", path))
         .output()
         .expect("the launcher runs");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));

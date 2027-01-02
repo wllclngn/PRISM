@@ -9,13 +9,13 @@ use prism_core::boxlock::{BoxLock, Hold};
 use prism_core::child::Ended;
 use prism_core::user::User;
 use prism_suite::file::{self, Project};
-use prism_suite::run::{End, Ran, Stand, Verdict, judged, run, typed};
+use prism_suite::run::{End, Ran, Stand, Verdict, run_step, typed, verdict};
 
 /// The project at `root` whose one step runs `script` in sh, with `more`
 /// words of the step's.
 fn sh(root: &Path, script: &str, more: &str) -> Project {
     let text = format!("project = \"x\"\n[[step]]\nname = \"a\"\nrun = [\"sh\", \"-c\", {}]\n{more}\n", toml(script));
-    let read = file::parse(&text, root, Path::new("/home/u"));
+    let read = file::suite_of(&text, root, Path::new("/home/u"));
     assert_eq!(read.faults, Vec::<String>::new());
     read.project
 }
@@ -29,8 +29,8 @@ fn toml(s: &str) -> String {
 fn ran(project: &Project, scratch: Option<&Path>, stand: Option<Stand>) -> (Ran, (Verdict, String), String) {
     let step = &project.steps[0];
     let log = fixture("log").join("a.log");
-    let ran = run(project, step, &User::invoking().unwrap(), &log, scratch, stand, None);
-    let judged = judged(step, &ran);
+    let ran = run_step(project, step, &User::invoking().unwrap(), &log, scratch, stand, None);
+    let judged = verdict(step, &ran);
     (ran, judged, fs::read_to_string(&log).unwrap_or_default())
 }
 
@@ -103,8 +103,8 @@ fn a_step_starts_through_the_program_it_is_handed() {
     std::os::unix::fs::symlink("/usr/bin/env", &link).unwrap();
     let project = sh(&dir, "echo \"$0|$(ps -o ppid= -p $$ | tr -d ' ')\"", "limit = \"1m\"");
     let log = dir.join("a.log");
-    let ran = run(&project, &project.steps[0], &User::invoking().unwrap(), &log, None, None, Some(&link));
-    assert_eq!(judged(&project.steps[0], &ran), (Verdict::Pass, String::new()));
+    let ran = run_step(&project, &project.steps[0], &User::invoking().unwrap(), &log, None, None, Some(&link));
+    assert_eq!(verdict(&project.steps[0], &ran), (Verdict::Pass, String::new()));
     let printed = fs::read_to_string(&log).unwrap();
     assert!(printed.starts_with(&format!("$ cd {} && sh -c ", dir.display())), "the command is said as the file has it: {printed}");
     assert_eq!(printed.lines().last(), Some(format!("sh|{}", std::process::id()).as_str()), "and it is this process's child, env(1) having become it");

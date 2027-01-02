@@ -12,7 +12,8 @@ use prism_core::changes::Changes;
 use prism_core::child::{Child, NotReady, Output};
 use prism_core::guard;
 use prism_core::log;
-use prism_core::tools::{on_path, quote};
+use prism_core::montauk::{ATTACHED, TRACE, TRACE_OUT};
+use prism_core::tools::{self, MONTAUK, quote};
 
 use crate::boot::{self, Fault, Up};
 
@@ -29,22 +30,24 @@ const ATTACH: Duration = Duration::from_secs(60);
 /// How long it gets to write out what it still holds.
 const WRITES: Duration = Duration::from_secs(180);
 
-/// What montauk prints once its trace has attached, whatever else it makes
-/// then: Every process that starts from there on is followed.
-const ATTACHED: &str = "eBPF trace attached";
-
 /// Why `words` record no guest's command: None where they do.
-pub fn refused(words: &[String]) -> Option<String> {
+pub fn words_refusal(words: &[String]) -> Option<String> {
     let given = |flag: &str| words.iter().any(|word| word.split('=').next() == Some(flag));
-    if !given("--trace") {
-        return Some("--montauk takes montauk's own words for a trace, --trace PATTERN among them".into());
+    if !given(TRACE) {
+        return Some(format!("--montauk takes montauk's own words for a trace, {TRACE} PATTERN among them"));
     }
-    given("--trace-out").then(|| format!("--montauk takes no --trace-out: The capture comes back as {CAPTURE} in the run's folder"))
+    given(TRACE_OUT).then(|| format!("--montauk takes no {TRACE_OUT}: The capture comes back as {CAPTURE} in the run's folder"))
+}
+
+/// The box's montauk, which a guest records with and every cell's image
+/// holds: The refusal of a box without it.
+pub(crate) fn montauk() -> Result<PathBuf, String> {
+    tools::montauk("The guest records with the box's own")
 }
 
 /// What this box lacks to record in a guest, with its fix.
 pub fn lack() -> Option<String> {
-    on_path("montauk").is_none().then(|| "montauk is not on PATH: The guest records with the box's own".to_string())
+    montauk().err()
 }
 
 /// montauk at work in a guest.
@@ -58,14 +61,14 @@ impl Recording {
     /// from its first process. One that does not attach is no recording, and
     /// the run ends ahead of its command.
     pub(crate) fn start(up: &mut Up, words: &[String], armed: &[(String, String)], folder: &Path) -> Result<Recording, Fault> {
-        let Some(montauk) = on_path("montauk") else { return Err(Fault::Setup(lack().unwrap_or_default())) };
+        let montauk = montauk().map_err(Fault::Setup)?;
         log::info(format!("montauk records in the guest: {}", words.join(" ")));
         // The file itself where the name is a link, under no folder of the host's.
         let pack = ["tar", "-P", "-h", "--transform", "s,.*/,,", "-cf", "-"].into_iter().map(OsString::from).chain([montauk.into()]);
         up.carry_in(&pack.collect::<Vec<_>>(), &format!("sudo mkdir -p {AT}/run/montauk/providers && sudo tar --no-same-owner -xf - -C {AT}"))
             .map_err(|e| Fault::Failed(format!("montauk: {e}")))?;
         let words: Vec<String> = words.iter().map(|word| quote(word)).collect();
-        let own = format!("echo $$ >{AT}/pid; exec {AT}/montauk {} --trace-out {AT}/{CAPTURE}", words.join(" "));
+        let own = format!("echo $$ >{AT}/pid; exec {AT}/{MONTAUK} {} {TRACE_OUT} {AT}/{CAPTURE}", words.join(" "));
         let armed: String = armed.iter().map(|(name, value)| format!(" {name}={}", quote(value))).collect();
         let kept = folder.join(LOG);
         // What a run before this one left there is no word of this one.

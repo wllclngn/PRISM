@@ -38,7 +38,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "prism"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "prism-arms",
  "prism-bench",
@@ -54,14 +54,14 @@ dependencies = [
 
 [[package]]
 name = "prism-arms"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "prism-core",
 ]
 
 [[package]]
 name = "prism-bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "prism-core",
  "serde",
@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "prism-capture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "prism-core",
  "serde",
@@ -80,32 +80,32 @@ dependencies = [
 
 [[package]]
 name = "prism-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "prism-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "prism-core",
 ]
 
 [[package]]
 name = "prism-records"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "prism-core",
 ]
 
 [[package]]
 name = "prism-sched"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "prism-core",
 ]
 
 [[package]]
 name = "prism-suite"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "prism-core",
  "toml",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "prism-vm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "prism-core",
  "serde_json",
@@ -122,7 +122,7 @@ dependencies = [
 
 [[package]]
 name = "prism-work"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "prism-core",
 ]

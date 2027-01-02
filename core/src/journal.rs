@@ -30,6 +30,7 @@ use crate::changes;
 use crate::child::{self, Output, Patience, Spawn};
 use crate::guard::{ORDER, Stage};
 use crate::log;
+use crate::paths;
 use crate::sys;
 use crate::user;
 
@@ -209,7 +210,7 @@ pub(crate) fn note_box() {
 /// Since when the run `pid` that started at `start` has the box, as its
 /// journal says: None for one that is no PRISM, or another user's.
 pub(crate) fn box_since(pid: u32, start: u64) -> Option<SystemTime> {
-    let text = fs::read(user::runtime().join("runs").join(format!("{pid}-{start}.journal"))).ok()?;
+    let text = fs::read(paths::journals().join(format!("{pid}-{start}.journal"))).ok()?;
     read(&text).since.map(|secs| UNIX_EPOCH + Duration::from_secs(secs))
 }
 
@@ -446,9 +447,8 @@ fn recover_stale(dir: &Path) {
 /// anyone may make names in, as it does in a session that names no runtime
 /// directory, it is taken as any folder of PRISM's there is.
 fn dir() -> io::Result<PathBuf> {
-    let base = user::runtime();
-    user::make_dirs(&base, None)?;
-    let dir = base.join("runs");
+    user::make_dirs(&paths::runtime(), None)?;
+    let dir = paths::journals();
     match DirBuilder::new().mode(0o700).create(&dir) {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
         _ => {}

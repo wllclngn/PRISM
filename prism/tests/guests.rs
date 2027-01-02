@@ -9,44 +9,21 @@
 //! named. PRISM keeps its runs, its builds and the box's lock in folders of
 //! the user's, so the case puts folders of its own over them, in a mount
 //! namespace nothing else sees.
-#[path = "../../lanes/vm/tests/common/mod.rs"]
+//!
+//! One case runs the box's own pass beside a ticket's, with no root and
+//! nothing loaded: In a user and mount namespace of its own, over a root of
+//! its own, PRISM is root, a stand-in scheduler loads by writing sched_ext's
+//! files into a folder bound in their place, and a stand-in montauk records.
 mod common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use common::{MKFS, QEMU, QEMU_IMG, compile, fixture, image_needs, kept, program, stand_in};
+use common::{MKFS, PRISM, QEMU, QEMU_IMG, TRACER, compile, fixture, image_needs, kept, program, stand_in, text, vm};
 use prism_bench::{PASS, Unread};
 use prism_core::sha256;
 use prism_core::user::User;
-
-/// What puts the case's folders in place, each named with the place it
-/// takes, and starts the rest of its words as the user again.
-const APART: &str = r#"u=$1; g=$2; shift 2
-while [ "$1" != -- ]; do mkdir -p "$1" "$2" && mount --bind "$1" "$2" || exit 99; shift 2; done
-shift
-exec unshare -U --map-user="$u" --map-group="$g" "$@""#;
-
-/// prism vm for the case in `dir`.
-fn vm(dir: &Path, words: &[&str]) -> Output {
-    let me = User::invoking().expect("the invoking user");
-    let (uid, gid) = (me.uid.to_string(), me.gid.to_string());
-    let path = format!("{}:{}", dir.join("bin").display(), std::env::var("PATH").unwrap_or_default());
-    let mut cmd = Command::new("unshare");
-    cmd.args(["-Urm", "sh", "-c", APART, "sh", &uid, &gid]);
-    for (own, place) in [("cache", me.home.join(".cache/prism")), ("tmp", "/tmp/prism".into()), ("build", "/tmp/PRISM-build".into())] {
-        cmd.arg(dir.join(own)).arg(place);
-    }
-    cmd.arg("--").arg(env!("CARGO_BIN_EXE_prism")).arg("vm").args(words);
-    cmd.env("PATH", path).env("XDG_RUNTIME_DIR", dir.join("run")).env("GIT_CONFIG_GLOBAL", "/dev/null");
-    cmd.env_remove("PRISM_CHILD").env_remove("PRISM_FLOOR").env_remove("PRISM_LOG");
-    cmd.output().expect("unshare, of util-linux")
-}
-
-fn text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
-}
 
 /// Where the case has what PRISM named `path`, a file of its runs or of
 /// its reports.
@@ -58,6 +35,18 @@ fn own(dir: &Path, path: &str) -> PathBuf {
         (None, Some(rel)) => dir.join("tmp").join(rel),
         (None, None) => panic!("{path} is in neither folder of PRISM's"),
     }
+}
+
+/// The date a report's head gives, held to the stamp in the name of the
+/// file at `path`: The same second, with how far it stood from UTC.
+fn dated(report: &str, path: &str) -> String {
+    let date = report.lines().find_map(|line| line.strip_prefix("DATE:        ")).unwrap_or_else(|| panic!("no date in:\n{report}"));
+    let (second, offset) = date.split_at(date.len().min(19));
+    let stamp = second.replace(['-', ':'], "").replace(' ', "-");
+    assert!(stamp.len() == 15 && path.contains(&format!("-{stamp}")), "{date} is not the stamp of {path}");
+    let zone = offset.as_bytes();
+    assert!(zone.len() == 6 && zone[0] == b' ' && (zone[1] == b'+' || zone[1] == b'-') && zone[2..].iter().all(u8::is_ascii_digit), "{date}");
+    date.to_string()
 }
 
 /// Each string under `key` in the one document PRISM printed, in order.
@@ -129,23 +118,6 @@ needs = "cmd"
 [[cell.phase]]
 name = "p"
 proc = [{ run = ["sh", "-c", "{cmd}"], span = "wall_s" }]
-"#;
-
-/// montauk --trace as the guest runs it: Writes down what it was given,
-/// attaches, writes its events where it was told and ends on SIGINT.
-const TRACER: &str = r#"#!/bin/sh
-prev= log= out= stream=
-for a in "$@"; do
-  case "$prev" in --log) log=$a ;; --trace-out) out=$a ;; --stream-out) stream=$a ;; esac
-  prev=$a
-done
-for a in "$@"; do printf '%s\n' "$a"; done > "$log/argv"
-printf 'dsq=%s storm=%s\n' "${MONTAUK_SCX_DSQ-}" "${MONTAUK_SCX_STORM-}" > "$log/env"
-trap 'exit 0' INT
-[ -n "$out" ] && printf events > "$out"
-[ -n "$stream" ] && printf events > "$stream"
-: > "$log/montauk_2026-12-25_17.prom"
-while :; do sleep 0.05; done
 "#;
 
 /// The box's montauk as it reads a capture: It keeps what it was asked and
@@ -285,6 +257,76 @@ record(b"@@END\n")
 shutdown("guest-shutdown")
 "#;
 
+/// What gives a pass of the box's own a root of its own: A tmpfs where every
+/// folder on the way to the case's scheduler is the case's, the box's /usr,
+/// /etc, /proc, /sys and /dev beside it, and folders of the case's in the
+/// place of sched_ext's, of PRISM's runs and of root's home. PRISM runs
+/// there from the case's folder, as root.
+const ROOTED: &str = r#"R="$1/root"
+mount -t tmpfs -o mode=755 none "$R" || exit 99
+mkdir "$R/usr" "$R/etc" "$R/proc" "$R/sys" "$R/dev" "$R/tmp" "$R/tmp/prism" "$R/run" "$R/root" "$R/w" "$R/b" "$R/var" || exit 99
+ln -s usr/bin "$R/bin" && ln -s usr/bin "$R/sbin" && ln -s usr/lib "$R/lib" && ln -s usr/lib "$R/lib64" || exit 99
+for d in usr etc proc sys dev; do mount --rbind "/$d" "$R/$d" || exit 99; done
+mount --bind "$1/home" "$R/root" && mount --bind "$1/tmp" "$R/tmp/prism" && mount --bind "$1" "$R/w" && mount --bind "$2" "$R/b" || exit 99
+mount --bind "$1/sched_ext" "$R/sys/kernel/sched_ext" || exit 99
+shift 2
+exec chroot "$R" /usr/bin/env -i PATH=/w/bin:/usr/bin HOME=/root sh -c 'cd /w && exec /b/prism "$@"' sh "$@""#;
+
+/// A scheduler as the box's pass loads one: sched_ext's own word, in the
+/// folder that stands in its place, names it until it is told to stop.
+const SCHEDULER: &str = r#"#!/bin/sh
+@VERSION@
+r=/sys/kernel/sched_ext
+trap 'rm -f $r/root/ops; echo disabled > $r/state; exit 0' TERM INT
+mkdir -p $r/root
+echo enabled > $r/state
+echo "${0##*/}" > $r/root/ops
+while :; do sleep 0.05; done
+"#;
+
+/// The box's montauk for a pass of its own: The guest's recorder and the
+/// box's reader in one, on a box that tells no temperature and ranks no
+/// process, as a guest tells neither.
+const BOTH: &str = r#"#!/bin/sh
+case "$1" in
+  --json) echo '{}' ;;
+  --anomalies) echo '{"anomalies":[]}' ;;
+  --trace) exec /w/bin/tracer "$@" ;;
+  *) exec /w/bin/analyzer "$@" ;;
+esac
+"#;
+
+/// The case's folder for a pass of the box's own, at /w under its root: The
+/// bench, a scheduler that is a script, the one montauk and the sublimation
+/// PATH finds, which that root's PATH would not.
+fn rooted(dir: &Path) -> PathBuf {
+    let host = dir.join("host");
+    for folder in ["bin", "home", "tmp", "sched_ext", "state", "root"] {
+        fs::create_dir_all(host.join(folder)).unwrap();
+    }
+    fs::write(host.join("sched_ext/state"), "disabled\n").unwrap();
+    fs::write(host.join("t.toml"), BENCH).unwrap();
+    // Three schedulers: One that says its version, one that answers the
+    // word with nothing and one that takes it for none and loads.
+    let scheduler = |asked: &str| SCHEDULER.replace("@VERSION@", asked);
+    let schedulers = [("sched", scheduler("[ \"$1\" = --version ] && { echo 'sched 1.2.3'; exit 0; }")), ("mute", scheduler("[ \"$1\" = --version ] && exit 0")), ("deaf", scheduler(":"))];
+    let tools = [("montauk", BOTH.to_string()), ("tracer", TRACER.to_string()), ("analyzer", ANALYZER.replace("@STATE@", "/w/state"))];
+    for (tool, body) in schedulers.into_iter().chain(tools) {
+        program(&host.join("bin").join(tool), &body);
+    }
+    let found = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).map(|folder| folder.join("sublimation")).find(|path| path.is_file());
+    fs::copy(found.expect("sublimation on PATH"), host.join("bin/sublimation")).unwrap();
+    host
+}
+
+/// prism for the case in `host`, as root over a root of its own.
+fn boxed(host: &Path, words: &[&str]) -> Output {
+    let own = Path::new(PRISM).parent().expect("the folder the binary stands in");
+    let mut cmd = Command::new("unshare");
+    cmd.args(["-Urm", "sh", "-c", ROOTED, "sh"]).arg(host).arg(own).args(words);
+    cmd.output().expect("unshare, of util-linux")
+}
+
 /// A directory for the case: The stand-ins, a montauk for the box and one
 /// for the guest, the guest the stand-in QEMU plays, an image kernel, a
 /// scheduler that is a file, the bench and a ticket of two cells that names
@@ -303,7 +345,11 @@ fn staged(name: &str) -> PathBuf {
     fs::write(dir.join("state/guest.py"), GUEST).unwrap();
     fs::create_dir_all(dir.join("boot")).unwrap();
     fs::write(dir.join("boot/vmlinuz"), "an image the stand-in boots\n").unwrap();
-    compile(&dir.join("have/sched"), "#include <unistd.h>\nint main(void) { pause(); return 0; }\n");
+    compile(
+        &dir.join("have/sched"),
+        "#include <stdio.h>\n#include <string.h>\n#include <unistd.h>\n\
+         int main(int c, char **v) { if (c > 1 && !strcmp(v[1], \"--version\")) { puts(\"sched 1.2.3\"); return 0; } pause(); return 0; }\n",
+    );
     fs::write(dir.join("t.toml"), BENCH).unwrap();
     let ticket = format!(
         "[ticket]\nid = \"prism-cli/bench#1\"\n[run]\nsmp = 4\nthreads = 1\nmem = \"1G\"\nphases = [\"attach\", \"detach\"]\n\
@@ -356,8 +402,8 @@ fn a_ticket_s_bench_runs_in_each_cell_s_guest_and_the_box_reads_each_kernel_s_pa
     assert_eq!((unloaded.scheduler.as_str(), loaded.scheduler.as_str()), ("eevdf", "sched"));
     assert_eq!(unloaded.machine, loaded.machine);
     assert!(eevdf.join(PASS).is_file() && new.join("plain/2/p-a-0.txt").is_file());
-    assert_eq!(fs::read_dir(dir.join("tmp/vm-matrix/passes")).unwrap().count(), 0, "no pass is left where its boot laid it");
-    assert_eq!(fs::read_dir(dir.join("tmp/vm-matrix/captures/prism-cli-bench-1")).unwrap().count(), 0, "each run's own image and its draws' files go with the run");
+    assert_eq!(fs::read_dir(dir.join("tmp/vm/passes")).unwrap().count(), 0, "no pass is left where its boot laid it");
+    assert_eq!(fs::read_dir(dir.join("tmp/vm/captures/prism-cli-bench-1")).unwrap().count(), 0, "each run's own image and its draws' files go with the run");
 
     // A draw recorded under its cell's own trace table with the ticket's
     // probes beside it, the scheduler's process traced by its name, and its
@@ -371,7 +417,7 @@ fn a_ticket_s_bench_runs_in_each_cell_s_guest_and_the_box_reads_each_kernel_s_pa
         let after = |flag: &str| said.iter().position(|w| *w == flag).map(|i| said[i + 1]);
         assert_eq!((after("--trace"), after("--trace-classes")), (Some(traced), Some("exec,exit,comm")), "{argv}");
         assert!(after("--stream-out").is_some_and(|port| port.ends_with(".draw0.bin")) && !said.contains(&"--trace-out"), "{argv}");
-        assert_eq!(fs::read_to_string(draw.join("env")).unwrap(), "dsq= storm=1\n");
+        assert_eq!(fs::read_to_string(draw.join("env")).unwrap(), "dsq= storm=1 placed=\n");
     }
     // The box's montauk read each capture where it was put, and nothing else.
     let asked = kept(&dir, "montauk.log");
@@ -389,9 +435,10 @@ fn a_ticket_s_bench_runs_in_each_cell_s_guest_and_the_box_reads_each_kernel_s_pa
     let binary = sha256::hex_of_file(&dir.join("have/sched")).unwrap();
     let report = fs::read_to_string(own(&dir, &report_at)).unwrap();
     let head = format!(
-        "PRISM T\nPRISM:       {}\nTICKET:      prism-cli/bench#1\nKERNEL:      stock\nTOPOLOGY:    1x4x1\nGUEST:       {}\nITERATIONS:  2\nMAX CPUS:    {online}\n\
-         BUILD:       sched (new): binary {}\n\n[{online} CORES]\n",
+        "PRISM T\nPRISM:       {}\nDATE:        {}\nKERNEL:      stock\nTICKET:      prism-cli/bench#1\nTOPOLOGY:    1x4x1\nGUEST:       {}\nITERATIONS:  2\nMAX CPUS:    {online}\n\
+         BUILD:       sched (new): sched 1.2.3, binary {}\n\n[{online} CORES]\n",
         env!("CARGO_PKG_VERSION"),
+        dated(&report, &report_at),
         loaded.machine.said(),
         &binary[..12]
     );
@@ -418,13 +465,14 @@ fn a_ticket_s_bench_runs_in_each_cell_s_guest_and_the_box_reads_each_kernel_s_pa
     }
     let info = |n: u32| {
         format!(
-            "prism_t_info{{prism_version=\"{}\",ticket=\"prism-cli/bench#1\",kernel=\"stock\",topology=\"1x4x1\",guest=\"{}\",iteration=\"{n}\",iterations=\"2\"}} 1",
+            "prism_t_info{{prism_version=\"{}\",kernel=\"{}\",ticket=\"prism-cli/bench#1\",topology=\"1x4x1\",guest=\"{}\",iteration=\"{n}\",iterations=\"2\"}} 1",
             env!("CARGO_PKG_VERSION"),
+            loaded.machine.release,
             loaded.machine.said()
         )
     };
     has(&first, info(1));
-    has(&first, format!("prism_arm{{scheduler=\"sched (new)\",binary=\"{binary}\"}} 1"));
+    has(&first, format!("prism_arm{{scheduler=\"sched (new)\",binary=\"{binary}\",version=\"sched 1.2.3\"}} 1"));
     assert!(!first.contains("prism_arm{scheduler=\"eevdf\"") && !first.contains("cell=\"built\""), "{first}");
     let second = fs::read_to_string(own(&dir, &metrics[1])).unwrap();
     has(&second, info(2));
@@ -478,5 +526,131 @@ fn a_ticket_s_bench_runs_in_each_cell_s_guest_and_the_box_reads_each_kernel_s_pa
     assert_eq!(kept(&dir, "montauk.log").len(), 8, "a pass that is not there is asked nothing of");
 
     // The case's images are a debug build's binary several times over.
-    let _ = fs::remove_dir_all(dir.join("cache/vm-matrix/images"));
+    let _ = fs::remove_dir_all(dir.join("cache/vm/images"));
+}
+
+#[test]
+fn a_draw_the_box_recorded_and_one_a_guest_kept_read_one_record_alike() {
+    let dir = staged("alike");
+    let (ticket, bench) = (dir.join("ticket.toml").display().to_string(), dir.join("t.toml").display().to_string());
+    let out = vm(&dir, &["run", &ticket, "--bench", &bench, "--json"]);
+    let (doc, log) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{log}{doc}");
+    let guests = fs::read_to_string(own(&dir, &strings(&doc, "report").pop().expect("the guests' report"))).unwrap();
+    let guests_rows = fs::read_to_string(own(&dir, &strings(&doc, "metrics")[0])).unwrap();
+
+    // The box's own pass over the same file, under the same two arms at the
+    // width the guests' kernel showed, which here is this machine's.
+    let host = rooted(&dir);
+    let online = prism_host::parse_list(&fs::read_to_string("/sys/devices/system/cpu/online").unwrap()).len().to_string();
+    let out = boxed(&host, &["bench", "t.toml", "--schedulers", "eevdf", "--arm", "new=/w/bin/sched", "--cores", &online, "--json"]);
+    let (doc, log) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{log}{doc}");
+    assert!(log.contains("[INFO]   Schedulers: eevdf, sched (new)\n") && log.contains("[INFO]   Recorded draws: traced (/w/bin/montauk)\n"), "{log}");
+    let under = |path: &str| host.join("home").join(path.strip_prefix("/root/").unwrap_or_else(|| panic!("{path} is not under root's home")));
+    let boxes = fs::read_to_string(under(&strings(&doc, "report")[0])).unwrap();
+    let boxes_rows = fs::read_to_string(under(&strings(&doc, "proms")[0])).unwrap();
+
+    // The draw's table in each report, from its heading to the blank line
+    // that ends it: The cell's reading and the one montauk took of the
+    // capture, a column an arm.
+    let table = |report: &str| {
+        let from = report.find("RECORDED TRACED, ").unwrap_or_else(|| panic!("no draw's table in:\n{report}"));
+        report[from..].split("\n\n").next().unwrap_or_default().to_string()
+    };
+    assert!(table(&boxes).ends_with("\nMEAN                                  2           2\nEXITS                                 2           2"), "{boxes}");
+    assert_eq!(table(&boxes), table(&guests));
+
+    // Every row of the draw in each .prom, a guest's apart from the box's by
+    // the kernel and the machine its rows name and by nothing else.
+    let rows = |prom: &str| prom.lines().filter(|l| l.starts_with("prism_t_recorded")).map(|l| l.replace("kernel=\"stock\",topology=\"1x4x1\",", "")).collect::<Vec<_>>();
+    assert_eq!(rows(&boxes_rows).len(), 6, "{boxes_rows}");
+    assert_eq!(rows(&boxes_rows), rows(&guests_rows));
+
+    // Each read its capture by the same words to montauk, the folder aside.
+    let asked = |log: Vec<String>| log.iter().filter_map(|line| line.split_once("/traced/draw").map(|(_, words)| words.to_string())).collect::<Vec<_>>();
+    let by_the_box = fs::read_to_string(host.join("state/montauk.log")).unwrap().lines().map(String::from).collect();
+    assert_eq!(asked(by_the_box), asked(kept(&dir, "montauk.log")));
+
+    let _ = fs::remove_dir_all(dir.join("cache/vm/images"));
+}
+
+/// A run of the box's own says when it began, with how far that stood from
+/// UTC, and names the machine it ran on as a guest's run names its guest's:
+/// In its report's head, and its kernel on each .prom's _info, which no row
+/// repeats.
+#[test]
+fn a_run_of_the_box_s_own_names_its_moment_its_machine_and_its_kernel() {
+    let dir = fixture("box-machine");
+    let host = rooted(&dir);
+    // The one width a root of a namespace's own can run at takes no CPU away.
+    let online = prism_host::parse_list(&fs::read_to_string("/sys/devices/system/cpu/online").unwrap()).len().to_string();
+    let out = boxed(&host, &["bench", "t.toml", "--schedulers", "eevdf", "--cells", "plain", "--cores", &online, "--no-trace", "--json"]);
+    let (doc, log) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{log}{doc}");
+    let under = |path: &str| host.join("home").join(path.strip_prefix("/root/").unwrap_or_else(|| panic!("{path} is not under root's home")));
+    let at = strings(&doc, "report").remove(0);
+    let report = fs::read_to_string(under(&at)).unwrap();
+    let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap().trim().to_string();
+    let model = prism_host::cpu_model(&fs::read_to_string("/proc/cpuinfo").unwrap());
+    let mut head = format!("PRISM T\nPRISM:       {}\nDATE:        {}\nMACHINE:     Linux {release}, ", env!("CARGO_PKG_VERSION"), dated(&report, &at));
+    assert!(report.starts_with(&head), "{report}");
+    head = report.lines().skip(4).take(2).collect::<Vec<_>>().join("\n");
+    let want = match &model {
+        Some(model) => format!("CPU:         {model}\nITERATIONS:  1"),
+        None => "ITERATIONS:  1\nMAX CPUS:    ".to_string(),
+    };
+    assert!(head.starts_with(&want), "{report}");
+    let prom = fs::read_to_string(under(&strings(&doc, "proms")[0])).unwrap();
+    let info = format!("prism_t_info{{prism_version=\"{}\",kernel=\"{release}\",iteration=\"1\",iterations=\"1\"}} 1", env!("CARGO_PKG_VERSION"));
+    assert!(prom.lines().any(|line| line == info), "no {info} in:\n{prom}");
+    assert_eq!(prom.lines().filter(|line| line.contains("kernel=")).count(), 1, "{prom}");
+}
+
+#[test]
+fn a_run_names_the_version_each_scheduler_answers_and_goes_on_where_one_gives_none() {
+    let dir = fixture("box-versions");
+    let host = rooted(&dir);
+    let online = prism_host::parse_list(&fs::read_to_string("/sys/devices/system/cpu/online").unwrap()).len().to_string();
+    let arms = ["--arm", "a=/w/bin/sched", "--arm", "b=/w/bin/mute", "--arm", "c=/w/bin/deaf"];
+    let out = boxed(&host, &[&["bench", "t.toml"][..], &arms, &["--cells", "plain", "--cores", &online, "--no-trace", "--json"]].concat());
+    let (doc, log) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{log}{doc}");
+    // Each was asked once, ahead of the run, and the two that gave no
+    // version are each said once: The one that loaded when asked was
+    // stopped at its bound, and left the box as it found it.
+    let said: Vec<&str> = log.lines().filter_map(|line| line.split_once("its rows name no version: ").map(|(_, why)| why)).collect();
+    assert_eq!(said, ["it printed nothing", "it gave no answer within 2 s and was stopped"], "{log}");
+    for (program, times) in [("sched", 0), ("mute", 1), ("deaf", 1)] {
+        assert_eq!(log.matches(&format!("[WARN]   /w/bin/{program}: its rows name no version: ")).count(), times, "{program}: {log}");
+    }
+    let first_arm = log.find("sched (a): ").unwrap_or_else(|| panic!("no arm ran: {log}"));
+    assert!(log.find("it gave no answer within").is_some_and(|asked| asked < first_arm), "{log}");
+    assert_eq!(fs::read_to_string(host.join("sched_ext/state")).unwrap(), "disabled\n");
+    let under = |path: &str| host.join("home").join(path.strip_prefix("/root/").unwrap_or_else(|| panic!("{path} is not under root's home")));
+    let digest = |program: &str| sha256::hex_of_file(&host.join("bin").join(program)).unwrap();
+    // The report's BUILD lines: The version where one was answered.
+    let report = fs::read_to_string(under(&strings(&doc, "report").remove(0))).unwrap();
+    let builds: Vec<&str> = report.lines().filter(|line| line.starts_with("BUILD:")).collect();
+    let want = [
+        format!("BUILD:       sched (a): sched 1.2.3, binary {}", &digest("sched")[..12]),
+        format!("BUILD:       mute (b): binary {}", &digest("mute")[..12]),
+        format!("BUILD:       deaf (c): binary {}", &digest("deaf")[..12]),
+    ];
+    assert_eq!(builds, want, "{report}");
+    // The .prom's build rows, and a reading of every arm: The run went on.
+    let prom = fs::read_to_string(under(&strings(&doc, "proms")[0])).unwrap();
+    let rows: Vec<&str> = prom.lines().filter(|line| line.starts_with("prism_arm{")).collect();
+    let want = [
+        format!("prism_arm{{scheduler=\"sched (a)\",binary=\"{}\",version=\"sched 1.2.3\"}} 1", digest("sched")),
+        format!("prism_arm{{scheduler=\"mute (b)\",binary=\"{}\"}} 1", digest("mute")),
+        format!("prism_arm{{scheduler=\"deaf (c)\",binary=\"{}\"}} 1", digest("deaf")),
+    ];
+    assert_eq!(rows, want, "{prom}");
+    for arm in ["sched (a)", "mute (b)", "deaf (c)"] {
+        assert!(prom.lines().any(|line| line.starts_with(&format!("prism_t_a_mean{{scheduler=\"{arm}\","))), "no reading of {arm}:\n{prom}");
+    }
+    // What --json gives of each arm's build.
+    assert_eq!(doc.matches("\"version\":\"sched 1.2.3\"").count(), 1, "{doc}");
+    assert_eq!(doc.matches("\"version\":null").count(), 2, "{doc}");
 }

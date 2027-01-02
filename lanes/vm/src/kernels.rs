@@ -386,7 +386,7 @@ pub fn ensure(k: &Kernel, rig: &Rig, me: &User, keep_build: bool) -> Result<Buil
         let _ = rig::stepped(rig::git(&rig.linux(), &["worktree".as_ref(), "remove".as_ref(), "--force".as_ref(), src.as_os_str()], me), &log_file, rig::SMALL, "git worktree");
     }
     if let Some(cleanup) = going {
-        guard::run(cleanup);
+        guard::undo_now(cleanup);
     }
     log::info(format!("{}: {release} at {}", k.label, dir.join("bzImage").display()));
     let Value::Object(identity) = identity else { unreachable!("an object") };

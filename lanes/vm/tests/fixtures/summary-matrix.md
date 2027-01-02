@@ -1,4 +1,4 @@
-### vm-matrix: [sched-ext/scx#3966](https://github.com/sched-ext/scx/issues/3966)
+### PRISM: [sched-ext/scx#3966](https://github.com/sched-ext/scx/issues/3966)
 
 scx_pandemonium: BPF verifier error on the bpf-next tree
 

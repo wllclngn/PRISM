@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use prism_core::child::Captured;
 use prism_core::user::{self, User};
-use prism_core::{sha256, tools};
+use prism_core::{paths, sha256, tools};
 
 /// The file an old tree and a build kept of one hold of themselves.
 pub const RECORD: &str = ".prism-old";
@@ -78,8 +78,8 @@ pub fn place(root: &Path, project: &str) -> PathBuf {
 
 /// Where the builds kept of a project's old trees stand under `home`, each
 /// in a folder named by its tree's digest.
-pub fn kept_at(home: &Path, project: &str) -> PathBuf {
-    home.join(".cache/prism/old").join(project)
+pub fn kept_under(home: &Path, project: &str) -> PathBuf {
+    paths::old_kept(home).join(project)
 }
 
 /// What git answered `what` with.
@@ -132,7 +132,7 @@ fn line(e: &Entry) -> String {
 }
 
 /// The digest of a tree of `files`, in their paths' order.
-pub fn digest(files: &[Entry]) -> String {
+pub fn tree_digest(files: &[Entry]) -> String {
     let mut sorted: Vec<&Entry> = files.iter().collect();
     sorted.sort_by(|a, b| a.path.cmp(&b.path));
     sha256::hex(sorted.into_iter().map(line).collect::<String>().as_bytes())
@@ -147,7 +147,7 @@ fn written(old: &Old) -> String {
 }
 
 /// The old tree or kept build that stands in `at`, by its record.
-pub fn read(at: &Path) -> Result<Old, String> {
+pub fn read_record(at: &Path) -> Result<Old, String> {
     let path = at.join(RECORD);
     let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let wrong = || format!("{} is no record of an old tree", path.display());
@@ -198,7 +198,7 @@ pub fn standing(at: &Path, me: &User) -> Standing {
         return Standing::Other(Some(why));
     }
     let record = at.join(RECORD);
-    match read(at) {
+    match read_record(at) {
         Ok(old) if !old.kept => Standing::Tree(old),
         Ok(_) => Standing::Other(Some(format!("{} is the record of a build PRISM kept", record.display()))),
         Err(_) if fs::symlink_metadata(&record).is_err() => Standing::Other(None),
@@ -299,7 +299,7 @@ pub fn make(folder: &Path, at: &Path, with: &[String], me: &User) -> Result<(Old
             }
         }
         let when = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let old = Old { at: at.to_path_buf(), kept: false, made: Made { from: folder.clone(), when, commit, dirty, tree: digest(&files) }, files };
+        let old = Old { at: at.to_path_buf(), kept: false, made: Made { from: folder.clone(), when, commit, dirty, tree: tree_digest(&files) }, files };
         fs::write(at.join(RECORD), written(&old)).map_err(|e| format!("{}: {e}", at.join(RECORD).display()))?;
         user::give_tree(at, Some(me)).map_err(|e| format!("{}: {e}", at.display()))?;
         Ok((old, folders))
@@ -406,7 +406,7 @@ pub fn make_of(folder: &Path, named: &str, at: &Path, with: &[String], me: &User
             }
         }
         let when = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let old = Old { at: at.to_path_buf(), kept: false, made: Made { from: folder.clone(), when, commit: commit.clone(), dirty: false, tree: digest(&files) }, files };
+        let old = Old { at: at.to_path_buf(), kept: false, made: Made { from: folder.clone(), when, commit: commit.clone(), dirty: false, tree: tree_digest(&files) }, files };
         fs::write(at.join(RECORD), written(&old)).map_err(|e| format!("{}: {e}", at.join(RECORD).display()))?;
         user::give_tree(at, Some(me)).map_err(|e| format!("{}: {e}", at.display()))?;
         Ok(old)
@@ -493,7 +493,7 @@ impl Old {
 
 /// The builds kept in `dir`, the latest tree's first.
 pub fn kept(dir: &Path) -> Vec<Old> {
-    let mut found: Vec<Old> = fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|kept| read(&kept.path()).ok()).filter(|old| old.kept).collect();
+    let mut found: Vec<Old> = fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|kept| read_record(&kept.path()).ok()).filter(|old| old.kept).collect();
     found.sort_by(|a, b| b.made.when.cmp(&a.made.when).then_with(|| a.made.tree.cmp(&b.made.tree)));
     found
 }
@@ -502,7 +502,7 @@ pub fn kept(dir: &Path) -> Vec<Old> {
 /// stands in.
 pub fn of_program(path: &Path) -> Option<Old> {
     let real = fs::canonicalize(path).ok()?;
-    real.ancestors().skip(1).find(|dir| dir.join(RECORD).is_file()).and_then(|dir| read(dir).ok())
+    real.ancestors().skip(1).find(|dir| dir.join(RECORD).is_file()).and_then(|dir| read_record(dir).ok())
 }
 
 /// The build the program at `path` is: Its digest, and the tree it was

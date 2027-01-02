@@ -3,10 +3,15 @@
 //! line through `answered`, which adds --json and reads the answer into a
 //! Rust type, and these are all PRISM asks of sublimation: count; quantile Q
 //! --nearest; min, max, mean, sum and stdev; where CLAUSE then count or mean;
-//! group 1 count, alone or after a where; describe --field N --integer, a
-//! column of whole numbers summed up; and search -n -a -F, the scan of a
-//! scheduler's output. A series of more files than sublimation's command
-//! line takes goes to it as one file on its stdin, their lines in turn.
+//! histogram --edges E1,E2.., how many values stand at or under each edge
+//! with how many there are and their sum, at once;
+//! group 1 count, alone or after a where; describe, a column's mean and
+//! spread at once, and under --field N --integer a column of whole numbers
+//! summed up; group 1 sum 2 then where, sort --keyed and head, what stands
+//! under each name summed, held to a bound, put in order and cut to its
+//! first few; and search -n -a -F, the scan of a scheduler's output. A
+//! series of more files than sublimation's command line takes goes to it as
+//! one file on its stdin, their lines in turn.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -53,6 +58,23 @@ impl Value {
 #[derive(Deserialize)]
 struct Answer {
     value: Option<f64>,
+}
+
+/// sublimation's histogram at edges: How many values stand at or under each
+/// edge, in the edges' order, how many there are and their sum. Of no value
+/// it answers the count alone.
+#[derive(Deserialize)]
+struct Counts {
+    n: u64,
+    #[serde(default)]
+    edges: Vec<AtOrUnder>,
+    #[serde(default)]
+    sum: f64,
+}
+
+#[derive(Deserialize)]
+struct AtOrUnder {
+    count: u64,
 }
 
 #[derive(Deserialize)]
@@ -160,6 +182,22 @@ pub(crate) fn answered<T: serde::de::DeserializeOwned>(verb: &[String], files: &
     serde_json::from_slice(&answer).map_err(|e| format!("{SUBLIMATION} {what}: its answer did not read: {e}"))
 }
 
+/// The lines sublimation's --json answers one command line with over
+/// `lines`, its stdin: None of no line, which it is not asked.
+pub(crate) fn lines_of(words: &[&str], lines: &str) -> Result<Vec<String>, String> {
+    if lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let what = words.join(" ");
+    let said = |e: io::Error| format!("{SUBLIMATION} {what}: its lines: {e}");
+    let mut file = tools::unnamed().map_err(said)?;
+    file.write_all(lines.as_bytes()).map_err(said)?;
+    file.seek(SeekFrom::Start(0)).map_err(said)?;
+    let answer = tools::sublimation(words, Some(file), &what)?;
+    let read: Lines = serde_json::from_slice(&answer).map_err(|e| format!("{SUBLIMATION} {what}: its answer did not read: {e}"))?;
+    Ok(read.lines)
+}
+
 fn verb(words: &[&str]) -> Vec<String> {
     words.iter().map(|w| w.to_string()).collect()
 }
@@ -198,16 +236,19 @@ pub fn read(r: &Reading, files: &[PathBuf], edges: &[f64]) -> Result<Value, Stri
             Ok(Value::Num(counted(files, format!("1 > {over}"))?.unwrap_or(0.0) / total))
         }
         Stat::Hist => {
-            let total = count(files)?.unwrap_or(0.0);
-            if total == 0.0 {
+            if files.is_empty() {
                 return Ok(Value::Missing);
             }
-            let mut cumulative = Vec::with_capacity(edges.len());
-            for edge in edges {
-                cumulative.push(counted(files, format!("1 <= {edge}"))?.unwrap_or(0.0) as u64);
+            let at = edges.iter().map(f64::to_string).collect::<Vec<_>>().join(",");
+            let read: Counts = answered(&verb(&["histogram", "--edges", &at]), files, &[])?;
+            if read.n == 0 {
+                return Ok(Value::Missing);
             }
-            let sum = ask(&verb(&["sum"]), files, &[])?.unwrap_or(0.0);
-            Ok(Value::Hist(Hist { edges: edges.to_vec(), cumulative, count: total as u64, sum }))
+            if read.edges.len() != edges.len() {
+                return Err(format!("{SUBLIMATION} histogram --edges {at}: {} edges answered of {}", read.edges.len(), edges.len()));
+            }
+            let cumulative = read.edges.iter().map(|edge| edge.count).collect();
+            Ok(Value::Hist(Hist { edges: edges.to_vec(), cumulative, count: read.n, sum: read.sum }))
         }
         Stat::TailMean => {
             let q = r.q.unwrap_or(0.5).to_string();
@@ -219,12 +260,10 @@ pub fn read(r: &Reading, files: &[PathBuf], edges: &[f64]) -> Result<Value, Stri
     }
 }
 
-/// The mean of the numbers in `file`, one a line.
-pub fn mean_of(file: &Path) -> Result<Option<f64>, String> {
-    ask(&verb(&["mean"]), &[file.to_path_buf()], &[])
-}
-
-/// The sample (n-1) standard deviation of the numbers in `file`.
-pub fn stdev_of(file: &Path) -> Result<Option<f64>, String> {
-    ask(&verb(&["stdev"]), &[file.to_path_buf()], &[])
+/// The mean of the numbers in `file`, one a line, and their sample (n-1)
+/// standard deviation where there are two or more: sublimation's describe,
+/// which says both. None where the file holds no number.
+pub fn mean_and_spread(file: &Path) -> Result<Option<(f64, Option<f64>)>, String> {
+    let said: Describe = answered(&verb(&["describe"]), &[file.to_path_buf()], &[])?;
+    Ok(said.mean.map(|mean| (mean, said.stdev.filter(|_| said.n >= 2))))
 }

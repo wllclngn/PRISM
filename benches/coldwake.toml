@@ -16,8 +16,8 @@
 # the measurement, so neither cell prints anything. COLD's capture carries
 # montauk's per-switch stream, whose idle boundaries say how long each CPU
 # idled before a wake, and its kick probes, whose records catch every kick the
-# scheduler sends, its own included. STARVE's capture carries neither, as the
-# Python's did, so its wake to run reads on the basis it was read on.
+# scheduler sends, its own included. STARVE's capture carries neither, since
+# neither report reads over it.
 
 name = "coldwake"
 title = "COLDWAKE"

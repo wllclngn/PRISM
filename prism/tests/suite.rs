@@ -1,15 +1,15 @@
 //! prism suite as a user runs it, over projects a case writes in the build's
 //! own folder. A case's run is no run of the box's: What it leaves in the
 //! box's folders of reports and logs is removed.
-#[path = "../../core/tests/common/mod.rs"]
 mod common;
 
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
-const PRISM: &str = env!("CARGO_BIN_EXE_prism");
+use common::{PRISM, on_its_own, text};
 
 /// A fresh folder for one case, with an empty one in it for its PATH.
 fn fixture(name: &str) -> PathBuf {
@@ -35,7 +35,7 @@ fn step(name: &str, script: &str, more: &str) -> String {
 /// PRISM as `cmd` starts it for the case in `dir`: Its PATH holds nothing,
 /// and it is no child of another PRISM's.
 fn clean(cmd: &mut Command, dir: &Path) {
-    cmd.env("PATH", dir.join("empty")).env("XDG_RUNTIME_DIR", dir).env_remove("PRISM_CHILD").env_remove("PRISM_FLOOR").env_remove("PRISM_LOG");
+    on_its_own(cmd.env("PATH", dir.join("empty")).env("XDG_RUNTIME_DIR", dir));
 }
 
 fn suite(dir: &Path, args: &[&str]) -> Output {
@@ -46,10 +46,6 @@ fn suite(dir: &Path, args: &[&str]) -> Output {
     drop_run(&text(&out.stdout));
     drop_run(&text(&out.stderr));
     out
-}
-
-fn text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
 }
 
 /// Remove what a run said it left: Its log, its report and its steps' own
@@ -325,8 +321,57 @@ fn a_runs_json_is_one_document_on_stdout_alone() {
     assert!(doc.starts_with("{\"steps\":[{\"project\":\"x\",\"step\":\"bad\",\"verdict\":\"FAIL\",\"note\":\"exited 4\",\"seconds\":"), "{doc}");
     assert!(doc.contains(",\"exit\":{\"code\":4,\"signal\":null,\"sent\":null},\"cause\":null,\"log\":\"/tmp/prism/suite/"), "{doc}");
     assert!(doc.contains("{\"project\":\"x\",\"step\":\"on\",\"verdict\":\"SKIP\",\"note\":\"it is after x:bad, which failed\",\"seconds\":null,\"exit\":null,\"cause\":\"x:bad\",\"log\":null}"), "{doc}");
-    assert!(doc.contains("],\"untested\":[\"gone:step\"],\"report\":\"/") && doc.ends_with(".log\",\"held\":false}\n"), "{doc}");
+    assert!(doc.contains("],\"untested\":[\"gone:step\"],\"report\":\"/"), "{doc}");
+    // What ran beside the steps is the box's own: A share, and no program
+    // where the case's PATH holds no sublimation to name one.
+    let beside = doc.rsplit_once(".log\",\"held\":false,\"other_work_pct\":").and_then(|(_, rest)| rest.strip_suffix(",\"beside\":[],\"left\":null}\n"));
+    assert!(beside.is_some_and(|share| share.parse::<f64>().is_ok()), "{doc}");
     assert!(text(&out.stderr).contains("PRISM SUITE\n"), "the log and the report are on stderr");
+}
+
+/// A run's report says what other work took the CPUs beside its steps, its
+/// share of one CPU with the programs behind it, and its document holds the
+/// same.
+#[test]
+fn a_runs_report_names_a_program_that_spins_beside_its_steps() {
+    let dir = fixture("beside");
+    common::link(&dir.join("empty"), "sublimation");
+    let x = project(&dir, "x", &step("waits", "/usr/bin/sleep 0.5", ""));
+    let _spins = common::Spinner::start(&dir, "spins-for-suite", 2);
+    let out = suite(&dir, &["run", &x]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stdout));
+    let stdout = text(&out.stdout);
+    let report = stdout.split_once("PRISM SUITE\n").map(|(_, report)| report).unwrap_or_else(|| panic!("{stdout}"));
+    let head: Vec<&str> = report.lines().take_while(|line| !line.is_empty()).collect();
+    let said = head.last().and_then(|line| line.strip_prefix("OTHER WORK:  ")).unwrap_or_else(|| panic!("the head's last fact: {report}"));
+    let (all, spun) = common::beside(said, "spins-for-suite");
+    assert!(spun >= 10.0 && all >= 10.0, "two of it spin beside a step that sleeps: {said}");
+    let doc = text(&suite(&dir, &["run", "--json", &x]).stdout);
+    assert!(doc.contains(",\"held\":true,\"other_work_pct\":") && doc.contains("{\"comm\":\"spins-for-suite\",\"cpu_pct\":") && doc.ends_with("}],\"left\":null}\n"), "{doc}");
+}
+
+/// A run's report says what its steps left behind as the last fact of its
+/// head, what montauk reads alive as the steps end and did not as the first
+/// began, and its document holds the same.
+#[test]
+fn a_runs_report_names_what_its_steps_left_behind() {
+    let dir = fixture("left");
+    let x = project(&dir, "x", &step("leaves", "true", ""));
+    let began = r#",{"pid":4242,"ppid":1,"state":"S","age_s":75.0,"user":"mod","name":"serve","cmd":"serve --port 1"}"#;
+    common::listing_montauk(&dir.join("empty"), began);
+    let out = suite(&dir, &["run", &x]);
+    assert_eq!(out.status.code(), Some(0), "what is left fails no step: {}", text(&out.stdout));
+    let stdout = text(&out.stdout);
+    let report = stdout.split_once("PRISM SUITE\n").map(|(_, report)| report).unwrap_or_else(|| panic!("{stdout}"));
+    let head: Vec<&str> = report.lines().take_while(|line| !line.is_empty()).collect();
+    assert_eq!(head.last(), Some(&"LEFT BEHIND: serve (pid 4242), asleep under systemd for 1m 15s"), "{report}");
+    common::listing_montauk(&dir.join("empty"), began);
+    let doc = text(&suite(&dir, &["run", "--json", &x]).stdout);
+    let left = ",\"left\":[{\"pid\":4242,\"name\":\"serve\",\"cmd\":\"serve --port 1\",\"state\":\"S\",\"age_s\":75,\"under\":\"systemd\",\"below\":0}]}\n";
+    assert!(doc.ends_with(left), "{doc}");
+    common::listing_montauk(&dir.join("empty"), "");
+    let stdout = text(&suite(&dir, &["run", &x]).stdout);
+    assert!(stdout.contains("\nLEFT BEHIND: none\n\n"), "{stdout}");
 }
 
 #[test]
@@ -352,7 +397,41 @@ fn a_run_that_is_stopped_ends_its_step_and_still_reports_what_ran() {
     let step = fs::read_to_string(&pid).unwrap();
     assert!(!Path::new("/proc").join(step.trim()).exists(), "its step is ended");
     assert!(stdout.contains("\nSTEPS:       1 passed\n") && stdout.contains("\nSTOPPED:     before x:b and x:c\n"), "{stdout}");
+    // The report an exit writes holds the share of what ran beside the
+    // steps and names no program: sublimation is asked nothing on the way
+    // out.
+    let beside = stdout.lines().find_map(|line| line.strip_prefix("OTHER WORK:  ")).unwrap_or_else(|| panic!("{stdout}"));
+    assert!(beside.strip_suffix("% of one CPU").is_some_and(|share| share.parse::<f64>().is_ok()), "{beside}");
     assert!(stdout.contains("REPORT: "), "{stdout}");
+}
+
+/// A run stopped while montauk still lists what is alive ahead of its first
+/// step ends, the montauk it asked with it, and reports that nothing ran.
+#[test]
+fn a_run_stopped_as_montauk_lists_what_is_alive_ends_and_reports() {
+    let dir = fixture("stopped-listing");
+    let pid = dir.join("pid");
+    common::program(&dir.join("empty/montauk"), &format!("#!/bin/sh\necho $$ > '{}'\nexec /usr/bin/sleep 600\n", pid.display()));
+    let x = project(&dir, "x", &step("a", "exit 0", ""));
+    let mut cmd = Command::new(PRISM);
+    cmd.args(["suite", "run", &x]).stdout(Stdio::piped()).stderr(Stdio::null());
+    clean(&mut cmd, &dir);
+    let mut run = cmd.spawn().expect("prism runs");
+    let asked = || fs::read_to_string(&pid).unwrap_or_default().trim().to_string();
+    let (bound, beat) = (Duration::from_secs(10), Duration::from_millis(10));
+    assert!(common::wait_for(bound, beat, || !asked().is_empty()), "montauk is asked what is alive");
+    assert!(Command::new("kill").arg("-INT").arg(run.id().to_string()).status().expect("kill runs").success());
+    let ended = common::wait_for(bound, beat, || run.try_wait().expect("prism's status").is_some());
+    if !ended {
+        let _ = run.kill();
+        let _ = run.wait();
+    }
+    assert!(ended, "a run that was stopped is still there after {bound:?}");
+    let mut stdout = String::new();
+    run.stdout.take().expect("its stdout").read_to_string(&mut stdout).expect("what it printed");
+    drop_run(&stdout);
+    assert!(stdout.contains("\nSTOPPED:     before x:a\n") && stdout.contains("REPORT: "), "{stdout}");
+    assert!(!Path::new("/proc").join(asked()).exists(), "the montauk it asked is ended");
 }
 
 /// Whether the process `holder` is this one or one it descends from.
@@ -406,9 +485,10 @@ fn under_a_hold_of_the_box_a_step_that_takes_it_itself_is_told_so_and_does_not_s
 
 /// montauk as a trace starts it and asks it: A recording under the name the
 /// step starts by, held until Ctrl+C, and the rows the case wrote for the
-/// step at that place.
+/// step at that place. It lists no process.
 const MONTAUK: &str = r#"#!/bin/sh
 case "$1" in
+--processes) echo '{"processes":[]}' ;;
 --analyze)
   at=${2%.recording/*}; at=${at##*x}
   case "$*" in
@@ -437,9 +517,8 @@ fn a_trace_names_the_lean_nobody_wrote_and_nothing_once_it_is_written() {
     let dir = fs::canonicalize(fixture("traced")).unwrap();
     let bin = dir.join("empty");
     common::program(&bin.join("montauk"), &MONTAUK.replace("@DIR@", dir.to_str().unwrap()));
-    let real = |program: &str| std::env::split_paths(&std::env::var_os("PATH").unwrap()).map(|dir| dir.join(program)).find(|file| file.is_file()).unwrap_or_else(|| panic!("{program} is on PATH"));
     for program in ["env", "sublimation"] {
-        std::os::unix::fs::symlink(real(program), bin.join(program)).unwrap();
+        common::link(&bin, program);
     }
     let row = |at: u64, path: &str, flags: u32| format!("[{at},9,\"openat\",4294967196,1,{flags},3,\"{path}\",\"\",1]");
     // Step 0 writes a file its own way and step 1 reads it back.
@@ -503,7 +582,7 @@ fn a_trace_without_montauk_starts_nothing() {
     let x = project(&dir, "x", &step("a", "echo ran > ran", ""));
     let out = suite(&dir, &["trace", "-v", &x]);
     let lines = said(&text(&out.stdout));
-    assert!(out.status.code() == Some(2) && has(&lines, "ERROR prism suite trace takes montauk, which is not on PATH"), "{lines:?}");
+    assert!(out.status.code() == Some(2) && has(&lines, "ERROR montauk is not on PATH: prism suite trace records each step with it"), "{lines:?}");
     assert!(!Path::new(&x).join("ran").exists());
     // The folder made for what its steps would print goes with it. Its name
     // is the first one free in its second, so a run beside this case may

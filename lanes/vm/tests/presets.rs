@@ -8,8 +8,8 @@ use std::fs;
 use std::path::Path;
 
 use common::fixture;
-use prism_vm::presets::{Preset, globals, read, recorded, resizable};
-use prism_vm::sha256;
+use prism_vm::presets::{Preset, globals, presets_under, recorded, resizable};
+use prism_core::sha256;
 use serde_json::{Value, json};
 
 #[test]
@@ -94,7 +94,7 @@ fn a_map_the_loader_sizes_is_a_section_of_a_byte_and_its_length_is_left_as_the_p
     let dir = fixture("presets-sized");
     let dump = r#"[{"value": {".rodata": [{"nr_cpu_ids": 8}, {"cpu_ctxs_len": 4096}, {"dom_ctxs_len": [1, 2]}, {"table_len": 9}]}}]"#;
     fs::write(dir.join("deck.json"), dump).unwrap();
-    let found = read(&dir, &["deck.json".into()], &[b"", &object]).unwrap();
+    let found = presets_under(&dir, &["deck.json".into()], &[b"", &object]).unwrap();
     assert_eq!((found[0].set.as_slice(), found[0].left_out.as_slice()), (&["nr_cpu_ids = 8".to_string(), "table_len = 9".into()][..], &["cpu_ctxs_len".to_string(), "dom_ctxs_len".into()][..]));
 }
 
@@ -107,7 +107,7 @@ fn a_folder_s_presets_are_its_json_files_in_the_order_of_their_names_and_a_recor
         fs::write(dir.join(file), dump(n)).unwrap();
     }
     fs::write(dir.join("veristat/README.md"), "how they were made\n").unwrap();
-    let named = |words: &[&str]| read(&dir, &words.iter().map(|w| w.to_string()).collect::<Vec<_>>(), &[]);
+    let named = |words: &[&str]| presets_under(&dir, &words.iter().map(|w| w.to_string()).collect::<Vec<_>>(), &[]);
     let found = named(&["veristat", "alone.json"]).unwrap();
     assert_eq!(found.iter().map(|p| (p.name.as_str(), p.file.as_str(), p.set[0].as_str())).collect::<Vec<_>>(), [
         ("9950x", "veristat/9950x.json", "nr_cpu_ids = 32"),

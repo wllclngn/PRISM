@@ -527,8 +527,8 @@ fn an_envelope_reads_as_montauk_writes_it() {
     assert_eq!(env.gauge("sched", "montauk_analysis_wake2run_us", ""), None, "labels match exactly");
     assert_eq!(env.gauge("sched", "montauk_analysis_wake2run_tickfloor_pct", ""), Some(0.02));
     assert_eq!(env.gauge("locality", "montauk_analysis_locality_local_pct", ""), None);
-    assert_eq!(env.verdict("locality"), Some("no cross-CPU migrations captured"));
-    assert_eq!(env.verdict("fractal"), None);
+    assert_eq!(env.report("locality").expect("locality").verdict, "no cross-CPU migrations captured");
+    assert!(env.report("fractal").is_none());
     let stall = env.report("dispatch-stall").expect("dispatch-stall");
     assert_eq!(stall.class, "ORDER-STARVED");
     let first = &stall.offenders[0];
@@ -538,6 +538,9 @@ fn an_envelope_reads_as_montauk_writes_it() {
         "montauk's ranked causes, most first"
     );
     assert_eq!((first.obj.as_str(), stall.offenders[1].obj.as_str()), ("", "cpu3"), "an object only where montauk names one");
+    assert_eq!((first.sev, stall.offenders[1].sev), (2, 1), "each at the severity montauk calls it");
+    let bare = Envelope::parse(br#"{"reports": [{"name": "a", "offenders": [{"id": "x"}]}]}"#).unwrap();
+    assert_eq!((bare.reports[0].offenders[0].sev, bare.trace("events")), (0, None), "a severity montauk does not give is its lowest, and a header it does not write holds nothing");
     assert!(env.report("locality").expect("locality").offenders.is_empty());
     assert!(Envelope::parse(b"not json").is_err());
 }
@@ -743,10 +746,10 @@ fn the_threads_a_capture_woke_none_of_are_read_by_the_longest_each_held_a_cpu() 
     // by its longest run on any CPU: One that began after the caller looked,
     // a child of the tree's or of the load's, is none of them.
     let before = BTreeSet::from([311, 1178, 2165, 9000]);
-    assert_eq!(held.longest(&before, 3), [&held.holds[0], &held.holds[2], &held.holds[4]]);
-    assert_eq!(held.longest(&before, 1), [&held.holds[0]]);
-    assert_eq!(held.longest(&BTreeSet::from([1178]), 3), [&held.holds[2]]);
-    assert!(held.longest(&BTreeSet::from([48902]), 3).is_empty());
+    assert_eq!(held.longest(&before, 3).unwrap(), [&held.holds[0], &held.holds[2], &held.holds[4]]);
+    assert_eq!(held.longest(&before, 1).unwrap(), [&held.holds[0]]);
+    assert_eq!(held.longest(&BTreeSet::from([1178]), 3).unwrap(), [&held.holds[2]]);
+    assert!(held.longest(&BTreeSet::from([48902]), 3).unwrap().is_empty() && held.longest(&before, 0).unwrap().is_empty());
 
     // A capture that dropped events reads no run and asks for none: A
     // dropped switch would lengthen the run before it.

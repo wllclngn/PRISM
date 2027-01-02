@@ -9,10 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use prism_capture::left::LeftBehind;
 use prism_core::boxlock::{self, BoxLock};
 use prism_core::guard::{self, Stage};
 use prism_core::line::{self, Asks, Own};
 use prism_core::log::{self, Level};
+use prism_core::paths;
+use prism_core::table;
 use prism_core::user::{self, User};
 use prism_records::{Layout, file_safe};
 use prism_sched::SchedExt;
@@ -22,11 +25,14 @@ use prism_suite::needs;
 use prism_suite::report::{self, Outcome, Run};
 use prism_suite::run::{self, End, Stand, Verdict};
 
+use crate::Ends;
+use crate::beside::{self, Beside, Edge};
 use crate::json::Json;
+use crate::left::{self, Stood};
 use crate::trace::Tracer;
-use crate::words;
+use crate::words::{self, Flag, Forms};
 
-const USAGE: &str = "usage: prism suite FORM [OPTIONS] [FOLDER...]
+const USAGE_HEAD: &str = "usage: prism suite FORM [OPTIONS] [FOLDER...]
 
   A project's tests, run as the project says to run them. A project describes its suite in one
   file of its own tree, tests/suite.toml, and is handed over by its folder. A folder that holds
@@ -53,24 +59,9 @@ forms:
                               steps that write one file in no order. It changes no file, and
                               what a project leans on stays the project's to write
 
-options:
-      --only LIST             these steps alone, each with everything it is after: A step as
-                              PROJECT:STEP, or by its name where one project has it, and a
-                              project's name for all of its own (list, run, trace)
-      --with LIST             these bench or held steps too, each by its own name (list, run,
-                              trace)
-      --passed LIST           these passed in a run before this one: They do not run again, and
-                              what is after them goes, which the report says (list, run, trace)
-      --after LIST, --job NAME, --later
-                              the run's place in the line for the box, as prism --help says.
-                              Another run goes after one step of this one by the step's own
-                              name, as in prism arm --after PROJECT:STEP CMD (run, trace)
-      --json                  the log on stderr, and one document on stdout: Each step's verdict,
-                              and under trace what no file says (run, trace)
-  -q, --quiet                 warnings and errors only
-  -v, --verbose               debug lines too
-  -h, --help                  this text
+options:";
 
+const USAGE_TAIL: &str = "
 the file:
   project = \"NAME\"            what its steps are reported under
   env = { NAME = \"value\" }    what every step starts with
@@ -119,6 +110,7 @@ did not pass.";
 /// How many of its last lines a step that failed is shown by.
 const TAIL: usize = 15;
 
+#[derive(Default)]
 struct Opts {
     form: String,
     folders: Vec<PathBuf>,
@@ -130,8 +122,45 @@ struct Opts {
     floor: Level,
 }
 
+/// The forms that run steps.
+const RUNS: Forms = &["run", "trace"];
+
+/// Every option, in the usage text's order, with the forms that take it:
+/// None for one every form takes.
+const FLAGS: &[Flag<Opts, Forms>] = &[
+    Flag::valued(&["--only"], &[], |o, v| listed("--only", &v).map(|steps| o.only.extend(steps)), "      --only LIST             these steps alone, each with everything it is after: A step as
+                              PROJECT:STEP, or by its name where one project has it, and a
+                              project's name for all of its own (list, run, trace)"),
+    Flag::valued(&["--with"], &[], |o, v| listed("--with", &v).map(|steps| o.with.extend(steps)), "      --with LIST             these bench or held steps too, each by its own name (list, run,
+                              trace)"),
+    Flag::valued(&["--passed"], &[], |o, v| listed("--passed", &v).map(|steps| o.passed.extend(steps)), "      --passed LIST           these passed in a run before this one: They do not run again, and
+                              what is after them goes, which the report says (list, run, trace)"),
+    Flag::valued(&["--after"], RUNS, |o, v| words::line(&mut o.line, "--after", v), "      --after LIST, --job NAME, --later
+                              the run's place in the line for the box, as prism --help says.
+                              Another run goes after one step of this one by the step's own
+                              name, as in prism arm --after PROJECT:STEP CMD (run, trace)"),
+    Flag::valued(&["--job"], RUNS, |o, v| words::line(&mut o.line, "--job", v), ""),
+    Flag::alone(&["--later"], RUNS, |o| o.line.later = true, ""),
+    Flag::alone(&["--json"], RUNS, |o| o.json = true, "      --json                  the log on stderr, and one document on stdout: Each step's verdict,
+                              and under trace what no file says (run, trace)"),
+    Flag::alone(&["-q", "--quiet"], &[], |o| o.floor = Level::Warn, "  -q, --quiet                 warnings and errors only"),
+    Flag::alone(&["-v", "--verbose"], &[], |o| o.floor = Level::Debug, "  -v, --verbose               debug lines too"),
+    Flag::help(&["-h", "--help"], &[], "  -h, --help                  this text"),
+];
+
+/// The steps a list names.
+fn listed(flag: &str, given: &str) -> Result<Vec<String>, String> {
+    let words: Vec<String> = given.split(',').map(str::trim).filter(|word| !word.is_empty()).map(String::from).collect();
+    if words.is_empty() { Err(format!("{flag} names no step")) } else { Ok(words) }
+}
+
+fn usage() -> String {
+    format!("{USAGE_HEAD}\n{}\n{USAGE_TAIL}", words::lines(FLAGS))
+}
+
 fn parse(args: &[OsString]) -> Result<Option<Opts>, String> {
-    let mut o = Opts { form: String::new(), folders: Vec::new(), only: Vec::new(), with: Vec::new(), passed: Vec::new(), line: Asks::default(), json: false, floor: Level::Info };
+    let mut o = Opts::default();
+    let mut given = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         // A folder's name is whatever the file system holds, and only an
@@ -140,27 +169,12 @@ fn parse(args: &[OsString]) -> Result<Option<Opts>, String> {
             o.folders.push(PathBuf::from(arg));
             continue;
         };
-        let (flag, written) = words::option(text);
-        let mut value = |name: &str| words::value(name, written, &mut args);
-        if o.line.option(flag, || value(flag))? {
-            continue;
-        }
-        let mut list = |name: &str| -> Result<Vec<String>, String> {
-            let given = value(name)?;
-            let words: Vec<String> = given.split(',').map(str::trim).filter(|word| !word.is_empty()).map(String::from).collect();
-            if words.is_empty() { Err(format!("{name} names no step")) } else { Ok(words) }
-        };
-        match flag {
-            "-h" | "--help" => return Ok(None),
-            "-q" | "--quiet" => o.floor = Level::Warn,
-            "-v" | "--verbose" => o.floor = Level::Debug,
-            "--json" => o.json = true,
-            "--only" => o.only.extend(list(flag)?),
-            "--with" => o.with.extend(list(flag)?),
-            "--passed" => o.passed.extend(list(flag)?),
-            f if f.starts_with('-') => return Err(format!("unknown option {f}")),
-            form if o.form.is_empty() => o.form = form.to_string(),
-            folder => o.folders.push(PathBuf::from(folder)),
+        match words::read(FLAGS, text, &mut args, &mut o)? {
+            Some(flag) if flag.helps() => return Ok(None),
+            Some(flag) => given.push(flag),
+            None if text.starts_with('-') => return Err(format!("unknown option {}", words::option(text).0)),
+            None if o.form.is_empty() => o.form = text.to_string(),
+            None => o.folders.push(PathBuf::from(text)),
         }
     }
     match o.form.as_str() {
@@ -168,12 +182,8 @@ fn parse(args: &[OsString]) -> Result<Option<Opts>, String> {
         "check" | "list" | "run" | "trace" => {}
         other => return Err(format!("unknown form {other}: check, list, run or trace")),
     }
-    let runs = o.form == "run" || o.form == "trace";
-    if o.json && !runs {
-        return Err(format!("--json goes with run and trace, not {}", o.form));
-    }
-    if let Some(flag) = o.line.given().filter(|_| !runs) {
-        return Err(format!("{flag} goes with run and trace, not {}", o.form));
+    if let Some(refusal) = given.iter().find_map(|flag| flag.refused(&o.form)) {
+        return Err(refusal);
     }
     if o.form == "check" && !(o.only.is_empty() && o.with.is_empty() && o.passed.is_empty()) {
         return Err("--only, --with and --passed go with list, run and trace: check reads every step".into());
@@ -184,45 +194,21 @@ fn parse(args: &[OsString]) -> Result<Option<Opts>, String> {
     Ok(Some(o))
 }
 
-/// prism suite: Its exit code. Whatever it starts is a child under the exit
-/// guard, which the form's own exit runs.
-pub fn run(args: &[OsString]) -> i32 {
-    let o = match parse(args) {
-        Ok(Some(o)) => o,
-        Ok(None) => {
-            println!("{USAGE}");
-            return 0;
-        }
-        Err(e) => {
-            let _ = writeln!(io::stderr(), "prism suite: {e}\n\n{USAGE}");
-            return 2;
-        }
-    };
-    if o.json {
-        log::to_stderr();
-    }
-    log::set_floor(o.floor);
-    line::ask(o.line.clone());
-    let _guard = guard::install();
-    if let Err(e) = guard::stop_with_parent() {
-        log::warn(format!("PRISM will not stop with its launcher: {e}"));
-    }
-    guard::exit(served(&o))
+/// prism suite. Whatever it starts is a child under the exit guard, which
+/// the form's own exit runs.
+pub fn run(args: &[OsString]) -> Ends {
+    let o = words::asked("prism suite", &usage(), parse(args))?;
+    let _guard = crate::open(o.json, Some(o.floor), Some(&o.line));
+    crate::end(served(&o))
 }
 
-fn served(o: &Opts) -> i32 {
+fn served(o: &Opts) -> Ends {
     crate::intro(&format!("suite {}", o.form), None);
-    let me = match User::invoking() {
-        Ok(me) => me,
-        Err(e) => return crate::setup_error(format!("the invoking user: {e}")),
-    };
-    let found = match file::projects(&o.folders) {
-        Ok(found) => found,
-        Err(e) => return crate::setup_error(e),
-    };
+    let me = crate::invoking()?;
+    let found = file::projects(&o.folders).map_err(crate::setup_error)?;
     // Every fault of every file is named before anything is refused for
     // one, and a run with a fault starts nothing and writes nothing.
-    let read: Vec<file::Read> = found.iter().map(|at| file::read(at, &me.home)).collect();
+    let read: Vec<file::Read> = found.iter().map(|at| file::suite_at(at, &me.home)).collect();
     let (suite, joined) = graph::joined(&read);
     let own = found.iter().zip(&read).flat_map(|(at, r)| r.faults.iter().map(|fault| format!("{}: {fault}", at.file.display())));
     let faults: Vec<String> = own.chain(joined).collect();
@@ -230,28 +216,25 @@ fn served(o: &Opts) -> i32 {
         log::error(format!("FAULT: {fault}"));
     }
     if !faults.is_empty() {
-        return 2;
+        return Ok(2);
     }
     let layout = Layout::for_user(&me);
     if o.form == "check" {
-        return check(&suite, &me);
+        return Ok(check(&suite, &me));
     }
-    let picked = match suite.pick(&o.only, &o.with, &o.passed) {
-        Ok(picked) => picked,
-        Err(e) => return crate::setup_error(e),
-    };
+    let picked = suite.pick(&o.only, &o.with, &o.passed).map_err(crate::setup_error)?;
     if o.form == "list" {
-        return list(&suite, &picked);
+        return Ok(list(&suite, &picked));
     }
     if let Some(why) = user::refused(&layout.tmp, Some(&me)) {
-        return crate::setup_error(why);
+        return Err(crate::setup_error(why));
     }
     if let Err(e) = log::start("prism-suite", &layout.tmp, o.floor, Some(&me)) {
         log::warn(format!("no log file in {}: {e}", layout.tmp.display()));
     }
-    let code = steps(o, suite, picked, &me, &layout);
+    let ends = steps(o, suite, picked, &me, &layout);
     log::finish();
-    code
+    ends
 }
 
 fn check(suite: &Suite, me: &User) -> i32 {
@@ -272,7 +255,7 @@ fn check(suite: &Suite, me: &User) -> i32 {
                 file::timed(bound)
             ));
         }
-        let lacks = needs::lacks(suite.project(at), step, me, &|guest| crate::vm::lacks(guest, me));
+        let lacks = needs::unmet(suite.project(at), step, me, &|guest| crate::vm::lacks(guest, me));
         lacking += usize::from(!lacks.is_empty());
         for lack in lacks {
             log::error(format!("LACK: {}: {lack}", suite.name(at)));
@@ -309,7 +292,7 @@ fn list(suite: &Suite, picked: &Picked) -> i32 {
             [suite.name(at), taken(suite, picked, at).into(), file::timed(step.limit), hold.into()]
         })
         .collect();
-    let mut out = report::table(["STEP", "RUNS", "LIMIT", "BOX"], &rows);
+    let mut out = table::report(&["STEP", "RUNS", "LIMIT", "BOX"], &rows);
     let mut section = |title: &str, lines: Vec<String>| {
         if !lines.is_empty() {
             out.extend([String::new(), title.into()]);
@@ -335,6 +318,12 @@ struct Course {
     began: Instant,
     /// How long it has waited for the box, and since when it does now.
     waits: Mutex<(Duration, Option<Instant>)>,
+    /// The box as the first step to run began, one edge of what else ran
+    /// beside the steps.
+    edge: Mutex<Option<Edge>>,
+    /// What was alive as the first step to run began, which what the steps
+    /// left behind is read against.
+    stood: Mutex<Option<Stood>>,
     /// Where the report goes, and whose it is.
     to: PathBuf,
     me: User,
@@ -349,6 +338,14 @@ impl Course {
         self.waits.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn edge(&self) -> MutexGuard<'_, Option<Edge>> {
+        self.edge.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn stood(&self) -> MutexGuard<'_, Option<Stood>> {
+        self.stood.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// What `take` gives, the time it takes counted as a wait for the box.
     fn waiting<T>(&self, take: impl FnOnce() -> T) -> T {
         let since = Instant::now();
@@ -359,14 +356,20 @@ impl Course {
         taken
     }
 
-    /// Write the report over what ran, and print it.
-    fn report(&self) {
+    /// Write the report over what ran, and print it: What else took the
+    /// CPUs beside the steps and what the steps left behind, which it
+    /// holds, are the answer.
+    fn report(&self) -> (Option<Beside>, Option<Vec<LeftBehind>>) {
         let outcomes = self.outcomes();
+        let beside = self.edge().as_ref().and_then(|edge| edge.until_now("suite"));
+        let said = beside.as_ref().map(Beside::said);
+        let left = self.stood().as_ref().and_then(|stood| stood.until_now(&paths::box_lock(&self.me.home)));
+        let left_said = left.as_deref().map(left::said);
         let waited = {
             let waits = self.waits();
             waits.0 + waits.1.map_or(Duration::ZERO, |since| since.elapsed())
         };
-        let text = report::text(&Run {
+        let text = report::run_text(&Run {
             version: crate::VERSION,
             made: &log::dated(),
             suite: &self.suite,
@@ -374,6 +377,8 @@ impl Course {
             outcomes: &outcomes,
             took: self.began.elapsed().saturating_sub(waited),
             waited,
+            beside: said.as_deref(),
+            left: left_said.as_deref(),
         });
         log::report(&text);
         let written = user::new_file(&self.to, Some(&self.me)).and_then(|mut file| file.write_all(text.as_bytes()));
@@ -381,6 +386,7 @@ impl Course {
             Ok(()) => log::info(format!("REPORT: {}", self.to.display())),
             Err(e) => log::warn(format!("{}: {e}", self.to.display())),
         }
+        (beside, left)
     }
 }
 
@@ -443,7 +449,7 @@ fn boxed(hold: Hold, project: &str, over: bool, place: Option<&Own>, kept: &mut 
         *kept = Some((project.to_string(), None));
         return Ok(());
     }
-    let path = me.home.join(crate::BOX_LOCK);
+    let path = paths::box_lock(&me.home);
     if hold == Hold::Wait {
         // The step joins the line itself, and once.
         return match boxlock::under(&path) {
@@ -468,17 +474,11 @@ fn boxed(hold: Hold, project: &str, over: bool, place: Option<&Own>, kept: &mut 
 }
 
 /// The run: Every step picked in its turn, each judged as it ends.
-fn steps(o: &Opts, suite: Suite, picked: Picked, me: &User, layout: &Layout) -> i32 {
-    let folder = match own_folder(layout, me) {
-        Ok(folder) => Folder(folder),
-        Err(e) => return crate::setup_error(format!("no folder for what the steps print: {e}")),
-    };
+fn steps(o: &Opts, suite: Suite, picked: Picked, me: &User, layout: &Layout) -> Ends {
+    let folder = own_folder(layout, me).map(Folder).map_err(|e| crate::setup_error(format!("no folder for what the steps print: {e}")))?;
     let folder = &folder.0;
     log::debug(format!("the steps print under {}", folder.display()));
-    let tracer = match (o.form == "trace").then(|| Tracer::new(folder, me)).transpose() {
-        Ok(tracer) => tracer,
-        Err(e) => return crate::setup_error(e),
-    };
+    let tracer = (o.form == "trace").then(|| Tracer::new(folder, me)).transpose().map_err(crate::setup_error)?;
     let stamp = folder.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     let course = Arc::new(Course {
         suite,
@@ -486,6 +486,8 @@ fn steps(o: &Opts, suite: Suite, picked: Picked, me: &User, layout: &Layout) -> 
         outcomes: Mutex::new(Vec::new()),
         began: Instant::now(),
         waits: Mutex::new((Duration::ZERO, None)),
+        edge: Mutex::new(None),
+        stood: Mutex::new(None),
         to: layout.cache.join(format!("prism-suite-{stamp}.log")),
         me: me.clone(),
     });
@@ -496,18 +498,15 @@ fn steps(o: &Opts, suite: Suite, picked: Picked, me: &User, layout: &Layout) -> 
         stopped.report();
         let _ = std::fs::remove_dir(&left);
     };
-    let owed = match guard::register(Stage::Final, "report", reports) {
-        Ok(owed) => owed,
-        Err(e) => return crate::setup_error(e),
-    };
+    let owed = guard::register(Stage::Final, "report", reports).map_err(crate::setup_error)?;
     let sx = SchedExt::system();
     let mut kept = None;
-    let path = me.home.join(crate::BOX_LOCK);
+    let path = paths::box_lock(&me.home);
     let place = match placed(&course, &path, me) {
         Ok(place) => place,
         Err(e) => {
             drop(guard::take(owed));
-            return crate::setup_error(e);
+            return Err(crate::setup_error(e));
         }
     };
     // A run that goes after others starts no step ahead of them, one that
@@ -517,12 +516,12 @@ fn steps(o: &Opts, suite: Suite, picked: Picked, me: &User, layout: &Layout) -> 
         match course.waiting(|| BoxLock::take_from(place, &path, Some(me))) {
             Ok(boxlock::Hold::Never(name)) => {
                 drop(guard::take(owed));
-                return crate::never(&name);
+                return Err(crate::never(&name));
             }
             Ok(taken) => kept = course.picked.steps.first().map(|at| (course.suite.project(*at).name.clone(), taken.own())),
             Err(e) => {
                 drop(guard::take(owed));
-                return crate::setup_error(format!("the box lock {}: {e}", path.display()));
+                return Err(crate::setup_error(format!("the box lock {}: {e}", path.display())));
             }
         }
     }
@@ -534,6 +533,13 @@ fn steps(o: &Opts, suite: Suite, picked: Picked, me: &User, layout: &Layout) -> 
             if let Err(why) = course.waiting(|| boxed(step.hold, &course.suite.project(at).name, course.suite.keeps_over(&course.picked, nth), place.as_ref(), &mut kept, me)) {
                 return Outcome::unrun(at, Verdict::Error, why);
             }
+            // Read with the lock let go: A thread that asks montauk while
+            // PRISM exits halts, and the report the exit owes takes it.
+            if course.stood().is_none() {
+                let stood = Stood::now();
+                *course.stood() = Some(stood);
+            }
+            course.edge().get_or_insert_with(Edge::now);
             let before = sx.arm();
             let stand = match step.hold {
                 Hold::Wait => Some(Stand::Leaves(&path)),
@@ -559,7 +565,7 @@ fn steps(o: &Opts, suite: Suite, picked: Picked, me: &User, layout: &Layout) -> 
         Some(undo) => drop(undo),
         None => guard::halt(),
     }
-    course.report();
+    let (beside, left) = course.report();
     let outcomes = course.outcomes();
     let told = match tracer.as_ref().map(|tracer| tracer.told(&course.suite)).transpose() {
         Ok(told) => told,
@@ -570,16 +576,16 @@ fn steps(o: &Opts, suite: Suite, picked: Picked, me: &User, layout: &Layout) -> 
     };
     let said = told.as_ref().is_none_or(|(_, said)| *said);
     if o.json {
-        crate::print_json(document(&course, &outcomes, told.map(|(doc, _)| doc)));
+        crate::print_json(document(&course, &outcomes, beside.as_ref(), left.as_deref(), told.map(|(doc, _)| doc)));
     }
-    match (report::held(&outcomes), outcomes.iter().any(|o| o.verdict.failed())) {
+    Ok(match (report::held(&outcomes), outcomes.iter().any(|o| o.verdict.failed())) {
         (true, _) => i32::from(!said),
         (false, true) => 1,
         (false, false) => {
             log::error("no step ran: Each was skipped or held");
             2
         }
-    }
+    })
 }
 
 /// Why the step at `at` does not run, where it does not: Its file keeps it
@@ -597,7 +603,7 @@ fn unrun(course: &Course, at: usize, me: &User) -> Option<Outcome> {
     if let Some(out) = report::stopped(suite, at, &course.outcomes()) {
         return Some(out);
     }
-    let lacks = needs::lacks(suite.project(at), step, me, &|guest| crate::vm::lacks(guest, me));
+    let lacks = needs::unmet(suite.project(at), step, me, &|guest| crate::vm::lacks(guest, me));
     (!lacks.is_empty()).then(|| Outcome::unrun(at, Verdict::Skip, lacks.join("; ")))
 }
 
@@ -613,7 +619,7 @@ fn ran(course: &Course, at: usize, me: &User, layout: &Layout, folder: &Path, st
         Some(Err(e)) => return Outcome::unrun(at, Verdict::Error, e),
         None => None,
     };
-    let run = |through: Option<&Path>| run::run(project, step, me, &printed, scratch.as_ref().map(|(dir, _)| dir.as_path()), stand, through);
+    let run = |through: Option<&Path>| run::run_step(project, step, me, &printed, scratch.as_ref().map(|(dir, _)| dir.as_path()), stand, through);
     let ran = match tracer {
         Some(tracer) => tracer.over(at, &project.root, run),
         None => run(None),
@@ -621,9 +627,9 @@ fn ran(course: &Course, at: usize, me: &User, layout: &Layout, folder: &Path, st
     course.waits().0 += ran.waited;
     // The step and what it left are gone, and its directory goes now.
     if let Some((_, cleanup)) = scratch {
-        guard::run(cleanup);
+        guard::undo_now(cleanup);
     }
-    let (verdict, note) = run::judged(step, &ran);
+    let (verdict, note) = run::verdict(step, &ran);
     let ended = match ran.end {
         End::Exited(ended) | End::TimedOut(ended) => Some(ended),
         End::Unanswered(_) => None,
@@ -652,7 +658,7 @@ fn say(name: &str, out: &Outcome) {
     log::emit(level, format!("{}: {name}{took}{note}", out.verdict));
 }
 
-fn document(course: &Course, outcomes: &[Outcome], told: Option<Json>) -> Json {
+fn document(course: &Course, outcomes: &[Outcome], beside: Option<&Beside>, left: Option<&[LeftBehind]>, told: Option<Json>) -> Json {
     let suite = &course.suite;
     let step = |o: &Outcome| {
         Json::obj([
@@ -674,6 +680,8 @@ fn document(course: &Course, outcomes: &[Outcome], told: Option<Json>) -> Json {
         ("report", Json::str(course.to.to_string_lossy())),
         ("held", Json::Bool(report::held(outcomes))),
     ];
+    doc.extend(beside::fields(beside));
+    doc.extend(left::fields(left));
     doc.extend(told.map(|told| ("trace", told)));
     Json::obj(doc)
 }

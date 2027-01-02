@@ -271,6 +271,7 @@ unsafe extern "C" {
     safe fn tcsetpgrp(fd: c_int, pgrp: c_int) -> c_int;
     fn uname(name: *mut Utsname) -> c_int;
     fn localtime_r(time: *const i64, out: *mut Tm) -> *mut Tm;
+    fn gmtime_r(time: *const i64, out: *mut Tm) -> *mut Tm;
     fn signal(sig: c_int, handler: usize) -> usize;
     fn write(fd: c_int, buf: *const c_void, len: usize) -> isize;
     fn __errno_location() -> *mut c_int;
@@ -371,7 +372,7 @@ pub fn stat_of(pid: u32) -> Option<Stat> {
     })
 }
 
-/// A wall-clock time in the box's own time zone.
+/// A wall-clock time, in the box's own time zone or at UTC.
 pub struct LocalTime {
     pub year: i32,
     pub month: u32,
@@ -379,11 +380,24 @@ pub struct LocalTime {
     pub hour: u32,
     pub minute: u32,
     pub second: u32,
+    /// How far it stands from UTC, in seconds to the east.
+    pub offset: i32,
 }
 
 pub fn local_time(at: SystemTime) -> LocalTime {
+    broken_down(at, true)
+}
+
+pub fn utc_time(at: SystemTime) -> LocalTime {
+    broken_down(at, false)
+}
+
+fn broken_down(at: SystemTime, local: bool) -> LocalTime {
     static TZ: Once = Once::new();
-    TZ.call_once(tzset);
+    // A closure clippy calls redundant where the compiler takes the function
+    // itself: Rust 1.100 takes no extern function where a closure is asked.
+    #[allow(clippy::redundant_closure)]
+    TZ.call_once(|| tzset());
     let secs = match at.duration_since(UNIX_EPOCH) {
         Ok(d) => d.as_secs() as i64,
         Err(e) => -(e.duration().as_secs() as i64),
@@ -401,8 +415,9 @@ pub fn local_time(at: SystemTime) -> LocalTime {
         tm_gmtoff: 0,
         tm_zone: ptr::null(),
     };
-    // SAFETY: localtime_r reads secs and writes only the tm it is handed.
-    if unsafe { localtime_r(&secs, &mut tm) }.is_null() {
+    // SAFETY: Each reads secs and writes only the tm it is handed.
+    let read = if local { unsafe { localtime_r(&secs, &mut tm) } } else { unsafe { gmtime_r(&secs, &mut tm) } };
+    if read.is_null() {
         let day = secs.rem_euclid(86_400);
         tm.tm_hour = (day / 3600) as c_int;
         tm.tm_min = (day % 3600 / 60) as c_int;
@@ -415,6 +430,7 @@ pub fn local_time(at: SystemTime) -> LocalTime {
         hour: tm.tm_hour as u32,
         minute: tm.tm_min as u32,
         second: tm.tm_sec as u32,
+        offset: tm.tm_gmtoff as i32,
     }
 }
 

@@ -686,3 +686,22 @@ fn the_load_refuses_a_run_it_cannot_make() {
         assert_eq!(out.status.code(), Some(1), "{form}: a CPU the box does not have");
     }
 }
+
+/// A number's word holds a digit: An empty one is no 0, whichever workload
+/// reads it. The stress worker given CPU 0 would spin for good, so each is
+/// given two seconds and ended past them.
+#[test]
+fn an_empty_number_is_refused_by_every_workload() {
+    let staged = staged();
+    for (workload, args) in [
+        ("probe", &["stress-worker", "--cpu", ""][..]),
+        ("work", &["bytes", "--cpu", "", "--count", "1"][..]),
+        ("load", &["pulse", "--core", "", "--on-us", "50", "--off-us", "50", "--seconds", "1"][..]),
+    ] {
+        let mut child = Command::new(staged.path(workload).expect(workload)).args(args).stderr(Stdio::null()).spawn().expect("the workload runs");
+        if !wait_for(Duration::from_secs(2), STEP, || child.try_wait().expect("its status").is_some()) {
+            child.kill().expect("it is ended");
+        }
+        assert_eq!(child.wait().expect("its status").code(), Some(2), "{workload} {args:?}");
+    }
+}

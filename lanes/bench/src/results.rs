@@ -1,10 +1,11 @@
 //! What a bench read: Each arm at each width, and each cell's readings per
 //! iteration and over every iteration that held.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use prism_core::tools::SUBLIMATION;
 use prism_core::user::{self, User};
 
 use crate::sampled::VALUE;
@@ -107,41 +108,114 @@ pub struct Counted {
     /// Each value the recording held that did not rise, in the order of
     /// their names: None of them kept in a bench that redacts.
     pub still: Vec<String>,
+    /// Every rise of it summed, which a bench that redacts keeps in its
+    /// prom in place of a line a value: None in a bench that names them.
+    pub summed: Option<f64>,
+}
+
+impl Counted {
+    /// What the counter `series`, read by the label `each`, gave over one
+    /// iteration, of `told`, each of its series by its value of that label
+    /// with its rise.
+    pub fn of(series: &str, each: &str, told: &[(String, f64)]) -> Result<Counted, String> {
+        Ok(Counted { series: series.to_string(), each: each.to_string(), rose: risen(told)?, still: still(told)?, summed: None })
+    }
+
+    /// It as a bench that redacts keeps it: Each rise under no name, no
+    /// value that did not rise, and every rise summed, which is the one
+    /// group the rises make once no name parts them.
+    pub fn redacted(mut self) -> Result<Counted, String> {
+        self.rose.iter_mut().for_each(|(name, _)| name.clear());
+        self.still.clear();
+        self.summed = Some(risen(&self.rose)?.first().map_or(0.0, |(_, sum)| *sum));
+        Ok(self)
+    }
+}
+
+/// The names in their own order and then by their sums, the largest first:
+/// A sort of sublimation's leaves equal keys as it was given them, so names
+/// of one sum stay in the order of the names.
+const LARGEST_FIRST: [&str; 17] =
+    ["--then", "sort", "--keyed", "--field", "1", "--numeric", "--delim", "\t", "--then", "sort", "--keyed", "--field", "2", "--numeric", "--desc", "--delim", "\t"];
+
+/// Each name of `took` with what stands under it summed, by sublimation's
+/// group, and what the stages `then` make of those lines, a name and its
+/// sum a line. A name goes to sublimation as its place among the names in
+/// their order, so it holds any byte and the first column sorts as a
+/// number. A thread that finds PRISM exiting halts.
+fn by_name(took: &[(String, f64)], then: &[&str]) -> Result<Vec<(String, f64)>, String> {
+    let names: Vec<&str> = took.iter().map(|(name, _)| name.as_str()).collect::<BTreeSet<_>>().into_iter().collect();
+    let place = |name: &str| names.binary_search(&name).unwrap_or_default();
+    let lines: String = took.iter().map(|(name, amount)| format!("{}\t{amount}\n", place(name))).collect();
+    let words: Vec<&str> = ["group", "1", "sum", "2", "--delim", "\t"].into_iter().chain(then.iter().copied()).collect();
+    stats::lines_of(&words, &lines)?
+        .iter()
+        .map(|line| {
+            let read = line.split_once('\t').and_then(|(at, sum)| Some((names.get(at.parse::<usize>().ok()?)?.to_string(), sum.parse::<f64>().ok()?)));
+            read.ok_or_else(|| format!("{SUBLIMATION} group: its line {line:?} is no name and sum"))
+        })
+        .collect()
 }
 
 /// What a counter read by a label gave, of `series`, each series by its
 /// value of that label with its rise: The rises summed under a value, those
 /// that rose at all, the largest first.
-pub fn risen(series: &[(String, f64)]) -> Vec<(String, f64)> {
-    busiest(series, f64::MIN_POSITIVE, usize::MAX)
+pub fn risen(series: &[(String, f64)]) -> Result<Vec<(String, f64)>, String> {
+    let then: Vec<&str> = ["--then", "where", "2 > 0", "--delim", "\t"].into_iter().chain(LARGEST_FIRST).collect();
+    by_name(series, &then)
 }
 
 /// The values of that label `risen` leaves out of `series`, those whose
 /// rises summed to nothing, in the order of their names: A value read at 0
 /// is told apart from one the recording did not hold.
-pub fn still(series: &[(String, f64)]) -> Vec<String> {
-    summed(series).into_iter().filter(|(_, rise)| *rise < f64::MIN_POSITIVE).map(|(name, _)| name.to_string()).collect()
-}
-
-/// Each name of `took` with what stands under it, summed, in the order of
-/// the names.
-fn summed(took: &[(String, f64)]) -> BTreeMap<&str, f64> {
-    let mut by_name: BTreeMap<&str, f64> = BTreeMap::new();
-    for (name, amount) in took {
-        *by_name.entry(name).or_default() += amount;
-    }
-    by_name
+pub fn still(series: &[(String, f64)]) -> Result<Vec<String>, String> {
+    let then = ["--then", "where", "2 <= 0", "--delim", "\t", "--then", "sort", "--keyed", "--field", "1", "--numeric", "--delim", "\t"];
+    Ok(by_name(series, &then)?.into_iter().map(|(name, _)| name).collect())
 }
 
 /// The programs that took the most beside a timed run, of `took`, each
 /// process outside PRISM by its name with its share of one CPU: A program's
 /// processes summed under its name, those that took `floor` percent or more,
 /// and the `most` busiest of them, the busiest first.
-pub fn busiest(took: &[(String, f64)], floor: f64, most: usize) -> Vec<(String, f64)> {
-    let mut busy: Vec<(String, f64)> = summed(took).into_iter().filter(|(_, pct)| *pct >= floor).map(|(name, pct)| (name.to_string(), pct)).collect();
-    busy.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    busy.truncate(most);
-    busy
+pub fn busiest(took: &[(String, f64)], floor: f64, most: usize) -> Result<Vec<(String, f64)>, String> {
+    let (holding, most) = (format!("2 >= {floor}"), most.to_string());
+    let then: Vec<&str> = ["--then", "where", &holding, "--delim", "\t"].into_iter().chain(LARGEST_FIRST).chain(["--then", "head", &most]).collect();
+    by_name(took, &then)
+}
+
+/// Each counter `iterations` read by a label, over all of them together, in
+/// the order they first name them: Its rises summed under each value and
+/// the largest first, which in a bench that redacts is every rise under the
+/// one name they are left.
+pub fn pool_counted(iterations: &[Iteration]) -> Result<Vec<Counted>, String> {
+    let mut pooled: Vec<Counted> = Vec::new();
+    for read in iterations.iter().flat_map(|it| &it.counted) {
+        if pooled.iter().any(|k| k.series == read.series) {
+            continue;
+        }
+        let of = iterations.iter().flat_map(|it| &it.counted).filter(|k| k.series == read.series);
+        let all: Vec<(String, f64)> = of.flat_map(|k| k.rose.iter().cloned()).collect();
+        pooled.push(Counted { series: read.series.clone(), each: read.each.clone(), rose: risen(&all)?, ..Counted::default() });
+    }
+    Ok(pooled)
+}
+
+/// The iteration of `iterations` everything outside PRISM took the most of
+/// a CPU during, by its place, and the last of several that took as much:
+/// sublimation's sort over each one's share and its head. None where none
+/// read a share.
+pub fn most_disturbed(iterations: &[Iteration]) -> Result<Option<usize>, String> {
+    let lines: String = iterations.iter().enumerate().filter_map(|(at, it)| Some(format!("{at}\t{}\n", it.other_work?))).collect();
+    let last_first = ["sort", "--keyed", "--field", "1", "--numeric", "--desc", "--delim", "\t"];
+    let most_first = ["--then", "sort", "--keyed", "--field", "2", "--numeric", "--desc", "--delim", "\t", "--then", "head", "1"];
+    let words: Vec<&str> = last_first.into_iter().chain(most_first).collect();
+    match stats::lines_of(&words, &lines)?.first() {
+        None => Ok(None),
+        Some(line) => match line.split('\t').next().and_then(|at| at.parse::<usize>().ok()) {
+            Some(at) => Ok(Some(at)),
+            None => Err(format!("{SUBLIMATION} sort: its line {line:?} names no iteration")),
+        },
+    }
 }
 
 impl Iteration {
@@ -174,6 +248,12 @@ pub struct CellResult {
     /// Each field of the loaded scheduler's maps its timed iterations read,
     /// over all of them together.
     pub mapped: Vec<Mapped>,
+    /// Each counter its timed iterations read by a label, over all of them
+    /// together: Its rises summed under each value, the largest first.
+    pub counted: Vec<Counted>,
+    /// The iteration everything outside PRISM took the most of a CPU
+    /// during, by its place: None where none read a share.
+    pub disturbed: Option<usize>,
 }
 
 /// A cell's recorded draw: One more run of it, ahead of the timed iterations,
@@ -333,6 +413,9 @@ pub struct Build {
     /// The tree it was built in: None for a program that stands in no tree
     /// PRISM made.
     pub tree: Option<Tree>,
+    /// What the program answered to --version, its first line: None for one
+    /// that gave no answer.
+    pub version: Option<String>,
 }
 
 /// As much of a digest as names a build in a line.
@@ -342,10 +425,14 @@ impl Build {
     /// The build in a line of a report or a log.
     pub fn said(&self) -> String {
         let short = |digest: &str| digest[..digest.len().min(SHORT)].to_string();
-        let Some(tree) = &self.tree else { return format!("binary {}", short(&self.binary)) };
+        let binary = match &self.version {
+            Some(version) => format!("{version}, binary {}", short(&self.binary)),
+            None => format!("binary {}", short(&self.binary)),
+        };
+        let Some(tree) = &self.tree else { return binary };
         let commit = if tree.commit.is_empty() { "no commit".to_string() } else { short(&tree.commit) };
         let dirty = if tree.dirty { ", with work not committed" } else { "" };
-        format!("binary {}, of the tree {} at {commit}{dirty}", short(&self.binary), short(&tree.digest))
+        format!("{binary}, of the tree {} at {commit}{dirty}", short(&tree.digest))
     }
 }
 
@@ -492,7 +579,7 @@ pub struct Taken {
 /// stands past its floor or its ceiling, the reading in its own digits and
 /// unit. Refused, with nothing kept, when a reading cannot be taken or one
 /// that voids its run stands past its gate.
-pub fn take(cell: &Cell, series: &BTreeMap<String, Vec<PathBuf>>, edges: &[f64]) -> Result<Taken, Vec<String>> {
+pub fn take_readings(cell: &Cell, series: &BTreeMap<String, Vec<PathBuf>>, edges: &[f64]) -> Result<Taken, Vec<String>> {
     let mut readings = Vec::with_capacity(cell.readings.len());
     let mut failures = Vec::new();
     let mut void = false;
@@ -563,16 +650,13 @@ pub fn pool(
                     let written = user::new_file(&file, owner)
                         .and_then(|mut f| f.write_all(text.as_bytes()))
                         .map_err(|e| format!("{}: {e}", file.display()));
-                    let mean = written.and_then(|()| stats::mean_of(&file));
-                    match (mean, values.len()) {
-                        (Ok(mean), n) if n >= 2 => stats::stdev_of(&file).map(|sd| {
-                            if let Some(sd) = sd {
-                                spread.push((r.name.clone(), sd));
-                            }
-                            mean.map_or(Value::Missing, Value::Num)
-                        }),
-                        (mean, _) => mean.map(|v| v.map_or(Value::Missing, Value::Num)),
-                    }
+                    written.and_then(|()| stats::mean_and_spread(&file)).map(|said| match said {
+                        Some((mean, sd)) => {
+                            spread.extend(sd.map(|sd| (r.name.clone(), sd)));
+                            Value::Num(mean)
+                        }
+                        None => Value::Missing,
+                    })
                 }
             }
         };

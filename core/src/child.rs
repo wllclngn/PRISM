@@ -1039,12 +1039,6 @@ fn end_numbered(pgid: u32, first: i32, bound: Duration) -> GroupEnd {
     GroupEnd { sent: Some(SIGKILL), gone: wait_group(exists, pgid, || patience.left()) }
 }
 
-/// Whether a process of group `pgid` still runs: One that has ended and is
-/// not yet waited for does not.
-pub fn group_alive(pgid: u32) -> bool {
-    sys::group_exists(pgid) && !live_members(pgid).is_empty()
-}
-
 /// Wait until no process of group `pgid` still runs, or `left` says the wait
 /// is over: Whether none does. `exists` is the exact test of whether the
 /// group holds anything at all, and all that is asked of a group that holds

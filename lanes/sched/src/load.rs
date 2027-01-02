@@ -145,7 +145,7 @@ impl Scrap {
 impl Drop for Scrap {
     fn drop(&mut self) {
         if let Some(cleanup) = self.0.take() {
-            guard::run(cleanup);
+            guard::undo_now(cleanup);
         }
     }
 }
@@ -182,15 +182,8 @@ const ONLY: &str = "PRISM loads a scheduler only from a file that no one but roo
 /// The first word itself where it holds a slash, else the first of that
 /// name that runs on PATH, as a start looks for it.
 fn program_of<S: AsRef<OsStr>>(argv: &[S]) -> Option<PathBuf> {
-    let named: &OsStr = argv.first()?.as_ref();
-    let tried: Vec<PathBuf> = match named.as_encoded_bytes().contains(&b'/') {
-        true => vec![PathBuf::from(named)],
-        false => {
-            let path = std::env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
-            std::env::split_paths(&path).map(|dir| dir.join(named)).collect()
-        }
-    };
-    tried.into_iter().find(|file| tools::runs(file))
+    let path = std::env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
+    tools::found(argv.first()?, Some(&path))
 }
 
 /// Why PRISM loads no scheduler from the command `argv`, for `owner`: None
@@ -547,7 +540,7 @@ pub fn unload(sx: &SchedExt, rec: &Record, stop_bound: Duration, unload: Duratio
     let sent = if alive { child::end_group(rec.pid, SIGINT, stop_bound).sent } else { None };
     let unregistered = sx.wait_left(&rec.ops, unload);
     if let Some(unit) = &rec.unit {
-        unit::start(sx, unit, false);
+        unit::put_back(sx, unit, false);
     }
     Unloaded { ops: rec.ops.clone(), sent, exit: None, events, unregistered }
 }

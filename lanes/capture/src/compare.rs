@@ -6,16 +6,18 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering as Atomic};
 use std::thread;
 
+use prism_core::montauk::Words;
+use prism_core::table::{self, left};
 use prism_core::tools::{self, SUBLIMATION};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::Means;
 
@@ -66,18 +68,74 @@ pub fn rows(montauk: &OsStr, paths: &[PathBuf], metric: Option<&str>) -> Result<
 /// The rows as `rows` reads them, each label that names a process or a file
 /// hashed where `redact` holds, as montauk's --redact hashes it.
 pub(crate) fn rows_of(montauk: &OsStr, paths: &[PathBuf], metric: Option<&str>, redact: bool) -> Result<Vec<Row>, String> {
-    let mut argv: Vec<OsString> = vec![montauk.into(), "--analyze".into()];
-    argv.extend(paths.iter().map(|p| p.as_os_str().to_os_string()));
-    argv.push("--rows".into());
-    if let Some(metric) = metric {
-        argv.extend(["--metric".into(), metric.into()]);
-    }
-    if redact {
-        argv.push("--redact".into());
-    }
-    argv.push("--json".into());
-    let read: Rows = serde_json::from_slice(&super::ask(&argv, &[])?).map_err(|e| format!("montauk's rows: {e}"))?;
+    let words = Words::analyze(montauk, paths).rows(metric).redact(redact).json();
+    let read: Rows = serde_json::from_slice(&words.answer(&[])?.stdout).map_err(|e| format!("montauk's rows: {e}"))?;
     Ok(read.rows)
+}
+
+/// The labels a sample's braces hold, read from past the one that opens
+/// them: Each value as it stood before the text format escaped it.
+fn sample_labels(text: &str) -> BTreeMap<String, String> {
+    let mut labels = BTreeMap::new();
+    let mut chars = text.chars();
+    loop {
+        let name: String = chars.by_ref().take_while(|c| *c != '=').collect();
+        if chars.next() != Some('"') {
+            return labels;
+        }
+        let mut value = String::new();
+        loop {
+            match chars.next() {
+                Some('\\') => match chars.next() {
+                    Some('n') => value.push('\n'),
+                    Some(escaped) => value.push(escaped),
+                    None => return labels,
+                },
+                Some('"') => break,
+                Some(c) => value.push(c),
+                None => return labels,
+            }
+        }
+        labels.insert(name.trim().to_string(), value);
+        if chars.next() != Some(',') {
+            return labels;
+        }
+    }
+}
+
+/// The labels of the first _info series the .prom at `file` holds, where a
+/// run says what it is: None for a file that holds no such series or cannot
+/// be read.
+fn info_of(file: &Path) -> BTreeMap<String, String> {
+    let Ok(open) = File::open(file) else { return BTreeMap::new() };
+    let lines = BufReader::new(open).lines().map_while(Result::ok);
+    let info = lines.filter(|line| !line.starts_with('#')).find_map(|line| {
+        let (name, held) = line.split_once('{')?;
+        name.ends_with("_info").then(|| sample_labels(held))
+    });
+    info.unwrap_or_default()
+}
+
+/// `rows` with the axis on each row that has no such label of its own and
+/// whose run names one on its _info, so runs part along what a .prom says
+/// of the whole run, its kernel or a label --info gave, as along what each
+/// row says. montauk's rows give a run's version and commit from its _info
+/// and no other label of it, so each file is read here once for the rest.
+pub fn informed(mut rows: Vec<Row>, ask: &Ask) -> Vec<Row> {
+    let label = match &ask.axis {
+        Axis::Label(label) if label != "version" && label != "commit" => label,
+        _ => return rows,
+    };
+    let mut named: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for row in rows.iter_mut().filter(|row| !row.labels.contains_key(label)) {
+        if !named.contains_key(&row.file) {
+            named.insert(row.file.clone(), info_of(Path::new(&row.file)).remove(label));
+        }
+        if let Some(value) = named[&row.file].clone() {
+            row.labels.insert(label.clone(), value);
+        }
+    }
+    rows
 }
 
 /// `rows` without those of a series any of `labels` keys, and how many
@@ -175,7 +233,7 @@ impl Ask {
 
 /// A group of one cell: sublimation's numbers over its runs, and the runs'
 /// values in the order they were read.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Group {
     pub group: String,
     #[serde(default)]
@@ -188,15 +246,15 @@ pub struct Group {
     pub min: Option<f64>,
     #[serde(default)]
     pub max: Option<f64>,
+    #[serde(skip_deserializing)]
+    pub values: Vec<f64>,
     /// best, tied or not-best by Hsu's MCB: None with one group.
     #[serde(default)]
     pub mcb: Option<String>,
-    #[serde(skip)]
-    pub values: Vec<f64>,
 }
 
 /// Two groups of one cell compared.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Pair {
     pub a: String,
     pub b: String,
@@ -215,7 +273,7 @@ pub struct Pair {
 }
 
 /// Games-Howell's p for two groups of a cell that holds three or more.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Howell {
     pub a: String,
     pub b: String,
@@ -241,6 +299,38 @@ pub struct Cell {
     pub groups: Vec<Group>,
     pub pairs: Vec<Pair>,
     pub games_howell: Option<Vec<Howell>>,
+    /// Its groups' names by their means, the largest first, as
+    /// sublimation's sort orders them: Groups of one mean in the cell's own
+    /// order, and one with no mean after them. None where the cell is not
+    /// ranked, with under three groups or along an axis with an order of
+    /// its own.
+    pub rank: Vec<String>,
+}
+
+/// Labels as a document holds them: One object, in their own order.
+fn object<S: Serializer>(labels: &[(String, String)], s: S) -> Result<S::Ok, S::Error> {
+    s.collect_map(labels.iter().map(|(name, value)| (name, value)))
+}
+
+/// A cell as a document holds it: Its name, its labels, whether its groups
+/// are compared, and a rank of null where it has none.
+impl Serialize for Cell {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Written<'a> {
+            cell: String,
+            #[serde(serialize_with = "object")]
+            labels: &'a [(String, String)],
+            groups: &'a [Group],
+            rank: Option<&'a [String]>,
+            compared: bool,
+            pairs: &'a [Pair],
+            games_howell: &'a Option<Vec<Howell>>,
+        }
+        let rank = (!self.rank.is_empty()).then_some(self.rank.as_slice());
+        let compared = self.groups.len() > 1;
+        Written { cell: self.name(), labels: &self.labels, groups: &self.groups, rank, compared, pairs: &self.pairs, games_howell: &self.games_howell }.serialize(s)
+    }
 }
 
 impl Cell {
@@ -252,56 +342,29 @@ impl Cell {
         }
         self.labels.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")
     }
-
-    /// Its groups' names by their means, the largest first.
-    pub fn rank(&self) -> Vec<&str> {
-        let mut by_mean: Vec<&Group> = self.groups.iter().collect();
-        by_mean.sort_by(|a, b| b.mean.partial_cmp(&a.mean).unwrap_or(Ordering::Equal));
-        by_mean.into_iter().map(|g| g.group.as_str()).collect()
-    }
 }
 
 /// A metric's cells, in the order of their labels.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Metric {
     pub metric: String,
     pub cells: Vec<Cell>,
 }
 
 /// A comparison's answer.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Compared {
     /// How many files the rows were read from.
     pub files: usize,
     pub by: String,
-    /// Whether the axis reads in an order of its own.
-    pub ordered: bool,
     pub better: &'static str,
     pub pairs: &'static str,
     pub seed: u64,
     /// Rows left out for want of the axis.
     pub skipped: usize,
-    pub metrics: Vec<Metric>,
     /// What sublimation cannot say, since it sees no run: A line each.
     pub warnings: Vec<String>,
-}
-
-impl Compared {
-    /// Each cell's group means.
-    pub fn means(&self) -> Vec<Means> {
-        let cell = |m: &Metric, c: &Cell| Means {
-            metric: m.metric.clone(),
-            cell: c.name(),
-            groups: c.groups.iter().filter_map(|g| g.mean.map(|mean| (g.group.clone(), mean))).collect(),
-        };
-        self.metrics.iter().flat_map(|m| m.cells.iter().map(move |c| cell(m, c))).collect()
-    }
-
-    /// Whether a cell's groups are ranked by their means: Three or more of
-    /// them along an axis with no order of its own.
-    pub fn ranked(&self, cell: &Cell) -> bool {
-        !self.ordered && cell.groups.len() > 2
-    }
+    pub metrics: Vec<Metric>,
 }
 
 /// A trajectory's scan, each None sublimation's own default.
@@ -314,17 +377,17 @@ pub struct Scan {
 
 /// A cell a change point moved, and by how much: The cell as a report names
 /// it, with its labels.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Moved {
     pub cell: String,
-    #[serde(skip)]
+    #[serde(skip_deserializing, serialize_with = "object")]
     pub labels: Vec<(String, String)>,
     #[serde(default)]
     pub cliff: Option<f64>,
 }
 
 /// A change point the cells of a metric share.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Jump {
     pub from: String,
     pub to: String,
@@ -345,7 +408,7 @@ pub struct Jump {
 }
 
 /// sublimation's scan of one metric along the axis.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Trajectory {
     #[serde(default)]
     pub segments: Vec<String>,
@@ -370,14 +433,15 @@ struct Scanned {
 }
 
 /// A metric's trajectory.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Along {
     pub metric: String,
+    #[serde(flatten)]
     pub trajectory: Trajectory,
 }
 
 /// A trajectory's answer over every metric.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Trajectories {
     pub files: usize,
     pub by: String,
@@ -573,7 +637,7 @@ fn labels_of(key: &CellKey) -> Vec<(String, String)> {
 }
 
 /// `text` as a file sublimation reads its lines from.
-fn lines_file(text: &str) -> io::Result<File> {
+pub(crate) fn lines_file(text: &str) -> io::Result<File> {
     let mut file = tools::unnamed()?;
     file.write_all(text.as_bytes())?;
     file.seek(SeekFrom::Start(0))?;
@@ -707,16 +771,18 @@ pub fn compared(rows: &[Row], ask: &Ask) -> Result<Compared, String> {
     let mut metrics: Vec<Metric> = Vec::new();
     for (job, answer) in jobs.iter().zip(answers) {
         let groups = answer.groups.into_iter().zip(job.groups).map(|(g, (_, values))| Group { values: values.clone(), ..g }).collect();
-        let cell = Cell { labels: labels_of(job.key), groups, pairs: answer.pairs, games_howell: answer.games_howell };
+        let cell = Cell { labels: labels_of(job.key), groups, pairs: answer.pairs, games_howell: answer.games_howell, rank: Vec::new() };
         match metrics.last_mut().filter(|m| m.metric == job.metric) {
             Some(metric) => metric.cells.push(cell),
             None => metrics.push(Metric { metric: job.metric.to_string(), cells: vec![cell] }),
         }
     }
+    if !ask.axis.ordered() {
+        rank(&mut metrics)?;
+    }
     Ok(Compared {
         files: keyed.files,
         by: ask.axis.name().to_string(),
-        ordered: ask.axis.ordered(),
         better: ask.better(),
         pairs: pairs.word(),
         seed: ask.seed,
@@ -724,6 +790,36 @@ pub fn compared(rows: &[Row], ask: &Ask) -> Result<Compared, String> {
         warnings: warnings(&keyed, ask),
         metrics,
     })
+}
+
+/// The rank by mean of every cell that holds three groups or more, by one
+/// sort of sublimation's over them all: Each group a line of its cell, its
+/// place in the cell and its mean, the largest mean first and then the
+/// cells in their order, which keeps each cell's lines as the first sort
+/// left them.
+fn rank(metrics: &mut [Metric]) -> Result<(), String> {
+    let mut lines = String::new();
+    for (at, cell) in metrics.iter().flat_map(|m| &m.cells).enumerate().filter(|(_, cell)| cell.groups.len() > 2) {
+        for (group, mean) in cell.groups.iter().enumerate().filter_map(|(group, g)| Some((group, g.mean?))) {
+            lines.push_str(&format!("{at}\t{group}\t{mean}\n"));
+        }
+    }
+    let by_mean = ["sort", "--keyed", "--field", "3", "--numeric", "--desc", "--delim", "\t"];
+    let by_cell = ["--then", "sort", "--keyed", "--field", "1", "--numeric", "--delim", "\t"];
+    let mut ranked: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for line in crate::lines_of(&[by_mean.as_slice(), by_cell.as_slice()].concat(), &lines)? {
+        let mut columns = line.split('\t').map(str::parse::<usize>);
+        match (columns.next(), columns.next()) {
+            (Some(Ok(at)), Some(Ok(group))) => ranked.entry(at).or_default().push(group),
+            _ => return Err(format!("{SUBLIMATION} sort: its line {line:?} is no cell and group")),
+        }
+    }
+    for (at, cell) in metrics.iter_mut().flat_map(|m| &mut m.cells).enumerate().filter(|(_, cell)| cell.groups.len() > 2) {
+        let by_mean = ranked.remove(&at).unwrap_or_default();
+        let with_none = (0..cell.groups.len()).filter(|group| cell.groups[*group].mean.is_none());
+        cell.rank = by_mean.into_iter().chain(with_none).filter_map(|group| cell.groups.get(group)).map(|g| g.group.clone()).collect();
+    }
+    Ok(())
 }
 
 /// Each run of `rows`, a file in the order first read, and its own value
@@ -859,7 +955,7 @@ fn spread(g: &Group) -> String {
 /// The comparison as a report prints it: Each metric, each of its cells and
 /// each pair's numbers a line, MCB's word for each group and, where they
 /// are ranked, the groups by their means.
-pub fn text(c: &Compared) -> String {
+pub fn comparison_text(c: &Compared) -> String {
     let mut lines: Vec<String> = Vec::new();
     for metric in &c.metrics {
         lines.push(String::new());
@@ -894,24 +990,39 @@ pub fn text(c: &Compared) -> String {
             }
             let words: Vec<String> = cell.groups.iter().map(|g| format!("{}={}", g.group, g.mcb.as_deref().unwrap_or("-"))).collect();
             lines.push(format!("    MCB ({}=better): {}", c.better, words.join(" ")));
-            if c.ranked(cell) {
+            if !cell.rank.is_empty() {
                 lines.push("    rank by mean, largest first:".to_string());
-                let width = cell.groups.iter().map(|g| g.group.len()).max().unwrap_or(0);
-                for name in cell.rank() {
-                    let mean = group(name).map_or_else(String::new, |g| num(g.mean, 6));
-                    lines.push(format!("      {name:<width$}  {mean}"));
-                }
+                let ranked = |name: &String| [name.clone(), group(name).map_or_else(String::new, |g| num(g.mean, 6))];
+                lines.extend(table::laid(&[left(6, 0), left(2, 0)], &[""; 0], &cell.rank.iter().map(ranked).collect::<Vec<_>>()));
             }
         }
     }
     lines.join("\n")
 }
 
+/// `answer`, a comparison's or a trajectory's by `name`, as the one JSON
+/// document --json writes.
+fn written(name: &str, answer: &impl Serialize) -> String {
+    format!("{{\"schema_version\":1,\"{name}\":{}}}", serde_json::to_string(answer).unwrap_or_else(|_| "null".to_string()))
+}
+
+/// A comparison as one JSON document: What was asked, each warning, and
+/// each metric's cells with a cell's labels as an object beside its name.
+pub fn document(c: &Compared) -> String {
+    written("compare", c)
+}
+
+/// A trajectory's scans as one JSON document.
+pub fn trajectory_document(t: &Trajectories) -> String {
+    written("trajectory", t)
+}
+
 /// The pairs of `c` whose permutation p is under `under`, the lowest first
-/// and the comparison's own order within one p, each a table's row: The
-/// metric with its cell's labels, the pair, each group's mean, Cliff's
-/// delta, its magnitude and the p.
-pub fn pairs_under(c: &Compared, under: f64) -> Vec<[String; 7]> {
+/// and the comparison's own order within one p, by sublimation's sort,
+/// each a table's row: The metric with its cell's labels, the pair, each
+/// group's mean, Cliff's delta, its magnitude and the p. A thread that
+/// finds PRISM exiting halts.
+pub fn pairs_under(c: &Compared, under: f64) -> Result<Vec<[String; 7]>, String> {
     let mut held: Vec<(f64, [String; 7])> = Vec::new();
     for metric in &c.metrics {
         for cell in &metric.cells {
@@ -924,8 +1035,15 @@ pub fn pairs_under(c: &Compared, under: f64) -> Vec<[String; 7]> {
             }
         }
     }
-    held.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
-    held.into_iter().map(|(_, row)| row).collect()
+    let lines: String = held.iter().enumerate().map(|(at, (p, _))| format!("{at}\t{p}\n")).collect();
+    let mut rows: Vec<Option<[String; 7]>> = held.into_iter().map(|(_, row)| Some(row)).collect();
+    crate::lines_of(&["sort", "--keyed", "--field", "2", "--numeric", "--delim", "\t"], &lines)?
+        .iter()
+        .map(|line| {
+            let at = line.split('\t').next().and_then(|at| at.parse::<usize>().ok());
+            at.and_then(|at| rows.get_mut(at)?.take()).ok_or_else(|| format!("{SUBLIMATION} sort: its line {line:?} is no pair it was given"))
+        })
+        .collect()
 }
 
 /// The trajectories as a report prints them: Each metric's change points, or

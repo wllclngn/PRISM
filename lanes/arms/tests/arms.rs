@@ -3,10 +3,48 @@ mod common;
 
 use std::fs;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use common::{fixture, program};
-use prism_arms::{FieldArm, field, parse_spec, rotation, rounds_refusal, split};
+use prism_arms::{FieldArm, field, parse_spec, rotation, rounds_refusal, split, version_of};
 use prism_core::tools::{quote, single_quoted};
+use prism_core::user::User;
+
+#[test]
+fn a_program_s_version_is_the_first_line_it_answers_within_its_bound() {
+    let dir = fixture("arms-version");
+    let me = User::invoking().expect("the user the suite runs as");
+    let asked = |name: &str, body: &str, bound: Duration| {
+        let path = dir.join(name);
+        program(&path, &format!("#!/bin/sh\n{body}\n"));
+        version_of(&path, &me, bound)
+    };
+    let long = Duration::from_secs(20);
+    // The first line that says something, and it alone of what is printed.
+    assert_eq!(asked("says", "[ \"$1\" = --version ] || exit 9\necho 'sched 1.2.3'\necho 'built for this box'", long), Ok("sched 1.2.3".into()));
+    assert_eq!(asked("late-line", "echo\nprintf '  \\033[1msched 2\\033[0m \\r\\n'", long), Ok("[1msched 2[0m".into()));
+    // One that prints past what a pipe holds is read to its end, and answers.
+    let much = "echo 'sched 9'\ni=0\nwhile [ $i -lt 4000 ]; do echo 'a line of padding, eighty characters or so of it, to fill a pipe past its size'; i=$((i+1)); done";
+    assert_eq!(asked("much", much, long), Ok("sched 9".into()));
+    // One that answers nothing, and one that answers where no answer goes.
+    assert_eq!(asked("mute", "exit 0", long), Err("it printed nothing".into()));
+    assert_eq!(asked("aside", "echo 'sched 3' >&2", long), Err("it printed nothing".into()));
+    // One that takes the word for none is not believed for what it prints.
+    assert_eq!(asked("refuses", "echo 'unexpected argument --version'\nexit 2", long), Err("it exited 2".into()));
+    // One that never answers is stopped at its bound, as one that prints
+    // without end is, and neither is left running.
+    let short = Duration::from_millis(300);
+    for (name, body) in [("deaf", "echo $$ > \"$0.pid\"\nexec sleep 300"), ("endless", "echo $$ > \"$0.pid\"\nwhile :; do echo 'sched 4'; done")] {
+        let began = Instant::now();
+        assert_eq!(asked(name, body, short), Err("it gave no answer within 0.3 s and was stopped".into()), "{name}");
+        assert!(began.elapsed() < Duration::from_secs(10), "{name} took {:?}", began.elapsed());
+        let pid: u32 = fs::read_to_string(dir.join(format!("{name}.pid"))).unwrap().trim().parse().unwrap();
+        assert!(common::wait_for(Duration::from_secs(5), Duration::from_millis(10), || common::gone(pid)), "{name} runs on as {pid}");
+    }
+    // One that is no program.
+    let none = version_of(&dir.join("absent"), &me, long).unwrap_err();
+    assert!(none.starts_with("it did not start: "), "{none}");
+}
 
 #[test]
 fn every_arm_takes_every_place_equally() {

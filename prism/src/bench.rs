@@ -3,30 +3,29 @@
 //! bench that rotates, an iteration is a pass over the field, each arm loaded
 //! once in it and the field's order turned by one each pass.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Write};
 use std::ops::Range;
 use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
-use std::sync::Once;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use prism_arms::{FieldArm, program};
 use prism_bench::{
-    self as pb, ArmResult, Bench, Build, Calibrate, Cell, CellResult, Context, Counter, Draw, Holds, Iteration, Load, Mapped, Meta, Order, Proc,
-    Readings, Trace, Tree, Turn, Value,
+    self as pb, ArmResult, Bench, Build, Calibrate, Cell, CellResult, Context, Counter, Draw, Holds, Iteration, Load, Machine, Mapped, Meta, Order,
+    Proc, Readings, Tree, Turn, Value,
 };
 use prism_bench::rounds::Manifest;
 use prism_bench::spec::NARROW;
-use prism_capture::{self as pc, Logged, Logger, Recorder, Recording};
-use prism_core::{Processes, Spent};
-use prism_core::affinity::Pinned;
+use prism_capture::left::alive_now;
+use prism_capture::{self as pc, Logged, Logger};
 use prism_core::changes::Changes;
-use prism_core::child::{self, Child, Ended, Left, Output, Spawn};
+use prism_core::child::{self, Child, Ended, Output, Spawn};
 use prism_core::guard::{self, Stage};
 use prism_core::log;
+use prism_core::paths;
 use prism_core::tools;
 use prism_core::user::{self, User};
 use prism_host::{Cpus, Governors};
@@ -35,11 +34,14 @@ use prism_sched::{LoadError, Loaded, SchedExt, Watch, unit};
 use prism_work::Staged;
 
 use crate::background;
+use crate::beside::{self, BUSY_PCT, Edge, RANKED};
+use crate::draw::{self, Draws, Placed, Reader};
 use crate::json::Json;
+use crate::left::{self, Stood};
 use crate::maps;
 use crate::rounds;
 use crate::stream::{self, Stream};
-use crate::{Opts, UNLOAD, VERSION, elevate, file_stdout, load_spec, print_out, setup, setup_error, take_box};
+use crate::{Ends, Opts, Stop, UNLOAD, VERSION, elevate, file_stdout, load_spec, print_out, setup, setup_error, take_box};
 
 /// The benches PRISM carries, by name.
 const BENCHES: [(&str, &str); 12] = [
@@ -61,25 +63,9 @@ const BENCHES: [(&str, &str); 12] = [
 /// which no prism bench names.
 const ARM: &str = include_str!("../../benches/arm.toml");
 
-/// Where a run stages its workloads: /run is root's and boot clears it.
-const STAGE: &str = "/run/prism/bin";
-
-/// How many processes montauk ranks as a draw begins, and how many programs
-/// a timed run names for what they took beside it, with the CPU share one
-/// takes to count as busy beside either.
-const RANKED: usize = 5;
-const BUSY_PCT: f64 = 1.0;
-/// How many threads outside the pass a draw names for the longest each held
-/// a CPU.
-const HELD_NAMED: usize = 3;
-
-/// The file in a draw's recording that holds the marker of a scheduler that
-/// left during it: montauk's digest reads every .prom of the directory.
-pub(crate) const EJECTED: &str = "ejected.prom";
-
-fn usage(msg: impl std::fmt::Display) -> i32 {
+fn usage(msg: impl std::fmt::Display) -> Stop {
     let _ = writeln!(io::stderr(), "prism: {msg}");
-    2
+    Stop(2)
 }
 
 /// Why a shell command a cell of the run runs cannot run: Its program, as
@@ -172,12 +158,35 @@ pub(crate) fn select<'a>(bench: &'a Bench, named: Option<&str>) -> Result<(Vec<&
     Ok((cells, other))
 }
 
-fn parse_cores(text: &str) -> Result<Vec<usize>, String> {
-    text.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.parse::<usize>().map_err(|_| format!("--cores {text}: comma-separated CPU counts")))
-        .collect()
+/// A width that lies across sockets: Its count, and how many sockets.
+pub(crate) type Across = (usize, usize);
+
+/// --cores' widths: Each one's count, and each one written SxN as it lies.
+fn parse_cores(text: &str) -> Result<(Vec<usize>, Vec<Across>), String> {
+    let form = || format!("--cores {text}: comma-separated widths, each a count or SxN, N CPUs of each of S sockets");
+    let part = |word: &str| word.parse::<usize>().ok().filter(|&n| n > 0).ok_or_else(form);
+    let mut widths: Vec<(usize, Option<usize>)> = Vec::new();
+    for item in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (count, sockets) = match item.split_once('x') {
+            Some((sockets, each)) => (part(sockets)?.checked_mul(part(each)?).ok_or_else(form)?, Some(part(sockets)?)),
+            None => (item.parse::<usize>().map_err(|_| form())?, None),
+        };
+        match widths.iter().find(|(known, _)| *known == count) {
+            Some((_, laid)) if *laid != sockets => return Err(format!("--cores {text}: {count} CPUs twice, laid two ways: A run holds one width of a count")),
+            Some(_) => {}
+            None => widths.push((count, sockets)),
+        }
+    }
+    Ok((widths.iter().map(|(count, _)| *count).collect(), widths.iter().filter_map(|&(count, sockets)| sockets.map(|sockets| (count, sockets))).collect()))
+}
+
+/// How a width of `count` CPUs lies across `sockets` sockets, as a run says
+/// it.
+pub(crate) fn lay(count: usize, sockets: usize) -> String {
+    match sockets {
+        1 => "all of one socket".into(),
+        _ => format!("{} of each of {sockets} sockets", count / sockets),
+    }
 }
 
 /// The labelled readings in one line, as the report's columns show them.
@@ -233,6 +242,37 @@ struct Shared<'a> {
     /// The run's one arm is the box as it stands: Nothing is loaded, and
     /// what the box runs stays up.
     standing: bool,
+    /// Whether --cells named the cells, short of the whole bench.
+    subset: bool,
+    /// The box's CPUs, the widest the run goes.
+    max: usize,
+    /// The run's widths that lie across sockets, each count with how many.
+    across: &'a [Across],
+    /// The command line's variables alone, as the report's head names them.
+    typed: &'a [(String, String)],
+    /// The operator's labels on each .prom's _info.
+    info: &'a [(String, String)],
+    /// What the report's head says of the run's moment and its machine.
+    head: &'a [(String, String)],
+    /// The machine's Linux release, on each .prom's _info.
+    kernel: &'a str,
+    /// When the run began, which each .prom is stamped with.
+    unix: u64,
+    /// Where a pass in rounds keeps each round.
+    rounds_dir: &'a Path,
+}
+
+impl Shared<'_> {
+    /// What heads the run's report and each .prom of it, with `notes` and
+    /// the widths `not_run` as they stand.
+    fn meta<'m>(&'m self, notes: &'m [(String, String)], not_run: &'m [(usize, String)]) -> Meta<'m> {
+        Meta { head: self.head, kernel: self.kernel, vars: self.typed, notes, info: self.info, not_run, ..meta(self.iterations, self.max, self.cells, self.subset) }
+    }
+
+    /// Where iteration `k`'s .prom is written.
+    fn prom_at(&self, k: usize) -> PathBuf {
+        self.layout.cache.join(format!("{}-{}.prom", self.run, k + 1))
+    }
 }
 
 /// One arm's turn at a width: Its load, the iterations it runs and its unload.
@@ -410,160 +450,12 @@ fn comm_of(command: &str) -> Option<String> {
 }
 
 /// Whether a process runs under a name that holds `name`, as montauk's trace
-/// matches one: Any part of the name, the letters' case aside. A /proc that
-/// cannot be listed says nothing against it.
+/// matches one: Any part of the name, the letters' case aside. A box whose
+/// montauk lists none says nothing against it.
 fn runs(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    let Ok(procs) = fs::read_dir("/proc") else { return true };
-    procs.flatten().any(|p| {
-        p.file_name().to_str().is_some_and(|pid| pid.bytes().all(|b| b.is_ascii_digit()))
-            && fs::read_to_string(p.path().join("comm")).is_ok_and(|comm| comm.trim_end().to_ascii_lowercase().contains(&name))
-    })
-}
-
-/// The reports `per_pid` readings and verdicts of the bench ask montauk for.
-fn reports(bench: &Bench, per_pid: bool) -> Vec<&str> {
-    let readings = bench.draw_readings.iter().filter(|r| r.per_pid == per_pid).filter_map(|r| r.report.as_deref());
-    let verdicts = bench.draw_verdicts.iter().filter(|v| v.per_pid == per_pid).map(|v| v.report.as_str());
-    let mut names: Vec<&str> = Vec::new();
-    for name in readings.chain(verdicts) {
-        if !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    names
-}
-
-/// What montauk answered each query, by the query's words and whether it was
-/// narrowed to one process: Each statistic by its name.
-type Answers<'a> = BTreeMap<(&'a [String], bool), BTreeMap<String, Option<f64>>>;
-
-/// Each query of the bench's draw readings asked once over a capture, with
-/// every statistic its readings take: A per-process one under the draw's
-/// narrowing, and not asked when the draw has none.
-fn queries<'a>(
-    bench: &'a Bench,
-    montauk: &Path,
-    events: &Path,
-    narrowing: Option<pc::Narrow>,
-    failures: &mut Vec<String>,
-) -> Answers<'a> {
-    let mut asks: BTreeMap<(&[String], bool), Vec<&str>> = BTreeMap::new();
-    for r in bench.draw_readings.iter().filter(|r| !r.query.is_empty()) {
-        let stats = asks.entry((r.query.as_slice(), r.per_pid)).or_default();
-        if let Some(stat) = r.stat.as_deref().filter(|s| !stats.contains(s)) {
-            stats.push(stat);
-        }
-    }
-    let mut answers = BTreeMap::new();
-    for ((words, per_pid), stats) in asks {
-        let narrow = match (per_pid, narrowing) {
-            (false, _) => None,
-            (true, Some(n)) => Some(n),
-            (true, None) => continue,
-        };
-        match pc::query(montauk.as_os_str(), events, words, narrow, &stats) {
-            Ok(got) => {
-                answers.insert((words, per_pid), got);
-            }
-            Err(e) => failures.push(e),
-        }
-    }
-    answers
-}
-
-/// montauk's reading of a draw's capture into `d`: Each draw reading and
-/// verdict of the bench, over the whole capture or narrowed to the process
-/// that printed the trace's pid series or to the threads its comm names.
-pub(crate) fn read_capture(bench: &Bench, montauk: &Path, t: &Trace, pids: &BTreeMap<String, Vec<u32>>, events: &Path, d: &mut Draw) {
-    let whole_reports = reports(bench, false);
-    let narrow_reports = reports(bench, true);
-    let header = bench.draw_readings.iter().any(|r| r.capture.is_some());
-    let read = |reports: &[&str], narrow: Option<pc::Narrow>, failures: &mut Vec<String>| match pc::analyze(
-        montauk.as_os_str(),
-        events,
-        reports,
-        narrow,
-        bench.redact,
-    ) {
-        Ok(envelope) => Some(envelope),
-        Err(e) => {
-            failures.push(e);
-            None
-        }
-    };
-    let whole = if whole_reports.is_empty() && !header { None } else { read(&whole_reports, None, &mut d.failures) };
-    let narrowing = match (&t.pid, &t.comm) {
-        (Some(series), _) => match pids.get(series).map_or(&[][..], Vec::as_slice) {
-            [pid] => Some(pc::Narrow::Pid(*pid)),
-            found => {
-                d.failures.push(format!("a per-process reading takes the one process that prints {series}: {} did", found.len()));
-                None
-            }
-        },
-        (None, Some(name)) => Some(pc::Narrow::Comm(name)),
-        (None, None) => None,
-    };
-    let narrow = match narrowing {
-        Some(n) if !narrow_reports.is_empty() => read(&narrow_reports, Some(n), &mut d.failures),
-        _ => None,
-    };
-    let asked = queries(bench, montauk, events, narrowing, &mut d.failures);
-    for r in &bench.draw_readings {
-        let envelope = if r.per_pid { narrow.as_ref() } else { whole.as_ref() };
-        let value = match (&r.capture, &r.report, &r.gauge, r.stat.as_deref()) {
-            (None, None, None, Some(stat)) => asked.get(&(r.query.as_slice(), r.per_pid)).and_then(|got| got.get(stat).copied().flatten()),
-            (Some(field), ..) => envelope.and_then(|e| e.trace(field)),
-            (None, Some(report), Some(gauge), _) => envelope.and_then(|e| e.gauge(report, gauge, &r.labels)),
-            _ => None,
-        };
-        d.traced.push((r.name.clone(), value.map(|v| v * r.scale.unwrap_or(1.0))));
-    }
-    for v in bench.draw_verdicts.iter().filter(|v| v.stands_under(t)) {
-        let envelope = if v.per_pid { narrow.as_ref() } else { whole.as_ref() };
-        let Some(report) = envelope.and_then(|e| e.report(&v.report)).filter(|r| !r.verdict.is_empty()) else { continue };
-        let offenders = report.offenders.iter().take(v.offenders).map(|o| pb::Offender {
-            id: o.id.clone(),
-            kind: o.kind.clone(),
-            obj: Some(o.obj.clone()).filter(|obj| !obj.is_empty()),
-            metric: o.metric.clone(),
-            value: o.value,
-        });
-        d.verdicts.push(pb::Verdict {
-            label: v.label.clone(),
-            said: report.verdict.clone(),
-            class: Some(report.class.clone()).filter(|c| !c.is_empty()),
-            offenders: offenders.collect(),
-        });
-    }
-}
-
-/// The bench's draw reports over a draw's capture into `d`, each as montauk
-/// renders it: A report over its events, or the digest of its directory.
-pub(crate) fn read_reports(bench: &Bench, montauk: &Path, events: &Path, d: &mut Draw) {
-    for r in &bench.draw_reports {
-        let text = match &r.report {
-            Some(report) => pc::report_text(montauk.as_os_str(), events, report, &d.dir, bench.redact),
-            None => pc::digest_text(montauk.as_os_str(), &d.dir, &d.dir, bench.redact),
-        };
-        match text {
-            Ok(text) => d.reports.push((r.label.clone(), text)),
-            Err(e) => d.failures.push(e),
-        }
-    }
-}
-
-/// The CPU time taken on the box so far, one edge of what else runs beside
-/// a timed run: None, said once, where the kernel's cgroup tree gives none.
-fn spent() -> Option<Spent> {
-    static SAID: Once = Once::new();
-    match Spent::now() {
-        Ok(spent) => Some(spent),
-        Err(e) => {
-            SAID.call_once(|| log::warn(format!("what else runs beside a timed run is unread: {e}")));
-            None
-        }
-    }
+    let alive = tools::on_path(tools::MONTAUK).and_then(|montauk| alive_now(montauk.as_os_str()).ok());
+    alive.is_none_or(|alive| alive.iter().any(|p| p.name.to_ascii_lowercase().contains(&name)))
 }
 
 /// One run of `cell`, under its governor where it names one: Each CPU's own
@@ -578,89 +470,6 @@ pub(crate) fn run_governed(governors: &Governors, cell: &Cell, ctx: &Context, di
         None => None,
     };
     pb::run_cell(cell, ctx, dir, arm)
-}
-
-/// What the recording at `events` holds of how the draw's processes ended:
-/// How many ended, whether any that ran an image still ran when montauk
-/// stopped, and how each process `left` names, which PRISM had to end,
-/// began.
-pub(crate) fn say_ends(montauk: &std::ffi::OsStr, events: &Path, left: &[Left], title: &str) {
-    match pc::ends(montauk, events) {
-        Ok(ends) if ends.running == 0 => {
-            log::info(format!("{title}: {} processes ended in the recording, none that ran an image left running", ends.ended));
-        }
-        Ok(ends) => log::warn(format!(
-            "{title}: {} processes ended in the recording, and {} that ran an image still ran at its stop",
-            ends.ended, ends.running
-        )),
-        Err(e) => log::warn(format!("{title}: how the draw's processes ended is unread: {e}")),
-    }
-    for process in left {
-        let who = format!("{} (pid {}), ended at its stop,", process.name, process.pid);
-        match pc::began(montauk, events, process.pid) {
-            Ok(Some(b)) if b.ran => log::warn(format!(
-                "{title}: {who} was started by pid {} {:.3}s into the recording: {}",
-                b.parent,
-                b.at.as_secs_f64(),
-                b.what
-            )),
-            Ok(Some(b)) => log::warn(format!(
-                "{title}: {who} was forked by {} (pid {}) {:.3}s into the recording",
-                b.what,
-                b.parent,
-                b.at.as_secs_f64()
-            )),
-            Ok(None) => log::warn(format!("{title}: {who} began outside the recording")),
-            Err(e) => log::warn(format!("{title}: {who} began in a way unread: {e}")),
-        }
-    }
-}
-
-/// What the recording at `events` holds of the threads outside the pass
-/// holding a CPU: Those among `before`, the threads that ran beside PRISM as
-/// the draw began, so none is of the load the draw went on to start. The
-/// longest run of each, the longest first, named in the log, the user's
-/// own, and in the draw where the bench does not redact. A recording that
-/// dropped events says so and reads none, as does one that holds no
-/// switch-in, recorded without the per-switch detail. None where montauk
-/// gave no answer.
-pub(crate) fn outside(montauk: &OsStr, events: &Path, before: &BTreeSet<u32>, redact: bool, title: &str) -> Option<pb::Outside> {
-    let holds = match pc::holds_outside(montauk, events) {
-        Ok(holds) => holds,
-        Err(e) => {
-            log::warn(format!("{title}: what held a CPU beside the draw is unread: {e}"));
-            return None;
-        }
-    };
-    if holds.dropped > 0 {
-        log::info(format!("{title}: what held a CPU beside the draw is unread, the recording dropped {} events", holds.dropped));
-        return Some(pb::Outside { dropped: holds.dropped, ..pb::Outside::default() });
-    }
-    if holds.read == 0 && holds.unread == 0 {
-        log::info(format!("{title}: what held a CPU beside the draw is unread, the recording holds no switch-in"));
-        return Some(pb::Outside::default());
-    }
-    let longest = holds.longest(before, HELD_NAMED);
-    let names = if longest.is_empty() {
-        BTreeMap::new()
-    } else {
-        pc::thread_names(montauk, events).unwrap_or_else(|e| {
-            log::warn(format!("{title}: the threads beside the draw go unnamed: {e}"));
-            BTreeMap::new()
-        })
-    };
-    let mut held: Vec<pb::Held> = longest
-        .iter()
-        .map(|h| pb::Held { comm: names.get(&h.tid).cloned().unwrap_or_default(), cpu: h.cpu, longest_ms: h.longest.as_secs_f64() * 1e3, runs: h.runs })
-        .collect();
-    if !held.is_empty() {
-        let said: Vec<String> = held.iter().map(|h| format!("{} {:.1}ms on cpu{}", h.comm, h.longest_ms, h.cpu)).collect();
-        log::info(format!("{title}: held a CPU longest beside the draw: {}", said.join(", ")));
-    }
-    if redact {
-        held.iter_mut().for_each(|h| h.comm.clear());
-    }
-    Some(pb::Outside { held, read: holds.read, unread: holds.unread, dropped: 0 })
 }
 
 /// What the recording at `at` holds of the readings served to montauk's
@@ -679,72 +488,37 @@ pub(crate) fn served(montauk: &OsStr, at: &Path, redact: bool, title: &str) -> V
 
 /// The cell's recorded draw under the arm `up`, `label` in its reports: One
 /// more run of the cell under a montauk recording, ahead of its timed
-/// iterations, its rest taken before the recording starts. A run that fails
-/// reads nothing of its capture but the bench's draw reports and what was
-/// served to montauk, the evidence, and a scheduler that left during it or
-/// by its end is marked in the recording ahead of them. None when the width
-/// is too narrow for one.
+/// iterations, its rest taken before the recording starts, and what the
+/// box's montauk reads of it. None when the width is too narrow for one.
 fn draw(s: &Shared, cell: &Cell, ctx: &Context, at: &Path, title: &str, label: &str, up: &mut Up) -> Option<Draw> {
     let (Some(montauk), Some(t)) = (s.montauk, &cell.trace) else { return None };
-    let comm = up.comm.clone();
-    let comm = comm.as_deref();
-    let Some(taken) = t.load(ctx.cpus.len()) else {
-        log::info(format!("{title}: not recorded, {NARROW}"));
-        return None;
-    };
-    let (load, drain) = (&ctx.cpus[..taken], ctx.cpus[taken..].last().copied());
-    let beside_load = ctx.cpus.last().copied().filter(|_| t.pinned);
-    let mut d = Draw { load: load.len(), drain, pinned: beside_load, dir: at.to_path_buf(), ..Draw::default() };
+    let placed = Placed::of(t, ctx.cpus, title)?;
+    let mut d = Draw { load: placed.load.len(), drain: placed.drain, pinned: placed.pinned, dir: at.to_path_buf(), ..Draw::default() };
     if let Err(why) = pb::rest(cell, &mut up.asked(s.sx, label)) {
         d.failures.push(why);
         return Some(d);
     }
     // A program's processes are one entry, as a timed cell's are: montauk
     // ranks each process by itself.
-    let others: Vec<(String, f64)> = match pc::anomalies(montauk.as_os_str(), RANKED) {
-        Ok(ranked) => {
-            let took: Vec<(String, f64)> = ranked.into_iter().filter(|a| a.comm != "prism" && Some(a.comm.as_str()) != comm).map(|a| (a.comm, a.cpu_pct)).collect();
-            pb::busiest(&took, BUSY_PCT, RANKED)
-        }
-        Err(e) => {
-            log::warn(format!("{title}: what runs beside the draw is unknown: {e}"));
-            Vec::new()
-        }
-    };
-    let mut spec = Recorder::new(montauk, pattern(&t.pattern, comm, ctx.vars));
-    spec.classes = t.classes.clone();
-    spec.sched_detail = t.sched_detail;
-    spec.probes = t.probes.iter().chain(s.probes.iter().filter(|set| !t.probes.contains(set))).cloned().collect();
-    spec.syscalls = t.syscalls.clone();
-    spec.bpf_lines = s.bpf_lines;
-    spec.cpus = drain.or(beside_load).map(|c| vec![c]);
-    let on = match (drain, beside_load) {
-        (Some(c), _) => format!(", montauk alone on cpu{c}"),
-        (None, Some(c)) => format!(", montauk on cpu{c}"),
-        (None, None) => String::new(),
-    };
+    let ranked = pc::anomalies(montauk.as_os_str(), RANKED).and_then(|ranked| {
+        let took: Vec<(String, f64)> = ranked.into_iter().filter(|a| a.comm != "prism" && Some(a.comm.as_str()) != up.comm()).map(|a| (a.comm, a.cpu_pct)).collect();
+        pb::busiest(&took, BUSY_PCT, RANKED)
+    });
+    let others: Vec<(String, f64)> = ranked.unwrap_or_else(|e| {
+        log::warn(format!("{title}: what runs beside the draw is unknown: {e}"));
+        Vec::new()
+    });
     let busy: Vec<String> = others.iter().map(|(comm, pct)| format!("{comm} {pct:.0}%")).collect();
-    let beside = if busy.is_empty() { String::new() } else { format!(" (beside {})", busy.join(", ")) };
-    log::info(format!("{title}: recording one draw, its load on {} CPUs{on}{beside}", load.len()));
+    placed.open(title, &if busy.is_empty() { String::new() } else { format!(" (beside {})", busy.join(", ")) });
     let start_c = pb::thermal::cpu_max_c();
-    // PRISM keeps off montauk's CPU with the draw's load: What runs there is
-    // montauk alone.
-    let pinned = match drain.map(|_| Pinned::to(load)) {
-        Some(Err(e)) => {
-            log::warn(format!("{title}: PRISM may run on montauk's CPU: {e}"));
-            None
-        }
-        pinned => pinned.and_then(Result::ok),
-    };
     // What runs beside PRISM before the recording and the draw's load start:
     // A thread among these is of neither, whatever the recording traces.
     let before = prism_core::threads_beside();
-    let recording = match Recording::start(&spec, at, Some(s.me)) {
-        Ok(recording) => recording,
-        Err(e) if e.kind() == io::ErrorKind::Interrupted => guard::halt(),
-        Err(e) => {
-            drop(pinned);
-            d.not_recorded = Some(e.to_string());
+    let draws = Draws { montauk, sx: s.sx, governors: s.governors, probes: s.probes, maps: s.maps, bpf_lines: s.bpf_lines, me: Some(s.me), label };
+    let mut recorded = match draws.record(cell, &placed, ctx, at, None, title, up) {
+        Ok(recorded) => recorded,
+        Err(why) => {
+            d.not_recorded = Some(why);
             let _ = user::give_tree(at, Some(s.me));
             return Some(d);
         }
@@ -752,80 +526,14 @@ fn draw(s: &Shared, cell: &Cell, ctx: &Context, at: &Path, title: &str, label: &
     // A redacted draw keeps no name of what runs beside it, only its share:
     // The log, the user's own, named them.
     d.beside = if s.bench.redact { others.into_iter().map(|(_, pct)| (String::new(), pct)).collect() } else { others };
-    d.thermal[0] = start_c;
-    let (events, said_log) = (recording.events.clone(), recording.log.clone());
-    let draw_ctx = Context { cpus: load, mask: drain.is_some().then_some(load), ..*ctx };
-    let reading = maps::start(&cell.mapped(s.maps), s.sx, at, Some(s.me), title);
-    let (run, left, read) = {
-        let mut asked = up.asked(s.sx, label);
-        let run = run_governed(s.governors, &cell.drawn(), &draw_ctx, at, &mut asked);
-        (run, asked.first, reading.map(|reading| reading.stop(title)).unwrap_or_default())
-    };
-    // A draw that started nothing left nothing running to measure at rest:
-    // Its recording ends with its length.
-    let ended = recording.stop(if cell.starts() { pc::QUIET } else { Duration::ZERO });
-    drop(pinned);
-    d.thermal[1] = pb::thermal::cpu_max_c();
+    d.thermal = [start_c, pb::thermal::cpu_max_c()];
     // What the maps held is summed up once the recording has stopped, so
     // that no process PRISM starts for it runs under montauk.
-    d.mapped = maps::said(read, title);
-    if ended.code != Some(0) {
-        log::warn(format!("{title}: montauk {ended} on its stop ({})", said_log.display()));
-    }
-    let carries = |class: &str| t.classes.as_deref().is_none_or(|held| held.split(',').any(|c| c.trim() == class));
-    if carries("exec") && carries("exit") {
-        say_ends(montauk.as_os_str(), &events, &run.left, title);
-    }
-    // The run asks no later than its last phase's end, so the arm is asked
-    // once more for a scheduler that left through the recording's quiet:
-    // holds() answers the same once an arm has left, and the call after the
-    // draw agrees with this one.
-    let reason = left.or_else(|| holds(&mut up.loaded, up.standing.as_deref(), s.sx, &mut up.watch));
-    if let (Some(reason), Some(_)) = (&reason, &up.loaded)
-        && let Err(e) = fs::write(at.join(EJECTED), prism_sched::ejected_marker(label, reason, &cell.name, load.len()) + "\n")
-    {
-        log::warn(format!("{title}: the ejection's marker: {e}"));
-    }
-    if let Err(e) = user::give_tree(at, Some(s.me)) {
-        log::warn(format!("{}: {e}", at.display()));
-    }
-    d.statuses = run.statuses;
-    d.outputs = run.outputs;
-    d.served = served(montauk.as_os_str(), at, s.bench.redact, title);
-    if !run.failures.is_empty() {
-        d.failures = run.failures;
-        read_reports(s.bench, montauk, &events, &mut d);
-        analyses_to(at, s.me);
-        return Some(d);
-    }
-    match pb::take(cell, &run.series, &s.bench.hist_edges) {
-        Ok(taken) => {
-            d.readings = Some(taken.readings);
-            d.failures.extend(taken.past);
-        }
-        Err(failures) => d.failures.extend(failures),
-    }
-    read_capture(s.bench, montauk, t, &run.pids, &events, &mut d);
-    if carries("sched") {
-        d.outside = outside(montauk.as_os_str(), &events, &before, s.bench.redact, title);
-    }
-    read_reports(s.bench, montauk, &events, &mut d);
-    analyses_to(at, s.me);
-    // A cell with no column of its own says its recording alone.
-    let said = d.readings.as_ref().map(|r| said(cell, r)).filter(|read| !read.is_empty()).map_or_else(String::new, |read| format!("{read}, "));
-    log::info(format!("{title}: recorded {said}{}", at.display()));
+    d.mapped = maps::said(std::mem::take(&mut recorded.read), title);
+    recorded.said_stop(title);
+    let ejected = recorded.gone.as_deref().filter(|_| up.loads());
+    Reader { bench: s.bench, montauk, me: s.me, label }.read(cell, t, recorded.run, &recorded.events, &before, ejected, title, &mut d);
     Some(d)
-}
-
-/// What montauk's text reports wrote beside the capture at `at` given to the
-/// user, as the recording is.
-pub(crate) fn analyses_to(at: &Path, me: &User) {
-    let analyses = at.join("montauk");
-    if analyses.exists()
-        && let Err(e) = user::give_tree(&analyses, Some(me))
-    {
-        log::warn(format!("{}: {e}", analyses.display()));
-    }
 }
 
 /// An arm up for a pass: Its scheduler loaded, or EEVDF holding, the
@@ -866,6 +574,18 @@ impl Up {
     pub(crate) fn comm(&self) -> Option<&str> {
         self.comm.as_deref()
     }
+
+    /// Whether the arm is a scheduler the pass loaded.
+    pub(crate) fn loads(&self) -> bool {
+        self.loaded.is_some()
+    }
+}
+
+/// The machine as its kernel shows it.
+pub(crate) fn machine(cpus: &Cpus) -> Result<Machine, String> {
+    let shape = cpus.shape().map_err(|e| format!("the online CPUs: {e}"))?;
+    let release = fs::read_to_string("/proc/sys/kernel/osrelease").map(|r| r.trim().to_string()).unwrap_or_default();
+    Ok(Machine { release, cpus: shape.cpus, threads: shape.threads, level: shape.level, caches: shape.caches, nodes: shape.nodes })
 }
 
 /// The kernel's log, watched for what a scheduler's fall leaves in it, each
@@ -1027,7 +747,7 @@ fn grade(a: &pb::Arm, ended: Option<&Ended>, load: &mut Load) {
         }
     }
     if a.head + a.tail > 0 {
-        match pb::shown(&load.output, a.head, a.tail) {
+        match pb::excerpt(&load.output, a.head, a.tail) {
             Ok((head, between, tail)) => {
                 load.head = head;
                 load.between = between;
@@ -1168,14 +888,15 @@ fn read_counters(s: &Shared, logged: Logged, counters: &[&Counter], dir: &Path, 
                         none_of(c, &[labels.as_slice(), &[(each.clone(), "*".to_string())]].concat());
                         continue;
                     }
-                    let (mut rose, mut still) = (pb::risen(&told), pb::still(&told));
-                    let named: Vec<String> = rose.iter().map(|(name, rise)| format!("{name} {rise}")).collect();
-                    log::info(format!("{title}: {}: {}", c.label.as_deref().unwrap_or(&c.series), if named.is_empty() { "none".to_string() } else { named.join(", ") }));
-                    if s.bench.redact {
-                        rose.iter_mut().for_each(|(name, _)| name.clear());
-                        still.clear();
+                    let counted = pb::Counted::of(&c.series, each, &told).and_then(|counted| {
+                        let named: Vec<String> = counted.rose.iter().map(|(name, rise)| format!("{name} {rise}")).collect();
+                        log::info(format!("{title}: {}: {}", c.label.as_deref().unwrap_or(&c.series), if named.is_empty() { "none".to_string() } else { named.join(", ") }));
+                        if s.bench.redact { counted.redacted() } else { Ok(counted) }
+                    });
+                    match counted {
+                        Ok(counted) => iteration.counted.push(counted),
+                        Err(e) => log::warn(format!("{title}: {}: {e}", c.series)),
                     }
-                    iteration.counted.push(pb::Counted { series: c.series.clone(), each: each.clone(), rose, still });
                 }
                 Err(e) => log::warn(format!("{title}: {}: {e}", c.series)),
             }
@@ -1243,7 +964,7 @@ fn run_cells(s: &Shared, p: &Pass, up: &mut Up, audio: &mut Option<Audio>, prime
             for f in &run.failures {
                 log::warn(format!("{title}, the run nothing reads: {f}"));
             }
-            if let Some(why) = holds(&mut up.loaded, up.standing.as_deref(), s.sx, &mut up.watch) {
+            if let Some(why) = up.gone(s.sx) {
                 log::error(format!("EJECTED: {label} {why}"));
                 result.ejected = Some(why);
                 return;
@@ -1261,22 +982,10 @@ fn run_cells(s: &Shared, p: &Pass, up: &mut Up, audio: &mut Option<Audio>, prime
                     (root.join(&cell.name).join("draw"), title.clone())
                 };
                 let drawn = draw(s, cell, &ctx, &at, &title, &label, up);
-                let gone = holds(&mut up.loaded, up.standing.as_deref(), s.sx, &mut up.watch);
+                let gone = up.gone(s.sx);
                 let narrow = drawn.is_none();
                 if let Some(mut d) = drawn {
-                    if let Some(why) = &gone {
-                        d.gone = true;
-                        let said = format!("{label} {why}");
-                        if !d.failures.iter().any(|f| f.ends_with(&said)) {
-                            d.failures.push(said);
-                        }
-                    }
-                    if let Some(why) = &d.not_recorded {
-                        log::error(format!("{title}, draw: not recorded: {why}"));
-                    }
-                    for f in &d.failures {
-                        log::error(format!("{title}, draw: {f}"));
-                    }
+                    draw::close(&mut d, gone.as_deref(), &label, &title);
                     cr.draws.push(d);
                 }
                 if let Some(why) = gone {
@@ -1304,17 +1013,10 @@ fn run_cells(s: &Shared, p: &Pass, up: &mut Up, audio: &mut Option<Audio>, prime
             let (logged, run, other_work, busy, read) = match rested {
                 Ok(()) => {
                     let logged = record_counters(s, &counted, &dir, audio.as_ref().map(Audio::env).unwrap_or_default(), &title);
-                    // The programs behind what else ran are read at the two
-                    // moments its share is, where the share is read at all.
                     let reading = maps::start(&cell.mapped(s.maps), s.sx, &dir, Some(s.me), &title);
-                    let before = spent();
-                    let ran_before = before.map(|_| Processes::now());
+                    let edge = Edge::now();
                     let run = run_governed(s.governors, cell, &ctx, &dir, &mut up.asked(s.sx, &label));
-                    let other_work = before.zip(spent()).map(|(before, after)| before.until(&after).others_pct());
-                    let busy = other_work.and(ran_before).map_or_else(Vec::new, |was| {
-                        let took: Vec<(String, f64)> = was.until(&Processes::now()).into_iter().map(|t| (t.name, t.pct)).collect();
-                        pb::busiest(&took, BUSY_PCT, RANKED)
-                    });
+                    let (other_work, busy) = edge.until_now(&title).map_or((None, Vec::new()), |took| (Some(took.share), took.busy));
                     (logged, run, other_work, busy, reading.map(|reading| reading.stop(&title)).unwrap_or_default())
                 }
                 Err(why) => (None, pb::Run { failures: vec![why], ..pb::Run::default() }, None, Vec::new(), Vec::new()),
@@ -1322,56 +1024,16 @@ fn run_cells(s: &Shared, p: &Pass, up: &mut Up, audio: &mut Option<Audio>, prime
             // A redacted iteration keeps no name of what ran beside it, only
             // its share: The log, the user's own, names them.
             let beside = if s.bench.redact { busy.iter().map(|(_, pct)| (String::new(), *pct)).collect() } else { busy.clone() };
-            let mut iteration = Iteration {
-                readings: None,
-                failures: run.failures,
-                series: run.series,
-                statuses: run.statuses,
-                outputs: run.outputs,
-                other_work,
-                beside,
-                counted: Vec::new(),
-                served: Vec::new(),
-                mapped: Vec::new(),
-                gone: false,
-            };
+            let mut iteration = Iteration { failures: run.failures, series: run.series, statuses: run.statuses, outputs: run.outputs, other_work, beside, ..Iteration::default() };
             if let Some(logged) = logged {
                 read_counters(s, logged, &counted, &dir, &mut iteration, &title);
             }
             // Summed up once the counters' montauk has stopped, as a draw's
             // are once its recording has.
             iteration.mapped = maps::said(read, &title);
-            let gone = holds(&mut up.loaded, up.standing.as_deref(), s.sx, &mut up.watch);
-            if let Some(why) = &gone {
-                iteration.gone = true;
-                let said = format!("{label} {why}");
-                if !iteration.failures.iter().any(|f| f.ends_with(&said)) {
-                    iteration.failures.push(said);
-                }
-            }
-            if iteration.failures.is_empty() {
-                match pb::take(cell, &iteration.series, &s.bench.hist_edges) {
-                    Ok(taken) => {
-                        // What it read is said whether or not it held; a
-                        // cell with no column of its own says it held. What
-                        // else ran beside it follows either.
-                        let named: Vec<String> = busy.iter().map(|(name, pct)| format!("{name} {pct:.0}%")).collect();
-                        let named = if named.is_empty() { String::new() } else { format!(" ({})", named.join(", ")) };
-                        let beside = other_work.map(|share| format!(" OTHER_WORK={share:.1}%{named}")).unwrap_or_default();
-                        match said(cell, &taken.readings) {
-                            read if !read.is_empty() => log::info(format!("{title}: {read}{beside}")),
-                            _ if taken.past.is_empty() => log::info(format!("{title}: held{beside}")),
-                            _ => {}
-                        }
-                        iteration.readings = Some(taken.readings);
-                        iteration.failures = taken.past;
-                    }
-                    Err(failures) => iteration.failures = failures,
-                }
-            }
-            for f in &iteration.failures {
-                log::error(format!("{title}: {f}"));
-            }
+            let gone = up.gone(s.sx);
+            let beside = other_work.map(|share| format!(" OTHER_WORK={share:.1}%{}", beside::named(&busy))).unwrap_or_default();
+            read_timed(s.bench, cell, &mut iteration, gone.as_deref(), &label, &title, &beside);
             cr.iterations.push(iteration);
             if let Some(why) = gone {
                 log::error(format!("EJECTED: {label} {why}"));
@@ -1379,6 +1041,35 @@ fn run_cells(s: &Shared, p: &Pass, up: &mut Up, audio: &mut Option<Audio>, prime
                 return;
             }
         }
+    }
+}
+
+/// A timed run's readings taken into `iteration`: An arm that stopped
+/// holding by its end, for `gone`, among its failures, and each of them
+/// said. What it read is said whether or not it held, a cell with no column
+/// of its own says it held, and `beside` follows either: What else ran
+/// beside it.
+pub(crate) fn read_timed(bench: &Bench, cell: &Cell, iteration: &mut Iteration, gone: Option<&str>, label: &str, title: &str, beside: &str) {
+    if let Some(why) = gone {
+        iteration.gone = true;
+        draw::left(&mut iteration.failures, label, why);
+    }
+    if iteration.failures.is_empty() {
+        match pb::take_readings(cell, &iteration.series, &bench.hist_edges) {
+            Ok(taken) => {
+                match said(cell, &taken.readings) {
+                    read if !read.is_empty() => log::info(format!("{title}: {read}{beside}")),
+                    _ if taken.past.is_empty() => log::info(format!("{title}: held{beside}")),
+                    _ => {}
+                }
+                iteration.readings = Some(taken.readings);
+                iteration.failures = taken.past;
+            }
+            Err(failures) => iteration.failures = failures,
+        }
+    }
+    for f in &iteration.failures {
+        log::error(format!("{title}: {f}"));
     }
 }
 
@@ -1414,14 +1105,22 @@ fn pass(s: &Shared, p: &Pass, audio: &mut Option<Audio>, primed: &mut Vec<String
     down(s, p, up, result);
 }
 
-/// Each cell an arm ran at width `n`, pooled over its iterations that held.
-fn pool_cells(s: &Shared, arm: &FieldArm, n: usize, result: &mut ArmResult) {
-    let label = result.label();
-    let root = root(s, arm, n, result);
+/// Each cell an arm ran, its runs under `root`, pooled over its iterations
+/// that held.
+pub(crate) fn pool_cells(bench: &Bench, root: &Path, me: &User, result: &mut ArmResult) {
+    let (label, n) = (result.label(), result.cores);
     for cr in result.cells.iter_mut().filter(|c| c.skipped.is_none() && !c.draw_only) {
-        let Some(cell) = s.cells.iter().find(|c| c.name == cr.cell) else { continue };
+        let Some(cell) = bench.cell(&cr.cell) else { continue };
         cr.mapped = pb::pool_mapped(&cr.iterations);
-        match pb::pool(cell, &cr.iterations, &s.bench.hist_edges, &root.join(&cell.name), Some(s.me)) {
+        match pb::pool_counted(&cr.iterations) {
+            Ok(counted) => cr.counted = counted,
+            Err(e) => log::warn(format!("{} [{label}] {n}C, pooled: its counters read by a label: {e}", cell.title)),
+        }
+        match pb::most_disturbed(&cr.iterations) {
+            Ok(disturbed) => cr.disturbed = disturbed,
+            Err(e) => log::warn(format!("{} [{label}] {n}C, pooled: its other work: {e}", cell.title)),
+        }
+        match pb::pool(cell, &cr.iterations, &bench.hist_edges, &root.join(&cell.name), Some(me)) {
             Ok((readings, spread)) => {
                 cr.pooled = Some(readings);
                 cr.spread = spread;
@@ -1529,13 +1228,6 @@ fn outputs_json(o: &[PathBuf]) -> Json {
     Json::Arr(o.iter().map(|p| Json::str(p.to_string_lossy())).collect())
 }
 
-/// What ran beside a draw or a timed iteration, each by its name, null in a
-/// bench that redacts, with its share of one CPU.
-fn beside_json(beside: &[(String, f64)]) -> Json {
-    let one = |(comm, pct): &(String, f64)| Json::obj([("comm", Json::opt_str(Some(comm.clone()).filter(|c| !c.is_empty()))), ("cpu_pct", Json::Num(*pct))]);
-    Json::Arr(beside.iter().map(one).collect())
-}
-
 /// What a run read of its scheduler's maps: Each field with the file of its
 /// samples, sublimation's describe of them and why it was not read.
 pub(crate) fn mapped_json(read: &[Mapped]) -> Json {
@@ -1570,7 +1262,7 @@ fn draw_json(d: &Draw) -> Json {
         ("traced", Json::obj(d.traced.iter().map(|(name, v)| (name.as_str(), num(*v))))),
         ("verdicts", Json::obj(d.verdicts.iter().map(|v| (v.label.as_str(), verdict_json(v))))),
         ("reports", Json::obj(d.reports.iter().map(|(label, text)| (label.as_str(), Json::str(text))))),
-        ("beside", beside_json(&d.beside)),
+        ("beside", beside::json(&d.beside)),
         (
             "outside",
             d.outside.as_ref().map_or(Json::Null, |o| {
@@ -1643,7 +1335,7 @@ fn cell_json(c: &CellResult) -> Json {
                             ("statuses", statuses_json(&i.statuses)),
                             ("outputs", outputs_json(&i.outputs)),
                             ("other_work_pct", i.other_work.map_or(Json::Null, Json::Num)),
-                            ("beside", beside_json(&i.beside)),
+                            ("beside", beside::json(&i.beside)),
                             ("counted", Json::Arr(i.counted.iter().map(counted_json).collect())),
                             ("served", served_json(&i.served)),
                             ("mapped", mapped_json(&i.mapped)),
@@ -1656,11 +1348,13 @@ fn cell_json(c: &CellResult) -> Json {
     ])
 }
 
-/// The build `arm` runs, as its program reads now: None for an arm that
-/// loads nothing and for a program that does not read. Its tree is the one
-/// PRISM made that the program stands in, where that tree vouches for it.
-fn build_of(arm: &FieldArm, me: &User) -> Option<Build> {
-    let path = Path::new(arm.argv.as_ref()?.first()?);
+/// The build the program at `path` is, as it reads now: None, said, for one
+/// that does not read, and for one that reads otherwise than `taken`, the
+/// digest an image took of it. Its tree is the one PRISM made that the
+/// program stands in, where that tree vouches for it, and its version what
+/// the program answers when asked, once and here: One that gives no answer
+/// has none, said.
+pub(crate) fn build_at(path: &Path, taken: Option<&str>, me: &User) -> Option<Build> {
     let (binary, tree) = match prism_arms::old::build_of(path, me) {
         Ok(read) => read,
         Err(e) => {
@@ -1668,11 +1362,38 @@ fn build_of(arm: &FieldArm, me: &User) -> Option<Build> {
             return None;
         }
     };
+    if taken.is_some_and(|taken| taken != binary) {
+        log::warn(format!("{}: its rows name no build: It reads otherwise now than as its image took it", path.display()));
+        return None;
+    }
     let tree = tree.unwrap_or_else(|why| {
         log::warn(format!("{}: its rows name no tree: {why}", path.display()));
         None
     });
-    Some(Build { binary, tree: tree.map(|made| Tree { digest: made.tree, commit: made.commit, dirty: made.dirty }) })
+    let version = prism_arms::version_of(path, me, prism_arms::VERSION_BOUND).map_err(|why| log::warn(format!("{}: its rows name no version: {why}", path.display()))).ok();
+    Some(Build { binary, tree: tree.map(|made| Tree { digest: made.tree, commit: made.commit, dirty: made.dirty }), version })
+}
+
+/// What heads a run's report and each .prom of it: PRISM's version and how
+/// like two captures must read, with nothing yet of what the run says of
+/// itself.
+pub(crate) fn meta<'a>(iterations: usize, max_cpus: usize, cells: &'a [&'a Cell], subset: bool) -> Meta<'a> {
+    Meta {
+        version: VERSION,
+        head: &[],
+        kernel: "",
+        iterations,
+        max_cpus,
+        cells,
+        subset,
+        vars: &[],
+        notes: &[],
+        info: &[],
+        rows: &[],
+        not_run: &[],
+        like: &pc::like_completeness,
+        like_within: pc::LIKE_COMPLETENESS,
+    }
 }
 
 /// Whether `arm`'s program reads now as `build` says it read: The same
@@ -1684,7 +1405,7 @@ fn still(arm: &FieldArm, build: &Build, me: &User) -> bool {
 
 fn build_json(b: &Build) -> Json {
     let tree = b.tree.as_ref().map_or(Json::Null, |t| Json::obj([("digest", Json::str(&t.digest)), ("commit", Json::str(&t.commit)), ("dirty", Json::Bool(t.dirty))]));
-    Json::obj([("binary", Json::str(&b.binary)), ("tree", tree)])
+    Json::obj([("binary", Json::str(&b.binary)), ("version", Json::opt_str(b.version.as_deref())), ("tree", tree)])
 }
 
 fn arm_json(a: &ArmResult) -> Json {
@@ -1730,10 +1451,7 @@ fn recorder(o: &Opts, bench: &Bench, cells: &[&Cell]) -> Result<Option<PathBuf>,
     if let Some(bad) = probes.find(|p| !pc::PROBES.contains(&p.as_str())) {
         return Err(format!("{}: no montauk probe set {bad} ({})", bench.name, pc::PROBES.join(", ")));
     }
-    match tools::on_path("montauk") {
-        Some(path) => Ok(Some(path)),
-        None => Err("the recorded draws need montauk, and no montauk is on PATH: install it, or run with --no-trace".into()),
-    }
+    tools::montauk("The recorded draws need it, so install it or run with --no-trace").map(Some)
 }
 
 /// The montauk each part of a run reads with, where the run has the part.
@@ -1748,10 +1466,7 @@ struct Montauks {
 
 fn montauks(o: &Opts, bench: &Bench, cells: &[&Cell]) -> Result<Montauks, String> {
     let analyst = match o.rounds {
-        Some(_) => match tools::on_path("montauk") {
-            Some(path) => Some(path),
-            None => return Err("--rounds reads its rounds with montauk, and no montauk is on PATH: install it".into()),
-        },
+        Some(_) => Some(tools::montauk("--rounds reads its rounds with it, so install it")?),
         None => None,
     };
     Ok(Montauks { analyst, montauk: recorder(o, bench, cells)?, metrics: metrics(bench, cells)? })
@@ -1765,10 +1480,10 @@ fn metrics(bench: &Bench, cells: &[&Cell]) -> Result<Option<PathBuf>, String> {
     if counters.is_empty() && bench.stream.is_none() {
         return Ok(None);
     }
-    match tools::on_path("montauk") {
-        Some(path) => Ok(Some(path)),
-        None if counters.iter().any(|c| !c.stream) => Err("the cells' counters need montauk, and no montauk is on PATH: install it".into()),
-        None => Ok(None),
+    match tools::montauk("The cells' counters need it, so install it") {
+        Ok(path) => Ok(Some(path)),
+        Err(why) if counters.iter().any(|c| !c.stream) => Err(why),
+        Err(_) => Ok(None),
     }
 }
 
@@ -1790,6 +1505,19 @@ pub fn widths_on(bench: &Bench, cores: Option<&[usize]>, max: usize) -> Result<V
     }
 }
 
+/// The widths of `widths` that --cores lays across sockets: None for a bench
+/// of the box's width, which takes no --cores.
+pub fn across_of(bench: &Bench, widths: &[usize], across: &[Across]) -> Vec<Across> {
+    across.iter().copied().filter(|(count, _)| !bench.at_max() && widths.contains(count)).collect()
+}
+
+/// Why a width --cores lays across sockets cannot be laid on this box, which
+/// lacks its sockets or their CPUs.
+fn unlaid(cpus: &Cpus, bench: &Bench, across: &[Across]) -> Option<String> {
+    let lacks = |&(count, sockets): &Across| cpus.across(sockets, count / sockets).err().map(|e| format!("--cores {sockets}x{}: {e}", count / sockets));
+    across.iter().filter(|_| !bench.at_max()).find_map(lacks)
+}
+
 /// Bring back any CPU a run before this one left offline: A width below the
 /// box's count would otherwise read as the box's count. The box's count is
 /// its present CPUs.
@@ -1806,7 +1534,7 @@ fn online_all(cpus: &Cpus) -> Result<usize, String> {
 }
 
 /// Write `text` at `path`, `me`'s, over what is there.
-pub(crate) fn wrote(path: &Path, text: &str, me: &User) -> io::Result<()> {
+fn wrote(path: &Path, text: &str, me: &User) -> io::Result<()> {
     let _ = fs::remove_file(path);
     user::new_file(path, Some(me)).and_then(|mut f| f.write_all(text.as_bytes()))
 }
@@ -1829,304 +1557,267 @@ fn read_if_stopped(dir: &Path, me: &User) -> io::Result<guard::Cleanup> {
     })
 }
 
-pub fn run(o: &Opts) -> i32 {
-    // An arm that records runs here with no field: Its one arm is the box
-    // as it stands.
-    let standing = o.command == "arm";
+/// The bench a run names, each --background load in every cell of it: A
+/// usage error for a line that names none, or whose options ask for the
+/// recorded draws and take them away.
+fn bench_asked(o: &Opts, standing: bool) -> Result<Bench, Stop> {
     let bench = match (standing, o.target.as_deref()) {
         (true, _) => pb::parse(ARM).map_err(|e| format!("PRISM's arm bench: {e}")),
         (false, Some(target)) => load_bench(target),
-        (false, None) => return usage(format!("bench takes a bench: {} or a bench file's path", carried())),
+        (false, None) => return Err(usage(format!("bench takes a bench: {} or a bench file's path", carried()))),
     };
     if o.bpf_lines && o.no_trace {
-        return usage("--bpf-lines samples the recorded draws, which --no-trace takes away");
+        return Err(usage("--bpf-lines samples the recorded draws, which --no-trace takes away"));
     }
     if !o.probes.is_empty() && o.no_trace {
-        return usage("--probes arms the recorded draws, which --no-trace takes away");
+        return Err(usage("--probes arms the recorded draws, which --no-trace takes away"));
     }
-    let mut bench = match bench {
-        Ok(bench) => bench,
-        Err(e) => return usage(e),
-    };
+    let mut bench = bench.map_err(usage)?;
     for load in &o.background {
-        match background::words(load) {
-            Ok(words) => bench.cells.iter_mut().for_each(|cell| cell.background.push(Proc::worker(words.clone()))),
-            Err(e) => return usage(e),
-        }
+        let words = background::words(load).map_err(usage)?;
+        bench.cells.iter_mut().for_each(|cell| cell.background.push(Proc::worker(words.clone())));
     }
-    let (cells, subset) = match select(&bench, o.cells.as_deref()) {
-        Ok(found) => found,
-        Err(e) => return usage(e),
-    };
+    Ok(bench)
+}
+
+/// The cells of `bench` the run takes and whether they are other than its
+/// own: A usage error where the line's options leave none of them a run.
+fn cells_asked<'a>(o: &Opts, bench: &'a Bench) -> Result<(Vec<&'a Cell>, bool), Stop> {
+    let (cells, subset) = select(bench, o.cells.as_deref()).map_err(usage)?;
     if cells.is_empty() && o.rounds.is_some() {
-        return usage(format!("--rounds reads each round's timed iterations, and {} runs no cell", bench.name));
+        return Err(usage(format!("--rounds reads each round's timed iterations, and {} runs no cell", bench.name)));
     }
     let given = given_vars(o);
     let lacks = |c: &&Cell| c.needs.as_deref().is_some_and(|v| given.iter().any(|(k, val)| *k == v && val.is_none()));
     if !cells.is_empty() && cells.iter().all(lacks) {
         let mut flags: Vec<String> = cells.iter().filter_map(|c| c.needs.as_deref()).map(|v| format!("--{}", v.replace('_', "-"))).collect();
         flags.dedup();
-        return usage(format!("every cell of the run runs only with {}, and none is given", flags.join(" or ")));
+        return Err(usage(format!("every cell of the run runs only with {}, and none is given", flags.join(" or "))));
     }
     if !cells.is_empty() && cells.iter().all(|c| c.draw_only) {
         if o.no_trace {
-            return usage("every cell of the run runs as its recorded draw alone, which --no-trace takes away");
+            return Err(usage("every cell of the run runs as its recorded draw alone, which --no-trace takes away"));
         }
         if o.rounds.is_some() {
-            return usage("--rounds reads each round's timed iterations, and every cell of the run runs as its recorded draw alone");
+            return Err(usage("--rounds reads each round's timed iterations, and every cell of the run runs as its recorded draw alone"));
         }
     }
-    let cores = match o.cores.as_deref().map(parse_cores).transpose() {
-        Ok(cores) => cores,
-        Err(e) => return usage(e),
-    };
-    let me = match User::invoking() {
-        Ok(me) => me,
-        Err(e) => return usage(format!("the invoking user: {e}")),
-    };
-    let sx = SchedExt::system();
+    Ok((cells, subset))
+}
+
+/// A run's field, and what it leaves to say.
+struct Fielded {
+    arms: Vec<FieldArm>,
+    /// Each scheduler asked for that PATH does not hold.
+    missing: Vec<String>,
+    /// EEVDF stood in the field of a bench that grades each load.
+    unloaded: bool,
+    /// What the run's shell commands leave to warn of.
+    warnings: Vec<String>,
+}
+
+impl Fielded {
+    /// What the field and the run's commands leave to say, in a run's log
+    /// and beside a plan.
+    fn notes(&self, bench: &Bench) {
+        for name in &self.missing {
+            log::warn(format!("{name} is not on PATH; skipping it"));
+        }
+        for warning in &self.warnings {
+            log::warn(warning);
+        }
+        if self.unloaded {
+            log::info(format!("EEVDF is no arm of {}: it loads nothing to hold and stop", bench.name));
+        }
+    }
+}
+
+/// The field the line asks for, held to what the bench and the run's
+/// commands take: What a load or a cell would be refused for in the middle
+/// of the run is refused here, ahead of it.
+fn field_asked(o: &Opts, bench: &Bench, cells: &[&Cell], standing: bool, sx: &SchedExt, me: &User) -> Result<Fielded, Stop> {
     let found = match standing {
         true => Ok((vec![FieldArm { name: sx.arm(), mode: None, argv: None }], Vec::new())),
         false => prism_arms::field(o.only.as_deref(), o.schedulers.as_deref(), &o.arms, &me.home),
     };
-    let (mut field, missing) = match found {
-        Ok(found) => found,
-        Err(e) => return usage(e),
-    };
+    let (mut arms, missing) = found.map_err(usage)?;
     // A bench's [arm] makes, holds and stops each load, and EEVDF loads nothing.
-    let unloaded = bench.arm.is_some() && field.iter().any(|a| a.argv.is_none());
+    let unloaded = bench.arm.is_some() && arms.iter().any(|a| a.argv.is_none());
     if bench.arm.is_some() {
-        field.retain(|a| a.argv.is_some());
-        if field.is_empty() {
-            return usage(format!("{} grades each load of a scheduler, and the field holds none: EEVDF loads nothing", bench.name));
+        arms.retain(|a| a.argv.is_some());
+        if arms.is_empty() {
+            return Err(usage(format!("{} grades each load of a scheduler, and the field holds none: EEVDF loads nothing", bench.name)));
         }
     }
-    // Ahead of the run, where a load would refuse it in the middle of one.
-    let refused = |a: &FieldArm| Some(format!("{}: {}", pb::label(&a.name, a.mode.as_deref()), prism_sched::program_refusal(a.argv.as_ref()?, Some(&me))?));
-    if let Some(why) = field.iter().find_map(refused) {
-        return usage(why);
+    let refused = |a: &FieldArm| Some(format!("{}: {}", pb::label(&a.name, a.mode.as_deref()), prism_sched::program_refusal(a.argv.as_ref()?, Some(me))?));
+    if let Some(why) = arms.iter().find_map(refused) {
+        return Err(usage(why));
     }
     if let Some(words) = bench.arm.as_ref().and_then(|a| a.under.as_ref())
         && !words[0].contains('/')
         && tools::on_path(&words[0]).is_none()
     {
-        return usage(format!("{}'s loads run under {}, and no {} is on PATH: install it", bench.name, words[0], words[0]));
+        return Err(usage(format!("{}'s loads run under {}, and no {} is on PATH: install it", bench.name, words[0], words[0])));
     }
-    let shell_warnings = match unfound(o, &cells, &me) {
-        Ok(warnings) => warnings,
-        Err(why) => return usage(why),
-    };
+    let warnings = unfound(o, cells, me).map_err(usage)?;
     if let Some(rounds) = o.rounds {
         let arms_alone = o.only.is_none() && o.schedulers.is_none() && !o.arms.is_empty();
-        if let Some(why) = prism_arms::rounds_refusal(rounds, o.iterations.is_some(), arms_alone, field.len()) {
-            return usage(why);
+        if let Some(why) = prism_arms::rounds_refusal(rounds, o.iterations.is_some(), arms_alone, arms.len()) {
+            return Err(usage(why));
         }
     }
-    // A bench that installs montauk finds it once its install has run.
-    let found = if bench.install_montauk {
-        None
-    } else {
-        match montauks(o, &bench, &cells) {
-            Ok(found) => Some(found),
-            Err(e) => return usage(e),
+    Ok(Fielded { arms, missing, unloaded, warnings })
+}
+
+/// A run as its command line asks for it, settled before the box is taken.
+struct Planned<'a> {
+    o: &'a Opts,
+    bench: &'a Bench,
+    cells: &'a [&'a Cell],
+    subset: bool,
+    cores: Option<Vec<usize>>,
+    /// The widths --cores lays across sockets, each count with how many.
+    across: Vec<Across>,
+    /// The command line's variables.
+    vars: Vec<(String, String)>,
+    iterations: usize,
+    order: Order,
+    settle: Duration,
+    /// The run's one arm is the box as it stands.
+    standing: bool,
+}
+
+impl Planned<'_> {
+    /// The run as its log opens with it: The field by `names`, the `widths`
+    /// and what records its draws.
+    fn opens(&self, names: &[String], widths: &[usize], montauk: Option<&Path>) {
+        log::info(format!("Schedulers: {}", names.join(", ")));
+        log::info(format!("Core counts: {widths:?}"));
+        match self.cells.len() {
+            0 => log::info("Cells: none, each load held alone"),
+            _ => log::info(format!("Cells: {}", self.cells.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", "))),
         }
-    };
-    let vars: Vec<(String, String)> = given_vars(o).into_iter().filter_map(|(k, v)| v.clone().map(|v| (k.to_string(), v))).collect();
-    let iterations = o.rounds.or(o.iterations).unwrap_or(bench.iterations);
-    let order = if o.rounds.is_some() { Order::Rotate } else { bench.order };
-    let settle = o.settle.unwrap_or(Duration::from_secs_f64(bench.settle));
-    // What the field and the run's commands leave to say, in a run's log
-    // and beside a plan.
-    let notes = || {
-        for name in &missing {
-            log::warn(format!("{name} is not on PATH; skipping it"));
+        log::info(format!("Iterations: {}", self.iterations));
+        if self.order == Order::Rotate {
+            log::info("Order: an iteration a pass over the field, its order turned by one each pass");
         }
-        for warning in &shell_warnings {
-            log::warn(warning);
+        if self.o.rounds.is_some() {
+            log::info("Rounds: each iteration a round, read against itself beside the pooled comparison");
         }
-        if unloaded {
-            log::info(format!("EEVDF is no arm of {}: it loads nothing to hold and stop", bench.name));
+        match montauk {
+            Some(path) => {
+                let drawn: Vec<&str> = self.cells.iter().filter(|c| c.trace.is_some()).map(|c| c.name.as_str()).collect();
+                log::info(format!("Recorded draws: {} ({})", drawn.join(", "), path.display()));
+            }
+            None if self.o.no_trace => log::info("Recorded draws: none, --no-trace"),
+            None => {}
         }
-    };
-    if o.plan {
-        notes();
-        return crate::plan::show(&crate::plan::Asked {
-            o,
-            bench: &bench,
-            cells: &cells,
-            field: &field,
-            cores: cores.as_deref(),
-            vars: &vars,
-            iterations,
-            order,
-            settle: settle.as_secs_f64(),
-            draws: found.as_ref().map_or(!o.no_trace && cells.iter().any(|c| c.trace.is_some()), |found| found.montauk.is_some()),
-            montauk: found.as_ref().and_then(|found| found.montauk.as_deref()),
-        });
+        for (k, v) in &self.vars {
+            log::info(format!("{k}: {v}"));
+        }
     }
-    if !user::is_root() {
-        elevate(o);
+}
+
+/// What a run's widths leave as they are taken.
+#[derive(Default)]
+struct Took {
+    results: Vec<ArmResult>,
+    /// The widths the box could not be set to, each with why.
+    not_run: Vec<(usize, String)>,
+    /// Each arm that did not come up, by its place in the field, and the
+    /// width it failed at: It runs at no width after.
+    out: Vec<(usize, usize)>,
+    audio: Option<Audio>,
+    /// Each primed cell that has had its unread run.
+    primed: Vec<String>,
+    /// The rounds of a pass in rounds, each kept as it ends.
+    manifest: Option<Manifest>,
+}
+
+/// The round `it` kept as it ends, at this width beside the widths before
+/// it: Its .prom and the manifest that names it, should the pass be
+/// stopped.
+fn keep_round(s: &Shared, took: &mut Took, here: &mut Vec<ArmResult>, it: usize, turned: &[usize]) {
+    let Some(manifest) = took.manifest.as_mut() else { return };
+    let before = took.results.len();
+    took.results.append(here);
+    let prom = pb::prom(s.bench, &s.meta(&[], &took.not_run), &took.results, it, s.unix);
+    *here = took.results.split_off(before);
+    let at = s.prom_at(it);
+    manifest.took(it, turned, here, &at);
+    let kept = wrote(&at, &prom, s.me).map_err(|e| format!("{}: {e}", at.display())).and_then(|()| rounds::keep_manifest(s.rounds_dir, manifest, s.me));
+    if let Err(e) = kept {
+        log::warn(format!("round {} is not kept should the pass be stopped: {e}", it + 1));
     }
-    let command = if standing { "arm".to_string() } else { format!("bench {}", bench.name) };
-    crate::intro(&command, None);
-    let (me, layout) = match setup(&o.command, o) {
-        Ok(found) => found,
-        Err(code) => return code,
-    };
-    notes();
-    let _lock = match take_box(&me) {
-        Ok(lock) => lock,
-        Err(code) => return code,
-    };
-    let mut for_the_run = None;
-    let Montauks { analyst, montauk, metrics } = match found {
-        Some(found) => found,
-        None => {
-            for_the_run = match crate::montauk::ensure(&me) {
-                Ok(run) => run,
-                Err(code) => return code,
-            };
-            match montauks(o, &bench, &cells) {
-                Ok(found) => found,
-                Err(e) => return setup_error(e),
+}
+
+/// The field's passes at the width `n`, on the CPUs `online`: Each arm's
+/// results, pooled, joined to the run's. An arm that does not come up is
+/// out of the widths after.
+fn at_width(s: &Shared, field: &[FieldArm], builds: &[Option<Build>], n: usize, online: &[u32], took: &mut Took) {
+    let mut here: Vec<ArmResult> = field
+        .iter()
+        .zip(builds)
+        .map(|(arm, build)| ArmResult { scheduler: arm.name.clone(), mode: arm.mode.clone(), cores: n, build: build.clone(), ..ArmResult::default() })
+        .collect();
+    for (i, r) in here.iter_mut().enumerate() {
+        if let Some(&(_, at)) = took.out.iter().find(|(j, _)| *j == i) {
+            r.not_up_at = Some(at);
+            log::info(format!("{}: {}", r.label(), r.out_of_run().unwrap_or_default()));
+        }
+    }
+    match s.order {
+        Order::Arm => {
+            for (arm, r) in field.iter().zip(here.iter_mut()).filter(|(_, r)| r.ran()) {
+                pass(s, &Pass { arm, n, online, its: 0..s.iterations }, &mut took.audio, &mut took.primed, r);
             }
         }
-    };
-    let stamp = log::stamp();
-    let suffix: String = if subset { cells.iter().map(|c| format!("-{}", c.name)).collect() } else { String::new() };
-    let run_name = format!("prism-{}{suffix}-{stamp}", bench.name);
-    // A pass in rounds keeps each round as it ends, and one that is stopped
-    // is read over those it has: The oldest of what the exit owes, so the
-    // read comes once the box is back as it was.
-    let rounds_dir = layout.cache.join(format!("{run_name}-rounds"));
-    let owed = match o.rounds.map(|_| read_if_stopped(&rounds_dir, &me)).transpose() {
-        Ok(owed) => owed,
-        Err(e) => return setup_error(e),
-    };
-    // The box as it stands keeps the unit that runs its scheduler.
-    let restart = match standing {
-        true => None,
-        false => match unit::set_aside(&sx, unit::For::Bench) {
-            Ok(restart) => restart,
-            Err(e) => return setup_error(e),
-        },
-    };
-    let staged = match Staged::stage(Path::new(STAGE)) {
-        Ok(staged) => staged,
-        Err(e) => return setup_error(format!("the workloads did not stage in {STAGE}: {e}")),
-    };
-    let cpus = Cpus::system();
-    // The box as it stands keeps a CPU that is offline as it is.
-    let max = match standing {
-        true => cpus.online().map(|online| online.len()).map_err(|e| format!("the online CPUs: {e}")),
-        false => online_all(&cpus),
-    };
-    let max = match max {
-        Ok(max) => max,
-        Err(e) => return setup_error(e),
-    };
-    let widths = match widths_on(&bench, cores.as_deref(), max) {
-        Ok(widths) => widths,
-        Err(e) => return setup_error(e),
-    };
-    let names: Vec<String> = field.iter().map(|a| pb::label(&a.name, a.mode.as_deref())).collect();
-    log::info(format!("Schedulers: {}", names.join(", ")));
-    log::info(format!("Core counts: {widths:?}"));
-    match cells.len() {
-        0 => log::info("Cells: none, each load held alone"),
-        _ => log::info(format!("Cells: {}", cells.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", "))),
-    }
-    log::info(format!("Iterations: {iterations}"));
-    if order == Order::Rotate {
-        log::info("Order: an iteration a pass over the field, its order turned by one each pass");
-    }
-    if o.rounds.is_some() {
-        log::info("Rounds: each iteration a round, read against itself beside the pooled comparison");
-    }
-    match &montauk {
-        Some(path) => {
-            let drawn: Vec<&str> = cells.iter().filter(|c| c.trace.is_some()).map(|c| c.name.as_str()).collect();
-            log::info(format!("Recorded draws: {} ({})", drawn.join(", "), path.display()));
-        }
-        None if o.no_trace => log::info("Recorded draws: none, --no-trace"),
-        None => {}
-    }
-    for (k, v) in &vars {
-        log::info(format!("{k}: {v}"));
-    }
-    let opened = match &bench.calibrate {
-        Some(c) => match calibrate(c, &staged) {
-            Ok(values) => {
-                let said: Vec<String> = values.iter().map(|(k, v)| format!("{k}={v}")).collect();
-                log::info(format!("Calibration on EEVDF: {}", said.join(", ")));
-                values
+        Order::Rotate => {
+            for it in 0..s.iterations {
+                let turned = prism_arms::rotation(field.len(), it);
+                for &i in &turned {
+                    if here[i].ran() && here[i].ejected.is_none() {
+                        pass(s, &Pass { arm: &field[i], n, online, its: it..it + 1 }, &mut took.audio, &mut took.primed, &mut here[i]);
+                    }
+                }
+                keep_round(s, took, &mut here, it, &turned);
             }
-            Err(e) => return setup_error(format!("the calibration: {e}")),
-        },
-        None => Vec::new(),
-    };
-    let given: Vec<(String, String)> = vars.iter().cloned().chain(opened.iter().cloned()).collect();
-    let mut audio = bench.stream.as_ref().map(|st| {
-        Audio::start(stream::Spec {
-            node: st.node.clone(),
-            montauk: metrics.clone(),
-            user: me.clone(),
-            log: layout.tmp.join(format!("{run_name}-stream.log")),
-        })
-    });
-    let mut primed = Vec::new();
-    let unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let governors = Governors::system();
-    let unreported = Unreported::default();
-    let shared = Shared {
-        bench: &bench,
-        cells: &cells,
-        iterations,
-        order,
-        settle,
-        run: &run_name,
-        me: &me,
-        layout: &layout,
-        staged: &staged,
-        vars: &given,
-        sx: &sx,
-        montauk: montauk.as_deref(),
-        metrics: metrics.as_deref(),
-        bpf_lines: o.bpf_lines,
-        probes: &o.probes,
-        maps: &o.maps,
-        governors: &governors,
-        unreported: &unreported,
-        standing,
-    };
-    let builds: Vec<Option<Build>> = field.iter().map(|arm| build_of(arm, &me)).collect();
-    for (arm, build) in field.iter().zip(&builds) {
-        if let Some(build) = build {
-            log::info(format!("Build: {}: {}", pb::label(&arm.name, arm.mode.as_deref()), build.said()));
         }
     }
-    let prom_at = |k: usize| layout.cache.join(format!("{run_name}-{}.prom", k + 1));
-    let mut manifest = o.rounds.map(|_| Manifest::of(&bench, names.clone(), pc::COMPLETENESS));
-    let mut results: Vec<ArmResult> = Vec::new();
-    let mut not_run: Vec<(usize, String)> = Vec::new();
-    // Each arm that did not come up, by its place in the field, and the width
-    // it failed at: It runs at no width after.
-    let mut out: Vec<(usize, usize)> = Vec::new();
-    for &n in &widths {
-        if out.len() == field.len() {
+    for (i, (arm, r)) in field.iter().zip(here.iter_mut()).enumerate() {
+        pool_cells(s.bench, &root(s, arm, n, r), s.me, r);
+        if r.not_up.is_some() {
+            log::error(format!("{} did not come up at {n} cores: out of the rest of the run", r.label()));
+            took.out.push((i, n));
+        }
+    }
+    took.results.extend(here);
+}
+
+/// Every width of the run in turn: The box set to it, the field's passes at
+/// it, and the box back as it was. A width the box cannot be set to is not
+/// run, and none is once no arm is left to come up.
+fn widths_taken(s: &Shared, field: &[FieldArm], builds: &[Option<Build>], cpus: &Cpus, widths: &[usize], took: &mut Took) {
+    for &n in widths {
+        if took.out.len() == field.len() {
             log::error(format!("no arm came up: the run stops before {n} cores"));
             break;
         }
         log::blank();
         log::info(format!("[{n} CORES]"));
-        let width = if n < max {
-            match cpus.width(n) {
+        let sockets = s.across.iter().find(|(count, _)| *count == n).map(|&(_, sockets)| sockets);
+        let width = if n < s.max {
+            let taken = match sockets {
+                Some(sockets) => cpus.width_across(sockets, n / sockets),
+                None => cpus.width(n),
+            };
+            match taken {
                 Ok(width) => Some(width),
                 Err(_) if guard::exiting() => guard::halt(),
                 Err(e) => {
                     let why = format!("CPU hotplug for {n} cores failed: {e}");
                     log::error(format!("not run at {n} cores: {why}"));
-                    not_run.push((n, why));
+                    took.not_run.push((n, why));
                     continue;
                 }
             }
@@ -2134,101 +1825,89 @@ pub fn run(o: &Opts) -> i32 {
             None
         };
         let online = cpus.online().unwrap_or_default();
-        log::info(format!("Online: {} CPUs", online.len()));
-        if !bench.scaled.is_empty() {
-            let numbers: Vec<String> = bench.scaled.iter().map(|k| format!("{}={}", k.name, k.value(online.len()))).collect();
+        match sockets {
+            Some(sockets) => {
+                let listed = fs::read_to_string(cpus.root().join("online")).unwrap_or_default();
+                log::info(format!("Online: {} CPUs, {} ({})", online.len(), lay(n, sockets), listed.trim()));
+            }
+            None => log::info(format!("Online: {} CPUs", online.len())),
+        }
+        if !s.bench.scaled.is_empty() {
+            let numbers: Vec<String> = s.bench.scaled.iter().map(|k| format!("{}={}", k.name, k.value(online.len()))).collect();
             log::info(format!("Scaled: {}", numbers.join(", ")));
         }
-        let mut here: Vec<ArmResult> = field
-            .iter()
-            .zip(&builds)
-            .map(|(arm, build)| ArmResult { scheduler: arm.name.clone(), mode: arm.mode.clone(), cores: n, build: build.clone(), ..ArmResult::default() })
-            .collect();
-        for (i, r) in here.iter_mut().enumerate() {
-            if let Some(&(_, at)) = out.iter().find(|(j, _)| *j == i) {
-                r.not_up_at = Some(at);
-                log::info(format!("{}: {}", r.label(), r.out_of_run().unwrap_or_default()));
-            }
-        }
-        match order {
-            Order::Arm => {
-                for (arm, r) in field.iter().zip(here.iter_mut()).filter(|(_, r)| r.ran()) {
-                    pass(&shared, &Pass { arm, n, online: &online, its: 0..iterations }, &mut audio, &mut primed, r);
-                }
-            }
-            Order::Rotate => {
-                for it in 0..iterations {
-                    let turned = prism_arms::rotation(field.len(), it);
-                    for &i in &turned {
-                        if here[i].ran() && here[i].ejected.is_none() {
-                            pass(&shared, &Pass { arm: &field[i], n, online: &online, its: it..it + 1 }, &mut audio, &mut primed, &mut here[i]);
-                        }
-                    }
-                    if let Some(manifest) = manifest.as_mut() {
-                        // The round at this width beside the widths before it.
-                        let before = results.len();
-                        results.append(&mut here);
-                        let meta = Meta {
-                            version: VERSION,
-                            iterations,
-                            max_cpus: max,
-                            cells: &cells,
-                            subset,
-                            vars: &vars,
-                            notes: &[],
-                            info: &o.info,
-                            rows: &[],
-                            not_run: &not_run,
-                            like: &pc::like_completeness,
-                            like_within: pc::LIKE_COMPLETENESS,
-                        };
-                        let prom = pb::prom(&bench, &meta, &results, it, unix);
-                        here = results.split_off(before);
-                        manifest.took(it, &turned, &here, &prom_at(it));
-                        let kept = wrote(&prom_at(it), &prom, &me).map_err(|e| format!("{}: {e}", prom_at(it).display())).and_then(|()| rounds::keep_manifest(&rounds_dir, manifest, &me));
-                        if let Err(e) = kept {
-                            log::warn(format!("round {} is not kept should the pass be stopped: {e}", it + 1));
-                        }
-                    }
-                }
-            }
-        }
-        for (i, (arm, r)) in field.iter().zip(here.iter_mut()).enumerate() {
-            pool_cells(&shared, arm, n, r);
-            if r.not_up.is_some() {
-                log::error(format!("{} did not come up at {n} cores: out of the rest of the run", r.label()));
-                out.push((i, n));
-            }
-        }
-        results.extend(here);
+        at_width(s, field, builds, n, &online, took);
         if let Some(width) = width {
             width.restore();
         }
     }
-    if let Some(a) = audio.as_mut() {
-        a.stop();
+}
+
+/// What a report's head says of a run of the box's own, and its kernel's
+/// release: When the run `began`, with how far that stood from UTC, the
+/// machine as its kernel shows it with every CPU the run takes online, and
+/// the CPU's model where the kernel names one.
+fn box_head(began: SystemTime, cpus: &Cpus) -> Result<(Vec<(String, String)>, String), String> {
+    let machine = machine(cpus)?;
+    let mut head = vec![("DATE".to_string(), log::date_zone(began)), ("MACHINE".to_string(), machine.said())];
+    if let Some(model) = fs::read_to_string("/proc/cpuinfo").ok().as_deref().and_then(prism_host::cpu_model) {
+        head.push(("CPU".to_string(), model));
     }
-    // A build is the run's whole: A program that reads otherwise at the end
-    // ran as more than one, and its rows name none.
-    for (i, (arm, build)) in field.iter().zip(&builds).enumerate() {
-        if build.as_ref().is_some_and(|build| !still(arm, build, &me)) {
+    Ok((head, machine.release))
+}
+
+/// What the bench's calibration gives as the run opens, said: Nothing for a
+/// bench with none.
+fn opening(bench: &Bench, staged: &Staged) -> Result<Vec<(String, String)>, String> {
+    let Some(c) = &bench.calibrate else { return Ok(Vec::new()) };
+    let values = calibrate(c, staged)?;
+    let said: Vec<String> = values.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    log::info(format!("Calibration on EEVDF: {}", said.join(", ")));
+    Ok(values)
+}
+
+/// A build is the run's whole: A program that reads otherwise at the end
+/// than it did at the start ran as more than one, and its rows name none.
+fn unbuild(field: &[FieldArm], builds: &[Option<Build>], me: &User, results: &mut [ArmResult]) {
+    for (i, (arm, build)) in field.iter().zip(builds).enumerate() {
+        if build.as_ref().is_some_and(|build| !still(arm, build, me)) {
             log::warn(format!("{}: its program changed during the run, so its rows name no build", pb::label(&arm.name, arm.mode.as_deref())));
             results.iter_mut().skip(i).step_by(field.len()).for_each(|r| r.build = None);
         }
     }
-    let closed = bench.calibrate.as_ref().map(|c| calibrate(c, &staged));
-    if let Some(aside) = restart {
-        aside.back();
+}
+
+/// What the run says of itself in its report's head: Each width it laid
+/// across sockets, its calibration, its stream and each load that ran behind
+/// its cells.
+fn notes(o: &Opts, across: &[Across], calibrated: &[Calibrated], closed: Option<&Result<Vec<(String, String)>, String>>, audio: Option<&Audio>) -> Vec<(String, String)> {
+    let mut notes: Vec<(String, String)> = across.iter().map(|&(count, sockets)| ("WIDTH".into(), format!("{count} cores, {}", lay(count, sockets)))).collect();
+    if !calibrated.is_empty() {
+        let mut said = calibrated.iter().map(Calibrated::said).collect::<Vec<_>>().join("; ");
+        if let Some(Err(e)) = closed {
+            said.push_str(&format!("; the closing run failed: {e}"));
+        }
+        notes.push(("CALIBRATION".into(), said));
     }
+    if let Some(a) = audio {
+        notes.push(("STREAM".into(), a.note.clone()));
+    }
+    notes.extend(o.background.iter().map(|load| ("BACKGROUND".into(), load.clone())));
+    notes
+}
+
+/// What the calibration gave at the run's start, `opened`, and at its end,
+/// `closed`: A drift past the bench's bound is said.
+fn calibrated(bench: &Bench, opened: &[(String, String)], closed: Option<&Result<Vec<(String, String)>, String>>) -> Vec<Calibrated> {
     let calibrated: Vec<Calibrated> = opened
         .iter()
         .map(|(key, start)| Calibrated {
             key: key.clone(),
             start: start.clone(),
-            end: closed.as_ref().and_then(|c| c.as_ref().ok()).and_then(|vs| vs.iter().find(|(k, _)| k == key)).map(|(_, v)| v.clone()),
+            end: closed.and_then(|c| c.as_ref().ok()).and_then(|vs| vs.iter().find(|(k, _)| k == key)).map(|(_, v)| v.clone()),
         })
         .collect();
-    if let Some(Err(e)) = &closed {
+    if let Some(Err(e)) = closed {
         log::warn(format!("the closing calibration: {e}"));
     }
     if let Some(limit) = bench.calibrate.as_ref().and_then(|c| c.drift) {
@@ -2245,46 +1924,265 @@ pub fn run(o: &Opts) -> i32 {
             }
         }
     }
-    let mut notes: Vec<(String, String)> = Vec::new();
-    if !calibrated.is_empty() {
-        let mut said = calibrated.iter().map(Calibrated::said).collect::<Vec<_>>().join("; ");
-        if let Some(Err(e)) = &closed {
-            said.push_str(&format!("; the closing run failed: {e}"));
+    calibrated
+}
+
+/// A run's files: Its report at `stem`.log and a .prom an iteration beside
+/// it, each the user's.
+pub(crate) struct Files<'a> {
+    pub(crate) bench: &'a Bench,
+    pub(crate) meta: &'a Meta<'a>,
+    pub(crate) arms: &'a [ArmResult],
+    pub(crate) stem: PathBuf,
+    pub(crate) me: &'a User,
+}
+
+impl Files<'_> {
+    /// The run's report, shown and written: Where, and whether it was.
+    pub(crate) fn report(&self) -> (PathBuf, bool) {
+        // A redacted report is the file a user sends, so it names no
+        // account: Each path under their home is written from ~.
+        let report = pb::text(self.bench, self.meta, self.arms);
+        let report = if self.bench.redact { self.me.tilde(&report) } else { report };
+        log::report(&report);
+        let path = PathBuf::from(format!("{}.log", self.stem.display()));
+        let written = wrote(&path, &report, self.me).map_err(|e| log::error(format!("{}: {e}", path.display()))).is_ok();
+        log::info(format!("REPORT: {}", path.display()));
+        (path, written)
+    }
+
+    /// Iteration `k`'s .prom, stamped `unix`: Where, once it is written.
+    pub(crate) fn prom(&self, k: usize, unix: u64) -> Option<PathBuf> {
+        let path = PathBuf::from(format!("{}-{}.prom", self.stem.display(), k + 1));
+        match wrote(&path, &pb::prom(self.bench, self.meta, self.arms, k, unix), self.me) {
+            Ok(()) => {
+                log::info(format!("METRICS: {}", path.display()));
+                Some(path)
+            }
+            Err(e) => {
+                log::error(format!("{}: {e}", path.display()));
+                None
+            }
         }
-        notes.push(("CALIBRATION".into(), said));
     }
-    if let Some(a) = &audio {
-        notes.push(("STREAM".into(), a.note.clone()));
+}
+
+/// Each iteration's .prom written, and a pass in rounds read over them by
+/// `analyst`: The files, and whether that read held where there was one.
+fn metrics_written(s: &Shared, files: &Files, arms: usize, manifest: Option<Manifest>, analyst: Option<&Path>) -> (Vec<PathBuf>, Option<bool>) {
+    let mut proms = Vec::new();
+    let mut whole = manifest.map(|m| Manifest { rounds: Vec::new(), ..m });
+    for k in 0..s.iterations {
+        let Some(path) = files.prom(k, s.unix) else { continue };
+        if let Some(m) = whole.as_mut() {
+            m.took(k, &prism_arms::rotation(arms, k), &files.arms[..arms.min(files.arms.len())], &path);
+        }
+        proms.push(path);
     }
-    notes.extend(o.background.iter().map(|load| ("BACKGROUND".into(), load.clone())));
-    let meta = Meta {
-        version: VERSION,
-        iterations,
-        max_cpus: max,
-        cells: &cells,
-        subset,
-        vars: &vars,
-        notes: &notes,
-        info: &o.info,
-        rows: &[],
-        not_run: &not_run,
-        like: &pc::like_completeness,
-        like_within: pc::LIKE_COMPLETENESS,
-    };
-    // A redacted report is the file a user sends, so it names no account:
-    // Each path under their home is written from ~.
-    let report = pb::text(&bench, &meta, &results);
-    let report = if bench.redact { me.tilde(&report) } else { report };
-    log::report(&report);
-    let report_path = layout.cache.join(format!("{run_name}.log"));
-    let reported = match wrote(&report_path, &report, &me) {
-        Ok(()) => true,
+    let read = |montauk: &Path, m: &Manifest| rounds::keep_manifest(s.rounds_dir, m, s.me).and_then(|()| rounds::read(s.rounds_dir, m, montauk, s.me));
+    let rounds_read = analyst.zip(whole.as_ref()).map(|(montauk, m)| match read(montauk, m) {
+        Ok(text) => {
+            log::report(&text);
+            log::info(format!("ROUNDS: {}", s.rounds_dir.display()));
+            true
+        }
         Err(e) => {
-            log::error(format!("{}: {e}", report_path.display()));
+            log::error(format!("the rounds' read: {e}"));
             false
         }
+    });
+    (proms, rounds_read)
+}
+
+/// Whether the run held: Every arm at every width, and the rounds' read
+/// where there was one. An arm that records answers for its command too,
+/// recorded or not: One that did not exit 0 fails the arm, said.
+fn held(s: &Shared, took: &Took, rounds_read: Option<bool>) -> bool {
+    let held = !took.results.is_empty() && took.results.iter().all(ArmResult::held) && took.not_run.is_empty() && rounds_read != Some(false);
+    let failed = took.results.iter().flat_map(|r| &r.cells).flat_map(|c| &c.draws).flat_map(|d| d.statuses.values().flatten()).find(|&&status| status != 0);
+    match failed.filter(|_| s.standing) {
+        Some(&status) => {
+            let ended = if status < 0 { format!("ended by signal {}", -status) } else { format!("exited {status}") };
+            log::info(format!("COMMAND: {ended}"));
+            false
+        }
+        None => held,
+    }
+}
+
+/// What a run wrote, as --json names it.
+struct Written<'a> {
+    stamp: &'a str,
+    widths: &'a [usize],
+    report: &'a Path,
+    proms: &'a [PathBuf],
+    rounds_read: Option<bool>,
+    calibrated: &'a [Calibrated],
+    held: bool,
+}
+
+/// The widths laid across sockets, as a document names them.
+pub(crate) fn across_json(across: &[Across]) -> Json {
+    Json::Arr(across.iter().map(|&(count, sockets)| Json::obj([("cores", Json::Int(count as i64)), ("sockets", Json::Int(sockets as i64))])).collect())
+}
+
+/// The run as --json prints it.
+fn doc(s: &Shared, o: &Opts, took: &Took, w: &Written) -> String {
+    let value = |v: &str| v.parse::<f64>().map_or_else(|_| Json::str(v), Json::Num);
+    let calibration = match s.bench.calibrate {
+        Some(_) => Json::obj(w.calibrated.iter().map(|c| {
+            let read = [
+                ("start", value(&c.start)),
+                ("end", c.end.as_deref().map_or(Json::Null, value)),
+                ("drift", c.drift().map_or(Json::Null, Json::Num)),
+            ];
+            (c.key.as_str(), Json::obj(read))
+        })),
+        None => Json::Null,
     };
-    log::info(format!("REPORT: {}", report_path.display()));
+    let played = took.audio.as_ref().map_or(Json::Null, |a| {
+        Json::obj([("node", Json::str(&a.spec.node)), ("driver", Json::opt_str(a.driver.clone())), ("note", Json::str(&a.note))])
+    });
+    Json::obj([
+        ("bench", Json::str(&s.bench.name)),
+        ("stamp", Json::str(w.stamp)),
+        ("iterations", Json::Int(s.iterations as i64)),
+        ("max_cpus", Json::Int(s.max as i64)),
+        ("widths", Json::Arr(w.widths.iter().map(|&n| Json::Int(n as i64)).collect())),
+        ("across", across_json(s.across)),
+        (
+            "not_run",
+            Json::Arr(took.not_run.iter().map(|(n, why)| Json::obj([("cores", Json::Int(*n as i64)), ("why", Json::str(why))])).collect()),
+        ),
+        ("cells", Json::Arr(s.cells.iter().map(|c| Json::str(&c.name)).collect())),
+        ("background", Json::Arr(o.background.iter().map(Json::str).collect())),
+        ("held", Json::Bool(w.held)),
+        ("report", Json::str(w.report.to_string_lossy())),
+        ("proms", Json::Arr(w.proms.iter().map(|p| Json::str(p.to_string_lossy())).collect())),
+        ("rounds", Json::opt_str(w.rounds_read.filter(|&read| read).map(|_| s.rounds_dir.to_string_lossy()))),
+        ("calibration", calibration),
+        ("stream", played),
+        ("arms", Json::Arr(took.results.iter().map(arm_json).collect())),
+    ])
+    .render()
+}
+
+/// The run itself, once nothing is left to refuse it: The box taken, each
+/// width's passes, and what they leave written.
+fn ran(p: &Planned, fielded: &Fielded, found: Option<Montauks>, sx: &SchedExt) -> Ends {
+    let (o, bench, cells, field) = (p.o, p.bench, p.cells, fielded.arms.as_slice());
+    let command = if p.standing { "arm".to_string() } else { format!("bench {}", bench.name) };
+    crate::intro(&command, None);
+    if let Some(credit) = &bench.credit {
+        log::info(credit);
+    }
+    let (me, layout) = setup(&o.command, o)?;
+    fielded.notes(bench);
+    let _lock = take_box(&me)?;
+    let mut for_the_run = None;
+    let Montauks { analyst, montauk, metrics } = match found {
+        Some(found) => found,
+        None => {
+            for_the_run = crate::montauk::ensure(&me)?;
+            montauks(o, bench, cells).map_err(setup_error)?
+        }
+    };
+    let began = SystemTime::now();
+    let stamp = log::stamp_at(began);
+    let suffix: String = if p.subset { cells.iter().map(|c| format!("-{}", c.name)).collect() } else { String::new() };
+    let run_name = format!("prism-{}{suffix}-{stamp}", bench.name);
+    // A pass in rounds keeps each round as it ends, and one that is stopped
+    // is read over those it has: The oldest of what the exit owes, so the
+    // read comes once the box is back as it was.
+    let rounds_dir = layout.cache.join(format!("{run_name}-rounds"));
+    let owed = o.rounds.map(|_| read_if_stopped(&rounds_dir, &me)).transpose().map_err(setup_error)?;
+    // The box as it stands keeps the unit that runs its scheduler.
+    let restart = match p.standing {
+        true => None,
+        false => unit::set_aside(sx, unit::For::Bench).map_err(setup_error)?,
+    };
+    // /run is root's, as this run is, and boot clears it.
+    let stage = paths::workloads();
+    let staged = Staged::stage(&stage).map_err(|e| setup_error(format!("the workloads did not stage in {}: {e}", stage.display())))?;
+    let cpus = Cpus::system();
+    // The box as it stands keeps a CPU that is offline as it is.
+    let max = match p.standing {
+        true => cpus.online().map(|online| online.len()).map_err(|e| format!("the online CPUs: {e}")),
+        false => online_all(&cpus),
+    };
+    let max = max.map_err(setup_error)?;
+    let widths = widths_on(bench, p.cores.as_deref(), max).map_err(setup_error)?;
+    let across = across_of(bench, &widths, &p.across);
+    let (head, kernel) = box_head(began, &cpus).map_err(setup_error)?;
+    let names: Vec<String> = field.iter().map(|a| pb::label(&a.name, a.mode.as_deref())).collect();
+    p.opens(&names, &widths, montauk.as_deref());
+    let opened = opening(bench, &staged).map_err(|e| setup_error(format!("the calibration: {e}")))?;
+    let given: Vec<(String, String)> = p.vars.iter().cloned().chain(opened.iter().cloned()).collect();
+    let audio = bench.stream.as_ref().map(|st| {
+        Audio::start(stream::Spec {
+            node: st.node.clone(),
+            montauk: metrics.clone(),
+            user: me.clone(),
+            log: layout.tmp.join(format!("{run_name}-stream.log")),
+        })
+    });
+    let (governors, unreported) = (Governors::system(), Unreported::default());
+    let shared = Shared {
+        bench,
+        cells,
+        iterations: p.iterations,
+        order: p.order,
+        settle: p.settle,
+        run: &run_name,
+        me: &me,
+        layout: &layout,
+        staged: &staged,
+        vars: &given,
+        sx,
+        montauk: montauk.as_deref(),
+        metrics: metrics.as_deref(),
+        bpf_lines: o.bpf_lines,
+        probes: &o.probes,
+        maps: &o.maps,
+        governors: &governors,
+        unreported: &unreported,
+        standing: p.standing,
+        subset: p.subset,
+        max,
+        across: &across,
+        typed: &p.vars,
+        info: &o.info,
+        head: &head,
+        kernel: &kernel,
+        unix: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+        rounds_dir: &rounds_dir,
+    };
+    let builds: Vec<Option<Build>> = field.iter().map(|arm| build_at(Path::new(arm.argv.as_ref()?.first()?), None, &me)).collect();
+    for (name, build) in names.iter().zip(&builds) {
+        if let Some(build) = build {
+            log::info(format!("Build: {name}: {}", build.said()));
+        }
+    }
+    let mut took = Took { audio, manifest: o.rounds.map(|_| Manifest::of(bench, names.clone(), pc::COMPLETENESS)), ..Took::default() };
+    // Both readings are of the box with its scheduler's unit set aside.
+    let stood = Stood::now();
+    widths_taken(&shared, field, &builds, &cpus, &widths, &mut took);
+    if let Some(a) = took.audio.as_mut() {
+        a.stop();
+    }
+    if let Some(left) = stood.until_now(&paths::box_lock(&me.home)) {
+        left::say(&left);
+    }
+    unbuild(field, &builds, &me, &mut took.results);
+    let closed = bench.calibrate.as_ref().map(|c| calibrate(c, &staged));
+    if let Some(aside) = restart {
+        aside.back();
+    }
+    let calibrated = calibrated(bench, &opened, closed.as_ref());
+    let notes = notes(o, &across, &calibrated, closed.as_ref(), took.audio.as_ref());
+    let meta = shared.meta(&notes, &took.not_run);
+    let files = Files { bench, meta: &meta, arms: &took.results, stem: layout.cache.join(&run_name), me: &me };
+    let (report, reported) = files.report();
     if reported {
         unreported.reported();
     }
@@ -2295,87 +2193,71 @@ pub fn run(o: &Opts) -> i32 {
             None => guard::halt(),
         }
     }
-    let mut proms = Vec::new();
-    let mut whole = manifest.map(|m| Manifest { rounds: Vec::new(), ..m });
-    for k in 0..iterations {
-        let path = prom_at(k);
-        match wrote(&path, &pb::prom(&bench, &meta, &results, k, unix), &me) {
-            Ok(()) => {
-                log::info(format!("METRICS: {}", path.display()));
-                if let Some(m) = whole.as_mut() {
-                    m.took(k, &prism_arms::rotation(field.len(), k), &results[..field.len().min(results.len())], &path);
-                }
-                proms.push(path);
-            }
-            Err(e) => log::error(format!("{}: {e}", path.display())),
-        }
-    }
-    let read = |montauk: &Path, m: &Manifest| rounds::keep_manifest(&rounds_dir, m, &me).and_then(|()| rounds::read(&rounds_dir, m, montauk, &me));
-    let rounds_read = analyst.as_deref().zip(whole.as_ref()).map(|(montauk, m)| match read(montauk, m) {
-        Ok(text) => {
-            log::report(&text);
-            log::info(format!("ROUNDS: {}", rounds_dir.display()));
-            true
-        }
-        Err(e) => {
-            log::error(format!("the rounds' read: {e}"));
-            false
-        }
-    });
+    let manifest = took.manifest.take();
+    let (proms, rounds_read) = metrics_written(&shared, &files, field.len(), manifest, analyst.as_deref());
     if let Some(run) = for_the_run {
         crate::montauk::after(run, reported);
     }
-    let held = !results.is_empty() && results.iter().all(ArmResult::held) && not_run.is_empty() && rounds_read != Some(false);
-    // An arm answers for its command, recorded or not: One that did not exit
-    // 0 fails the arm.
-    let failed = results.iter().flat_map(|r| &r.cells).flat_map(|c| &c.draws).flat_map(|d| d.statuses.values().flatten()).find(|&&status| status != 0);
-    let held = match failed.filter(|_| standing) {
-        Some(&status) => {
-            let ended = if status < 0 { format!("ended by signal {}", -status) } else { format!("exited {status}") };
-            log::info(format!("COMMAND: {ended}"));
-            false
-        }
-        None => held,
-    };
+    let held = held(&shared, &took, rounds_read);
     if o.json {
-        let value = |v: &str| v.parse::<f64>().map_or_else(|_| Json::str(v), Json::Num);
-        let calibration = match bench.calibrate {
-            Some(_) => Json::obj(calibrated.iter().map(|c| {
-                let read = [
-                    ("start", value(&c.start)),
-                    ("end", c.end.as_deref().map_or(Json::Null, value)),
-                    ("drift", c.drift().map_or(Json::Null, Json::Num)),
-                ];
-                (c.key.as_str(), Json::obj(read))
-            })),
-            None => Json::Null,
-        };
-        let played = audio.as_ref().map_or(Json::Null, |a| {
-            Json::obj([("node", Json::str(&a.spec.node)), ("driver", Json::opt_str(a.driver.clone())), ("note", Json::str(&a.note))])
-        });
-        let doc = Json::obj([
-            ("bench", Json::str(&bench.name)),
-            ("stamp", Json::str(&stamp)),
-            ("iterations", Json::Int(iterations as i64)),
-            ("max_cpus", Json::Int(max as i64)),
-            ("widths", Json::Arr(widths.iter().map(|&w| Json::Int(w as i64)).collect())),
-            (
-                "not_run",
-                Json::Arr(not_run.iter().map(|(n, why)| Json::obj([("cores", Json::Int(*n as i64)), ("why", Json::str(why))])).collect()),
-            ),
-            ("cells", Json::Arr(cells.iter().map(|c| Json::str(&c.name)).collect())),
-            ("background", Json::Arr(o.background.iter().map(Json::str).collect())),
-            ("held", Json::Bool(held)),
-            ("report", Json::str(report_path.to_string_lossy())),
-            ("proms", Json::Arr(proms.iter().map(|p| Json::str(p.to_string_lossy())).collect())),
-            ("rounds", Json::opt_str(rounds_read.filter(|&read| read).map(|_| rounds_dir.to_string_lossy()))),
-            ("calibration", calibration),
-            ("stream", played),
-            ("arms", Json::Arr(results.iter().map(arm_json).collect())),
-        ])
-        .render();
+        let doc = doc(&shared, o, &took, &Written { stamp: &stamp, widths: &widths, report: &report, proms: &proms, rounds_read, calibrated: &calibrated, held });
         print_out(&if bench.redact { me.tilde(&doc) } else { doc });
     }
     log::finish();
-    if held { 0 } else { 1 }
+    Ok(if held { 0 } else { 1 })
+}
+
+pub fn run(o: &Opts) -> Ends {
+    // An arm that records runs here with no field: Its one arm is the box
+    // as it stands.
+    let standing = o.command == "arm";
+    let bench = bench_asked(o, standing)?;
+    let (cells, subset) = cells_asked(o, &bench)?;
+    let (cores, across) = o.cores.as_deref().map(parse_cores).transpose().map_err(usage)?.unzip();
+    let across = across.unwrap_or_default();
+    if let Some(why) = unlaid(&Cpus::system(), &bench, &across) {
+        return Err(usage(why));
+    }
+    let me = User::invoking().map_err(|e| usage(format!("the invoking user: {e}")))?;
+    let sx = SchedExt::system();
+    let fielded = field_asked(o, &bench, &cells, standing, &sx, &me)?;
+    // A bench that installs montauk finds it once its install has run.
+    let found = match bench.install_montauk {
+        true => None,
+        false => Some(montauks(o, &bench, &cells).map_err(usage)?),
+    };
+    let p = Planned {
+        o,
+        bench: &bench,
+        cells: &cells,
+        subset,
+        cores,
+        across,
+        vars: given_vars(o).into_iter().filter_map(|(k, v)| v.clone().map(|v| (k.to_string(), v))).collect(),
+        iterations: o.rounds.or(o.iterations).unwrap_or(bench.iterations),
+        order: if o.rounds.is_some() { Order::Rotate } else { bench.order },
+        settle: o.settle.unwrap_or(Duration::from_secs_f64(bench.settle)),
+        standing,
+    };
+    if o.plan {
+        fielded.notes(&bench);
+        return crate::plan::show(&crate::plan::Asked {
+            o,
+            bench: &bench,
+            cells: &cells,
+            field: &fielded.arms,
+            cores: p.cores.as_deref(),
+            across: &p.across,
+            vars: &p.vars,
+            iterations: p.iterations,
+            order: p.order,
+            settle: p.settle.as_secs_f64(),
+            draws: found.as_ref().map_or(!o.no_trace && cells.iter().any(|c| c.trace.is_some()), |found| found.montauk.is_some()),
+            montauk: found.as_ref().and_then(|found| found.montauk.as_deref()),
+        });
+    }
+    if !user::is_root() {
+        elevate(o);
+    }
+    ran(&p, &fielded, found, &sx)
 }

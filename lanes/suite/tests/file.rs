@@ -298,7 +298,7 @@ fn a_folder_with_a_file_of_its_own_is_a_suite_apart_that_no_other_folder_takes_i
     let apart = Found { root: research.clone(), file: research.join("suite.toml") };
     assert_eq!(found(&research), std::slice::from_ref(&apart));
     assert_eq!(found(&dir), [Found { root: own.clone(), file: own.join("tests/suite.toml") }], "a run over every project leaves it out");
-    let read = file::read(&apart, Path::new("/home/u"));
+    let read = file::suite_at(&apart, Path::new("/home/u"));
     assert_eq!((read.faults.len(), read.project.name.as_str(), &read.project.root), (0, "own-research", &research));
     assert_eq!(read.project.steps[0].needs, [Need::Path(research.join("probes"))], "its paths are its own folder's");
 }
@@ -308,10 +308,10 @@ fn a_projects_file_is_read_from_its_folder() {
     let dir = fixture("read");
     let root = project(&dir, "x", "project = \"y\"\n[[step]]\nname = \"a\"\nrun = [\"{beside}/z\"]\nlimit = \"1s\"");
     let at = Found { file: root.join("tests/suite.toml"), root };
-    let read = file::read(&at, Path::new("/home/u"));
+    let read = file::suite_at(&at, Path::new("/home/u"));
     assert_eq!((read.faults.len(), read.project.name.as_str()), (0, "y"));
     assert_eq!(read.project.steps[0].run, [dir.join("z").to_string_lossy()]);
     fs::write(&at.file, b"project = \"\xff\"").unwrap();
-    let read = file::read(&at, Path::new("/home/u"));
+    let read = file::suite_at(&at, Path::new("/home/u"));
     assert!(read.faults[0].starts_with("it is not valid TOML: "), "{:?}", read.faults);
 }

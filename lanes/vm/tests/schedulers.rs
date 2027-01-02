@@ -11,12 +11,12 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
-use common::{all_said, as_helper, fixture, git, git_in, kept, printed, rig, role, said, stand_in};
+use common::{all_said, as_helper, fixture, git, git_in, kept, load_ticket, printed, rig, role, said, stand_in};
 use prism_core::user::User;
-use prism_core::{guard, journal};
+use prism_core::{guard, journal, sha256};
 use prism_vm::boot::Fault;
+use prism_vm::rig::digest;
 use prism_vm::schedulers::{self, candidates, is_bpf, skeleton_objects};
-use prism_vm::{load_ticket, rig::digest, sha256};
 use serde_json::{Value, json};
 
 /// cargo: It keeps what it was asked and in what environment, and leaves
@@ -446,7 +446,7 @@ fn a_commit_is_written_out_as_its_tree_holds_it_built_by_cargo_and_kept_under_it
         "env_inputs": {"THING_FLAVOR": null, "THING_UNSET": null}, "candidates": 3,
     });
     assert_eq!(identity, want, "{identity:#}");
-    assert_eq!(Value::Object(prism_vm::rig::read_json(&target.join(".vm-matrix.json"))), json!({"toolchain": tools, "inputs": inputs}), "what the target was built with");
+    assert_eq!(Value::Object(prism_vm::rig::read_json(&target.join(".prism.json"))), json!({"toolchain": tools, "inputs": inputs}), "what the target was built with");
     let log = fs::read_to_string(rig.logs.join("cargo-base-line.log")).unwrap();
     assert!(log.contains(&format!("[INFO]   cargo build --release --message-format=json-render-diagnostics --bin thing --locked (cwd {})\n", src.display())), "{log}");
     assert!(log.contains("   Compiling thing v0.1.0"), "{log}");
@@ -618,7 +618,7 @@ fn a_commit_its_repository_lacks_is_fetched_into_a_clone_of_the_rigs_own() {
     let clone = rig.repos().join(format!("lacking-{}", digest(&[("url", &url)])));
     assert_eq!(names_in(&rig.repos()), [clone.file_name().unwrap().to_str().unwrap()]);
     assert_eq!(git(&clone, &["rev-parse", "--is-bare-repository"]), "true");
-    assert_eq!(git(&clone, &["rev-parse", &format!("refs/vm-matrix/{wanted}")]), wanted);
+    assert_eq!(git(&clone, &["rev-parse", &format!("refs/prism/{wanted}")]), wanted);
     assert!(holds(&clone, &wanted) && !holds(&clone, &tip) && !holds(&mine, &wanted), "the user's repository is never fetched into");
     assert_eq!((&identity["repo"], &identity["url"]), (&json!(clone), &json!(url)));
     assert_eq!(identity["provenance"], format!("{url} at {}, .", &wanted[..12]));
@@ -663,7 +663,7 @@ fn a_remote_that_serves_no_commit_by_its_name_gives_it_on_its_branch() {
     let clone = rig.repos().join(format!("origin-{}", digest(&[("url", origin.to_str().unwrap())])));
     assert_eq!(identity["repo"], json!(clone));
     assert!(holds(&clone, &wanted) && holds(&clone, &tip), "it came with its branch");
-    assert_eq!(git(&clone, &["rev-parse", &format!("refs/vm-matrix/{wanted}")]), wanted);
+    assert_eq!(git(&clone, &["rev-parse", &format!("refs/prism/{wanted}")]), wanted);
     assert_eq!(identity["commit"], wanted.as_str());
 }
 
@@ -772,7 +772,7 @@ fn a_worktree_is_built_as_it_stands_and_must_be_left_as_it_was() {
             "cwd": tree, "target": target, "ceiling": null, "locks": "0", "git_dir": null, "flavor": null,
         })]
     );
-    assert!(target.join(".vm-matrix.json").is_file() && target.join("release/thing").is_file());
+    assert!(target.join(".prism.json").is_file() && target.join("release/thing").is_file());
     assert_eq!(git(&tree, &["status", "--porcelain"]), "M src/main.rs\n?? scratch.txt", "the tree is as it was");
 
     // Committed, the same binary is the same key and its record says clean.

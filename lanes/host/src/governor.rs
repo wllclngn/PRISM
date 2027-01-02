@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use prism_core::guard::{self, Cleanup, Replay, Stage, Undo};
 use prism_core::log;
 
-use crate::cpus::ROOT;
+use crate::cpus::CPU_ROOT;
 
 /// The cpufreq governors of the CPUs under a root.
 #[derive(Clone, Debug)]
@@ -15,7 +15,7 @@ pub struct Governors {
 
 impl Governors {
     pub fn system() -> Governors {
-        Governors::at(ROOT)
+        Governors::at(CPU_ROOT)
     }
 
     pub fn at(root: impl Into<PathBuf>) -> Governors {
@@ -50,17 +50,9 @@ impl Governors {
             .unwrap_or_default()
     }
 
-    /// Each CPU's governor now.
-    pub fn current(&self) -> Vec<(u32, String)> {
-        self.files()
-            .into_iter()
-            .filter_map(|(cpu, file)| Some((cpu, fs::read_to_string(file).ok()?.trim().to_string())))
-            .collect()
-    }
-
     /// Set every CPU's governor to `gov`, each one's own put back when the
-    /// change is restored or dropped and on every way out: The journal holds
-    /// each one's own before any is set. None, said in one warning, when the
+    /// change is dropped and on every way out: The journal holds each one's
+    /// own before any is set. None, said in one warning, when the
     /// box has no cpufreq or does not offer `gov`: The governors stay as
     /// they are.
     pub fn set_all(&self, gov: &str) -> io::Result<Option<GovernorChange>> {
@@ -100,7 +92,7 @@ impl Governors {
             Ok((count, undo))
         })?;
         log::info(format!("governor set to {gov} ({cpus} CPUs)"));
-        Ok(Some(GovernorChange { cpus, cleanup: Some(cleanup) }))
+        Ok(Some(GovernorChange { cleanup: Some(cleanup) }))
     }
 }
 
@@ -112,31 +104,16 @@ fn put_back(saved: &[(PathBuf, String)]) {
     }
 }
 
-/// A governor change, put back when it is restored or dropped.
+/// A governor change, put back when it is dropped.
 pub struct GovernorChange {
-    cpus: usize,
     cleanup: Option<Cleanup>,
-}
-
-impl GovernorChange {
-    pub fn cpus(&self) -> usize {
-        self.cpus
-    }
-
-    pub fn restore(mut self) {
-        self.put_back();
-    }
-
-    fn put_back(&mut self) {
-        if let Some(cleanup) = self.cleanup.take() {
-            guard::run(cleanup);
-            log::info("governor restored");
-        }
-    }
 }
 
 impl Drop for GovernorChange {
     fn drop(&mut self) {
-        self.put_back();
+        if let Some(cleanup) = self.cleanup.take() {
+            guard::undo_now(cleanup);
+            log::info("governor restored");
+        }
     }
 }

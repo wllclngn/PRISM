@@ -1,4 +1,4 @@
-vm-matrix report for sched-ext/scx#3966
+PRISM report for sched-ext/scx#3966
 title: scx_pandemonium: BPF verifier error on the bpf-next tree
 url: https://github.com/sched-ext/scx/issues/3966
 source: @DIR@/ticket.toml
@@ -30,7 +30,7 @@ SCHEDULERS
 CELL bpf-next x baseline
   verdict: MATCH
   run: 20261222-010230Z-rep1 (rep 1; batch of 2, 2/2 MATCH)
-  dir: @DIR@/.cache/prism/vm-matrix/tickets/sched-ext-scx-3966/runs/bpf-next__baseline/20261222-010230Z-rep1
+  dir: @DIR@/.cache/prism/vm/tickets/sched-ext-scx-3966/runs/bpf-next__baseline/20261222-010230Z-rep1
   reaped: clean-exit after 41.3 s
   booted: 7.4.0-rc1-gd346f5906967, 2 cpus, btf yes, sched_ext yes, scratch ext4
   kernel commit: d346f59069676eda84b3313cbd2c2ab21045d3ee
@@ -73,14 +73,14 @@ CELL bpf-next x baseline
 
 CELL bpf-next x eevdf
   verdict: NOT RUN
-  no run of the current revision under @DIR@/.cache/prism/vm-matrix/tickets/sched-ext-scx-3966/runs
+  no run of the current revision under @DIR@/.cache/prism/vm/tickets/sched-ext-scx-3966/runs
   stale: 1 run of another revision not counted, newest 20261220-090000Z-rep0: kernel sha 111111111111
   expected: nothing asserted
 
 CELL stock x baseline
   verdict: MISMATCH
   run: 20261222-020300Z-rep1 (rep 1; batch of 2, 1/2 MATCH; 2 earlier runs not counted)
-  dir: @DIR@/.cache/prism/vm-matrix/tickets/sched-ext-scx-3966/runs/stock__baseline/20261222-020300Z-rep1
+  dir: @DIR@/.cache/prism/vm/tickets/sched-ext-scx-3966/runs/stock__baseline/20261222-020300Z-rep1
   reaped: clean-exit after 152.8 s
   booted: 7.3.9-arch1-1, 2 cpus, btf yes, sched_ext yes, scratch ext4
   modules: ext4 loaded, virtio_blk loaded, virtio_pci builtin
@@ -137,7 +137,7 @@ CELL stock x baseline
 CELL stock x eevdf
   verdict: INCOMPLETE
   run: 20261222-030000Z-rep0 (rep 0; batch of 1, 0/1 MATCH)
-  dir: @DIR@/.cache/prism/vm-matrix/tickets/sched-ext-scx-3966/runs/stock__eevdf/20261222-030000Z-rep0
+  dir: @DIR@/.cache/prism/vm/tickets/sched-ext-scx-3966/runs/stock__eevdf/20261222-030000Z-rep0
   reaped: stall after 180.4 s
   incomplete: no @@END, stream ended mid-record
   incomplete: reaped stall

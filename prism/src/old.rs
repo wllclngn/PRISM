@@ -2,7 +2,6 @@
 //! kept of the ones before it.
 
 use std::ffi::OsString;
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
@@ -10,14 +9,11 @@ use std::time::{Duration, UNIX_EPOCH};
 use prism_arms::old::{self, Old, Standing};
 use prism_bench::report::head;
 use prism_core::user::User;
-use prism_core::{guard, log};
+use prism_core::{guard, log, paths};
 
 use crate::json::Json;
-use crate::{print_json, print_out, setup_error, words};
-
-/// Where every project's old tree stands: Memory on a box whose /tmp is
-/// one, and cleared by a boot.
-const ROOT: &str = "/tmp";
+use crate::words::{self, Flag, Forms};
+use crate::{Ends, print_json, print_out, setup_error};
 
 /// How many files an answer names of those a tree no longer holds as copied.
 const NAMED: usize = 5;
@@ -25,7 +21,7 @@ const NAMED: usize = 5;
 /// How much of a digest names a tree in a line.
 const SHORT: usize = 12;
 
-const USAGE: &str = "usage: prism old FORM [OPTIONS] [FOLDER] [-- CMD...]
+const USAGE_HEAD: &str = "usage: prism old FORM [OPTIONS] [FOLDER] [-- CMD...]
 
   a project's folder as it stood before a change, kept to run the change against: FOLDER, this
   one unless given, copied as git sees it, uncommitted work included, to /tmp/PROJECT-old,
@@ -43,24 +39,13 @@ forms:
   drop TREE [FOLDER]          remove the build kept under the digest TREE, or under the one
                               digest that starts with it
 
-options:
-      --replace               make: remove the old tree that stands, one PRISM made and seen
-                              to hold every file as it was copied, and make this one in its
-                              place
-      --keep PATH             make --replace: a program the old tree built, by its path in the
-                              tree, kept past it in ~/.cache/prism/old/PROJECT under the
-                              tree's digest; repeatable
-      --with PATH             make: a file git ignores that the tree needs, such as a lock
-                              file, by its path in the folder; repeatable
-      --commit NAME           make: the folder as the commit NAME holds it, a tag, a branch
-                              or a hash, in the place of the folder as it stands: git writes
-                              its files out and reads them back, the repository left as it is
-      --json                  show: one JSON document on stdout
-  -h, --help                  this text
+options:";
 
+const USAGE_TAIL: &str = "
 exit status: 0 when the form held, 2 for a usage or setup error, and under make with a CMD
 what prism arm ends with for it.";
 
+#[derive(Default)]
 struct Opts {
     form: String,
     folder: PathBuf,
@@ -75,9 +60,34 @@ struct Opts {
     build: Vec<OsString>,
 }
 
+const MAKE: Forms = &["make"];
+
+/// Every option, in the usage text's order, with the forms that take it:
+/// None for one every form takes.
+const FLAGS: &[Flag<Opts, Forms>] = &[
+    Flag::alone(&["--replace"], MAKE, |o| o.replace = true, "      --replace               make: remove the old tree that stands, one PRISM made and seen
+                              to hold every file as it was copied, and make this one in its
+                              place"),
+    Flag::valued(&["--keep"], MAKE, |o, v| words::add(&mut o.keep, v), "      --keep PATH             make --replace: a program the old tree built, by its path in the
+                              tree, kept past it in ~/.cache/prism/old/PROJECT under the
+                              tree's digest; repeatable"),
+    Flag::valued(&["--with"], MAKE, |o, v| words::add(&mut o.with, v), "      --with PATH             make: a file git ignores that the tree needs, such as a lock
+                              file, by its path in the folder; repeatable"),
+    Flag::valued(&["--commit"], MAKE, |o, v| words::set(&mut o.commit, v), "      --commit NAME           make: the folder as the commit NAME holds it, a tag, a branch
+                              or a hash, in the place of the folder as it stands: git writes
+                              its files out and reads them back, the repository left as it is"),
+    Flag::alone(&["--json"], &["show"], |o| o.json = true, "      --json                  show: one JSON document on stdout"),
+    Flag::help(&["-h", "--help"], &[], "  -h, --help                  this text"),
+];
+
+fn usage() -> String {
+    format!("{USAGE_HEAD}\n{}\n{USAGE_TAIL}", words::lines(FLAGS))
+}
+
 fn parse(args: &[OsString]) -> Result<Option<Opts>, String> {
-    let mut o = Opts { form: String::new(), folder: PathBuf::from("."), tree: None, replace: false, keep: Vec::new(), with: Vec::new(), commit: None, json: false, build: Vec::new() };
-    let mut given: Vec<String> = Vec::new();
+    let mut o = Opts { folder: PathBuf::from("."), ..Opts::default() };
+    let mut given = Vec::new();
+    let mut named: Vec<String> = Vec::new();
     let mut rest = args.iter();
     let mut built = false;
     while let Some(arg) = rest.next() {
@@ -89,38 +99,32 @@ fn parse(args: &[OsString]) -> Result<Option<Opts>, String> {
         let Some(text) = arg.to_str() else {
             return Err(format!("{} is not UTF-8", arg.to_string_lossy()));
         };
-        let (flag, written) = words::option(text);
-        let mut value = |name: &str| words::value(name, written, &mut rest);
-        match flag {
-            "-h" | "--help" => return Ok(None),
-            "--replace" => o.replace = true,
-            "--keep" => o.keep.push(value("--keep")?),
-            "--with" => o.with.push(value("--with")?),
-            "--commit" => o.commit = Some(value("--commit")?),
-            "--json" => o.json = true,
-            f if f.starts_with('-') => return Err(format!("unknown option {f}")),
-            form if o.form.is_empty() => o.form = form.to_string(),
-            word => given.push(word.to_string()),
+        match words::read(FLAGS, text, &mut rest, &mut o)? {
+            Some(flag) if flag.helps() => return Ok(None),
+            Some(flag) => given.push(flag),
+            None if text.starts_with('-') => return Err(format!("unknown option {}", words::option(text).0)),
+            None if o.form.is_empty() => o.form = text.to_string(),
+            None => named.push(text.to_string()),
         }
     }
-    let mut given = given.into_iter();
+    let mut named = named.into_iter();
     match o.form.as_str() {
         "make" | "show" => {}
-        "drop" => o.tree = Some(given.next().ok_or("drop takes the digest of the kept build it removes")?),
+        "drop" => o.tree = Some(named.next().ok_or("drop takes the digest of the kept build it removes")?),
         "" => return Err("no form given: make, show or drop".into()),
         other => return Err(format!("no form {other}: make, show or drop")),
     }
-    if let Some(folder) = given.next() {
+    if let Some(folder) = named.next() {
         o.folder = PathBuf::from(folder);
     }
-    if let Some(extra) = given.next() {
+    if let Some(extra) = named.next() {
         return Err(format!("unexpected argument {extra}"));
     }
-    let made = o.form == "make";
-    for (flag, set) in [("--replace", o.replace), ("--keep", !o.keep.is_empty()), ("--with", !o.with.is_empty()), ("--commit", o.commit.is_some()), ("a command after --", built)] {
-        if set && !made {
-            return Err(format!("{flag} goes with make, not {}", o.form));
-        }
+    if let Some(refusal) = given.iter().find_map(|flag| flag.refused(&o.form)) {
+        return Err(refusal);
+    }
+    if built && o.form != "make" {
+        return Err(format!("a command after -- goes with make, not {}", o.form));
     }
     if built && o.build.is_empty() {
         return Err("-- takes the command that builds the tree".into());
@@ -128,43 +132,19 @@ fn parse(args: &[OsString]) -> Result<Option<Opts>, String> {
     if !o.keep.is_empty() && !o.replace {
         return Err("--keep goes with --replace: It keeps what the tree it removes built".into());
     }
-    if o.json && o.form != "show" {
-        return Err(format!("--json goes with show, not {}", o.form));
-    }
     Ok(Some(o))
 }
 
-pub fn run(args: &[OsString]) -> i32 {
-    let o = match parse(args) {
-        Ok(Some(o)) => o,
-        Ok(None) => {
-            println!("{USAGE}");
-            return 0;
-        }
-        Err(e) => {
-            let _ = writeln!(io::stderr(), "prism old: {e}\n\n{USAGE}");
-            return 2;
-        }
-    };
-    // stdout carries the answer alone.
-    log::to_stderr();
-    let _guard = guard::install();
-    if let Err(e) = guard::stop_with_parent() {
-        log::warn(format!("PRISM will not stop with its launcher: {e}"));
-    }
-    let me = match User::invoking() {
-        Ok(me) => me,
-        Err(e) => return setup_error(format!("the invoking user: {e}")),
-    };
-    let project = match old::project(&o.folder) {
-        Ok(project) => project,
-        Err(e) => return setup_error(e),
-    };
-    let at = old::place(Path::new(ROOT), &project);
-    let kept = old::kept_at(&me.home, &project);
+pub fn run(args: &[OsString]) -> Ends {
+    let o = words::asked("prism old", &usage(), parse(args))?;
+    let _guard = crate::open(true, None, None);
+    let me = crate::invoking()?;
+    let project = old::project(&o.folder).map_err(setup_error)?;
+    let at = old::place(Path::new(paths::OLD_TREES), &project);
+    let kept = old::kept_under(&me.home, &project);
     match o.form.as_str() {
         "make" => make(&o, &at, &kept, &me),
-        "show" => show(&o, &project, &at, &kept, &me),
+        "show" => Ok(show(&o, &project, &at, &kept, &me)),
         _ => drop_kept(o.tree.as_deref().unwrap_or_default(), &kept),
     }
 }
@@ -204,31 +184,22 @@ fn replaced(o: &Opts, standing: Old, kept: &Path, me: &User) -> Result<(), Strin
     standing.remove()
 }
 
-fn make(o: &Opts, at: &Path, kept: &Path, me: &User) -> i32 {
+fn make(o: &Opts, at: &Path, kept: &Path, me: &User) -> Ends {
     // What the new tree is refused for is asked while the one that stands
     // still does.
-    if let Err(e) = old::asks(&o.folder, o.commit.as_deref(), &o.with, me) {
-        return setup_error(e);
-    }
+    old::asks(&o.folder, o.commit.as_deref(), &o.with, me).map_err(setup_error)?;
     // Without --replace the copy itself refuses whatever stands.
     match old::standing(at, me) {
-        Standing::Tree(standing) if o.replace => {
-            if let Err(e) = replaced(o, standing, kept, me) {
-                return setup_error(e);
-            }
-        }
-        Standing::Other(why) if o.replace => return setup_error(old::not_made(at, why.as_deref())),
-        Standing::Nothing if !o.keep.is_empty() => return setup_error(format!("--keep: no old tree stands at {} to keep a build of", at.display())),
+        Standing::Tree(standing) if o.replace => replaced(o, standing, kept, me).map_err(setup_error)?,
+        Standing::Other(why) if o.replace => return Err(setup_error(old::not_made(at, why.as_deref()))),
+        Standing::Nothing if !o.keep.is_empty() => return Err(setup_error(format!("--keep: no old tree stands at {} to keep a build of", at.display()))),
         _ => {}
     }
     let copied = match &o.commit {
         Some(named) => old::make_of(&o.folder, named, at, &o.with, me),
         None => old::make(&o.folder, at, &o.with, me),
     };
-    let (made, folders) = match copied {
-        Ok(made) => made,
-        Err(e) => return setup_error(e),
-    };
+    let (made, folders) = copied.map_err(setup_error)?;
     if !folders.is_empty() {
         log::warn(format!("not copied, each a folder with a repository of its own: {}", some_of(&folders)));
     }
@@ -238,14 +209,11 @@ fn make(o: &Opts, at: &Path, kept: &Path, me: &User) -> i32 {
         log::info(format!("COMMIT: {}, and nothing the folder holds since", made.made.commit));
     }
     if o.build.is_empty() {
-        return 0;
+        return Ok(0);
     }
-    let exe = match std::env::current_exe() {
-        Ok(exe) => exe,
-        Err(e) => return setup_error(format!("PRISM cannot name its own binary: {e}")),
-    };
+    let exe = std::env::current_exe().map_err(|e| setup_error(format!("PRISM cannot name its own binary: {e}")))?;
     let err = guard::exec(Command::new(exe).args(["arm", "--job", "build"]).args(&o.build).current_dir(at));
-    setup_error(format!("the build did not start: {err}"))
+    Err(setup_error(format!("the build did not start: {err}")))
 }
 
 /// What a tree stood on, in a word.
@@ -323,23 +291,19 @@ fn show(o: &Opts, project: &str, at: &Path, kept: &Path, me: &User) -> i32 {
     0
 }
 
-fn drop_kept(tree: &str, kept: &Path) -> i32 {
+fn drop_kept(tree: &str, kept: &Path) -> Ends {
     let mut found: Vec<Old> = old::kept(kept).into_iter().filter(|build| !tree.is_empty() && build.made.tree.starts_with(tree)).collect();
     if found.len() > 1 {
         let digests: Vec<&str> = found.iter().map(|build| short(&build.made.tree)).collect();
-        return setup_error(format!("{tree} starts {} digests: {}", found.len(), digests.join(", ")));
+        return Err(setup_error(format!("{tree} starts {} digests: {}", found.len(), digests.join(", "))));
     }
     let Some(one) = found.pop() else {
-        return setup_error(format!("no build is kept under a digest that starts with {tree} in {}", kept.display()));
+        return Err(setup_error(format!("no build is kept under a digest that starts with {tree} in {}", kept.display())));
     };
     let said = format!("dropped the build kept of tree {}", short(&one.made.tree));
-    match one.remove() {
-        Ok(()) => {
-            // The folder a project's builds stand in goes with its last.
-            let _ = std::fs::remove_dir(kept);
-            log::info(said);
-            0
-        }
-        Err(e) => setup_error(e),
-    }
+    one.remove().map_err(setup_error)?;
+    // The folder a project's builds stand in goes with its last.
+    let _ = std::fs::remove_dir(kept);
+    log::info(said);
+    Ok(0)
 }

@@ -61,6 +61,16 @@ pub fn runs(pid: u32) -> bool {
     stat_of(pid).is_some_and(|(_, fields)| fields.first().is_some_and(|state| state != "Z" && state != "X"))
 }
 
+/// Whether a process of group `pgid` still runs: A zombie does not.
+pub fn group_runs(pgid: u32) -> bool {
+    let group = pgid.to_string();
+    let Ok(entries) = fs::read_dir("/proc") else { return false };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .any(|pid| runs(pid) && stat_of(pid).is_some_and(|(_, fields)| fields.get(2) == Some(&group)))
+}
+
 /// Whether `pid` ends within five seconds, if it has not.
 pub fn gone(pid: u32) -> bool {
     wait_for(Duration::from_secs(5), Duration::from_millis(20), || !runs(pid))
@@ -161,15 +171,20 @@ pub fn signal(pid: u32, name: &str) {
     assert!(sent.success(), "{name} reaches process {pid}");
 }
 
+/// The words that run a test binary's `helper` test and no other.
+pub const HELPER: [&str; 5] = ["--exact", "helper", "--nocapture", "--test-threads=1", "--quiet"];
+
+/// `cmd` with nothing in its environment of a PRISM above it: A suite runs
+/// under one, and what a case starts is no child of it.
+pub fn on_its_own(cmd: &mut Command) -> &mut Command {
+    cmd.env_remove("PRISM_CHILD").env_remove("PRISM_FLOOR").env_remove("PRISM_LOG")
+}
+
 /// This test binary run again as one helper role: Only the test named
 /// `helper` runs, and it acts out ROLE.
 pub fn as_helper(role: &str) -> Command {
     let mut cmd = Command::new(std::env::current_exe().expect("the test binary"));
-    cmd.args(["--exact", "helper", "--nocapture", "--test-threads=1", "--quiet"])
-        .env("PRISM_TEST_ROLE", role)
-        .env_remove("PRISM_CHILD")
-        .env_remove("PRISM_FLOOR")
-        .env_remove("PRISM_LOG");
+    on_its_own(cmd.args(HELPER).env("PRISM_TEST_ROLE", role));
     cmd
 }
 

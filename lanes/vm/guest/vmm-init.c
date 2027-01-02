@@ -1,8 +1,9 @@
-// vmm-init.c -- PID 1 of every vm-matrix guest.
+// vmm-init: PID 1 of every guest a ticket boots.
 //
 // Static: the guest has no shell and no loader beyond the libraries bundled for
 // veristat, montauk and the scheduler. One fixed sequence per boot,
-// parameterised by the vmm.* kernel cmdline keys and /etc/vmm/sched.conf:
+// parameterised by the vmm.* kernel cmdline keys, /etc/vmm/sched.conf and
+// /etc/vmm/montauk.conf:
 // verify the scheduler's BPF objects, attach it, drive the load phases under
 // it, detach it, ship every result to the host and power off.
 //
@@ -69,7 +70,11 @@
 #define MODULES_ORDER "/etc/vmm/modules.order"
 #define MODULES_DIR   "/lib/modules/vmm"
 #define VERISTAT      "/bin/veristat"
-#define MONTAUK       "/bin/montauk"
+// montauk as the image gives it, one key and its value a line: each `word` a
+// word of its command line, the program first, each `streamed` a word it takes
+// only where its capture has a port to leave by, and `attached` what it logs
+// once its BPF programs are loaded and attached.
+#define MONTAUK_CONF  "/etc/vmm/montauk.conf"
 #define SCRATCH       "/scratch"
 #define WORK          "/tmp/vmm"
 #define PROM_DIR      "/tmp/montauk-prom"
@@ -139,8 +144,6 @@
 #define SCHED_EXT     7
 #endif
 
-// montauk logs this once its BPF programs are loaded and attached.
-#define MONTAUK_ATTACHED    "eBPF trace attached"
 
 #define MAX_ARGS    64
 #define MAX_OBJS    32
@@ -1374,6 +1377,32 @@ static void phase_attach(void) {
     sched_finish();
 }
 
+// montauk's command line out of `conf`, the image's words for it, cut in
+// place into `argv`: {pattern}, {log} and {capture} each stand for what this
+// process knows, and a `streamed` word is taken only where the capture
+// `streams`. `attached` is left at what montauk logs once its trace has
+// attached. How many words, 0 where there is none or more than `max` holds.
+static int montauk_conf(char *conf, char *pat, char *cap, int streams, char **argv, int max, char **attached) {
+    int n = 0;
+    char *save = NULL;
+    for (char *ln = strtok_r(conf, "\n", &save); ln; ln = strtok_r(NULL, "\n", &save)) {
+        char *eq = strchr(ln, '=');
+        if (!eq)
+            continue;
+        *eq = '\0';
+        char *v = eq + 1;
+        if (!strcmp(ln, "attached"))
+            *attached = v;
+        else if (!strcmp(ln, "word") || (streams && !strcmp(ln, "streamed"))) {
+            if (n + 1 >= max)
+                return 0;
+            argv[n++] = !strcmp(v, "{pattern}") ? pat : !strcmp(v, "{log}") ? PROM_DIR : !strcmp(v, "{capture}") ? cap : v;
+        }
+    }
+    argv[n] = NULL;
+    return n;
+}
+
 static void montauk_start(void) {
     if (g_montauk_tried)
         return;
@@ -1393,16 +1422,13 @@ static void montauk_start(void) {
     char cap[300] = "";
     int streams = virtio_port(CAPTURE_PORT, cap, sizeof(cap));
     kv("montauk.capture", "%s", streams ? CAPTURE_PORT : "none");
-    // A 1 MiB ring drops most of a --sched-detail stream on a busy guest; the
-    // .prom recording is what montauk's cross-run comparison reads.
-    char *argv[] = {MONTAUK, "--headless", "--trace", pat, "--sched-detail",
-                    "--trace-ring-bytes", "64M",
-                    "--log", PROM_DIR, "--log-interval-ms", "1000",
-                    streams ? "--stream-out" : NULL, cap, NULL};
-    int e;
-    g_montauk = spawn(argv, lfd, lfd, &e);
+    char *conf = slurp(MONTAUK_CONF, 65536, NULL);
+    char *argv[MAX_ARGS], *attached = NULL;
+    int e = ENOENT;
+    g_montauk = conf && montauk_conf(conf, pat, cap, streams, argv, MAX_ARGS, &attached) ? spawn(argv, lfd, lfd, &e) : NULL;
     close(lfd);
     if (!g_montauk) {
+        free(conf);
         kv("montauk.exit", "exec:%d", e);
         say("montauk: exec failed: %s", strerror(e));
         return;
@@ -1416,11 +1442,12 @@ static void montauk_start(void) {
         if (g_montauk->done)
             break;
         char *text = slurp(WORK "/montauk.log", MIB, NULL);
-        ready = text && strstr(text, MONTAUK_ATTACHED);
+        ready = text && attached && strstr(text, attached);
         free(text);
         if (!ready)
             sleep_ms(POLL_MS);
     }
+    free(conf);
     if (g_montauk->done) {
         char s[32];
         status_str(g_montauk, s, sizeof(s));
@@ -2376,7 +2403,7 @@ int main(void) {
     setrlimit(RLIMIT_MEMLOCK, &unlimited);
 
     parse_cmdline();
-    say("vm-matrix guest init, cell %s, duration %ld s", g_cell, g_duration);
+    say("PRISM guest init, cell %s, duration %ld s", g_cell, g_duration);
     open_results();
     g_kmsg = open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     kv("cell", "%s", g_cell);

@@ -49,10 +49,10 @@ pub fn read(dir: &Path, m: &Manifest, montauk: &Path, me: &User) -> Result<Strin
     for warning in &pooled.warnings {
         log::warn(format!("{}: {warning}", m.bench));
     }
-    keep("pooled.json", format!("{}\n", crate::compare::document(&pooled).render()).as_bytes())?;
+    keep("pooled.json", format!("{}\n", pc::compare::document(&pooled)).as_bytes())?;
     lines.push(String::new());
     lines.push(format!("POOLED  (the pass's {} proms and no others)", paths.len()));
-    lines.push(pc::compare::text(&pooled));
+    lines.push(pc::compare::comparison_text(&pooled));
     let runs = pc::compare::by_run(&rows, &ask)?;
     let mut reads = Vec::new();
     for r in &m.rounds {

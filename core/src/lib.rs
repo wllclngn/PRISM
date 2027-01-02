@@ -13,9 +13,13 @@ pub mod child;
 pub mod graph;
 pub mod guard;
 pub mod journal;
+pub mod kmsg;
 pub mod line;
 pub mod log;
+pub mod montauk;
+pub mod paths;
 pub mod sha256;
+pub mod table;
 pub mod tools;
 pub mod user;
 

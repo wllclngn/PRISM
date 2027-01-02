@@ -9,12 +9,12 @@ mod common;
 use std::fs;
 use std::path::PathBuf;
 
-use common::{all_said, as_helper, fixture, kept, printed, rig, role, rooms, said, stand_in};
+use common::{all_said, as_helper, fixture, kept, load_ticket, printed, rig, role, rooms, said, stand_in};
 use prism_core::user::User;
 use prism_core::{guard, journal};
 use prism_vm::boot::Fault;
 use prism_vm::kernels::{self, FRAGMENT, REQUIRED, bzimage_release, config_check, options};
-use prism_vm::{Kernel, load_ticket};
+use prism_vm::Kernel;
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 const URL: &str = "https://git.example.org/linux.git";
@@ -250,7 +250,7 @@ fn a_git_kernel_is_fetched_at_its_commit_built_on_the_host_and_kept_under_its_ke
     assert_eq!(identity["key"], kernels::key(&k));
     assert_eq!(identity["config_extra"], serde_json::json!(["CONFIG_EXT4_FS=y", "CONFIG_SCHED_DEBUG=y"]));
     assert_eq!(identity["env"], serde_json::json!(["KBUILD_BUILD_USER=prism"]));
-    assert_eq!(identity["bzimage_sha256"], prism_vm::sha256::hex(b"the stand-in's kernel\n"));
+    assert_eq!(identity["bzimage_sha256"], prism_core::sha256::hex(b"the stand-in's kernel\n"));
 
     // The build's own log holds what its steps printed, and its objects
     // and worktree are gone with it kept.
@@ -456,7 +456,7 @@ fn an_image_kernel_is_read_as_it_stands_and_names_its_own_release() {
     let built = kernels::cached(&k, &rig).unwrap().expect("an image is there as it stands");
     assert_eq!((built.image.as_path(), built.release.as_str(), built.config.as_deref()), (path.as_path(), "7.1.3-2-cachyos", None), "no config where its modules carry none");
     assert_eq!(built.modules.as_deref(), Some(dir.join("modules").as_path()));
-    assert_eq!(built.identity["image_sha256"], prism_vm::sha256::hex(&image));
+    assert_eq!(built.identity["image_sha256"], prism_core::sha256::hex(&image));
     assert_eq!((&built.identity["kind"], &built.identity["release"]), (&serde_json::json!("image"), &serde_json::json!("7.1.3-2-cachyos")));
     fs::write(dir.join("modules/build/.config"), "CONFIG_EXT4_FS=m\n").unwrap();
     let k = Kernel { modules: dir.join("modules").display().to_string(), ..k };

@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use prism_bench::{Bench, Context};
-pub use shared::{fixture, gone};
+pub use shared::{as_helper, fixture, gone, program, role};
 
 pub fn bench(text: &str) -> Bench {
     prism_bench::parse(text).unwrap_or_else(|e| panic!("{e}\n{text}"))

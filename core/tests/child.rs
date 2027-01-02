@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{Ends, SEEN, as_helper, fixture, program, role, seen_after, stat_of, through};
+use common::{Ends, HELPER, SEEN, as_helper, fixture, on_its_own, program, role, seen_after, stat_of, through};
 use prism_core::changes::Changes;
 use prism_core::child::{self, NotReady, Output, Spawn};
 use prism_core::user::User;
@@ -85,7 +85,7 @@ fn helper() {
         }
         "replaced" => {
             fs::remove_file(std::env::current_exe().unwrap()).unwrap();
-            let again = Spawn::new([child::OWN, "--exact", "helper", "--nocapture", "--test-threads=1", "--quiet"]).env("PRISM_TEST_ROLE", "again");
+            let again = Spawn::new([child::OWN].into_iter().chain(HELPER)).env("PRISM_TEST_ROLE", "again");
             println!("STARTED {}", printed(again).lines().filter(|line| line.starts_with("AGAIN")).count());
         }
         "again" => println!("AGAIN"),
@@ -126,13 +126,8 @@ fn a_prism_whose_file_was_replaced_as_it_ran_starts_itself_again() {
 fn a_child_given_the_terminal_holds_it_while_it_runs_and_prism_takes_it_back() {
     // script(1) runs the helper on a terminal of its own, in its foreground.
     let exe = std::env::current_exe().unwrap();
-    let line = format!("'{}' --exact helper --nocapture --test-threads=1 --quiet", exe.display());
-    let out = Command::new("script")
-        .args(["-qec", &line, "/dev/null"])
-        .env("PRISM_TEST_ROLE", "terminal")
-        .env_remove("PRISM_CHILD")
-        .env_remove("PRISM_FLOOR")
-        .env_remove("PRISM_LOG")
+    let line = format!("'{}' {}", exe.display(), HELPER.join(" "));
+    let out = on_its_own(Command::new("script").args(["-qec", &line, "/dev/null"]).env("PRISM_TEST_ROLE", "terminal"))
         .stdin(Stdio::null())
         .output()
         .expect("util-linux's script runs");
@@ -158,7 +153,7 @@ fn a_stop_ends_the_group_on_its_first_signal() {
     assert_eq!(ended.signal, Some(SIGTERM));
     assert_eq!(ended.sent, Some(SIGTERM));
     assert!(!ended.killed());
-    assert!(!child::group_alive(pid));
+    assert!(!common::group_runs(pid));
 }
 
 #[test]
@@ -185,7 +180,7 @@ fn a_child_that_ignores_its_stop_signal_is_killed_past_the_bound() {
     assert!(ended.killed(), "{ended}");
     assert_eq!(ended.signal, Some(SIGKILL));
     assert!(start.elapsed() >= Duration::from_millis(300));
-    assert!(!child::group_alive(pid));
+    assert!(!common::group_runs(pid));
 }
 
 #[test]
@@ -223,7 +218,7 @@ fn a_stop_reaches_everything_the_child_started() {
     let pid = c.pid();
     assert!(common::wait_for(Duration::from_secs(5), Duration::from_millis(5), || c.members().len() == 3), "the shell and its two sleeps run");
     c.stop();
-    assert!(!child::group_alive(pid), "no process of the group is left");
+    assert!(!common::group_runs(pid), "no process of the group is left");
 }
 
 #[test]
@@ -233,7 +228,7 @@ fn a_wait_ends_what_the_child_left_in_its_group() {
     let ended = c.wait().unwrap();
     assert_eq!(ended.code, Some(0));
     assert_eq!(ended.sent, None);
-    assert!(common::wait_for(Duration::from_secs(5), Duration::from_millis(20), || !child::group_alive(pid)), "the sleep it left is ended");
+    assert!(common::wait_for(Duration::from_secs(5), Duration::from_millis(20), || !common::group_runs(pid)), "the sleep it left is ended");
 }
 
 #[test]
@@ -242,7 +237,7 @@ fn dropping_a_child_stops_it() {
         let c = Spawn::new(["sleep", "30"]).start().unwrap();
         c.pid()
     };
-    assert!(!child::group_alive(pid));
+    assert!(!common::group_runs(pid));
 }
 
 #[test]
@@ -359,7 +354,7 @@ fn a_detached_child_runs_on() {
     let pid = c.detach();
     let _ends = Ends::with(pid);
     std::thread::sleep(Duration::from_millis(100));
-    assert!(child::group_alive(pid));
+    assert!(common::group_runs(pid));
     let end = child::end_group(pid, SIGTERM, Duration::from_secs(2));
     assert_eq!(end.sent, Some(SIGTERM));
     assert!(end.gone);
@@ -674,8 +669,7 @@ fn no_group_but_a_childs_is_ever_signalled() {
     let own = stat_of(std::process::id()).expect("this process").1[2].parse().expect("its group");
     for pgid in [0, 1, own] {
         let end = child::end_group(pgid, SIGTERM, Duration::from_millis(100));
-        assert_eq!(end.sent, None, "group {pgid}");
-        assert!(!child::group_alive(pgid));
+        assert_eq!((end.sent, end.gone), (None, true), "group {pgid}");
     }
 }
 

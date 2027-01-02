@@ -30,9 +30,9 @@ fn a_word_finds_its_map_by_as_much_of_its_name_as_the_kernel_keeps() {
     // The kernel keeps 15 characters: knobs_of_the_scheduler stands there
     // as knobs_of_the_sc.
     let maps = [map("knobs_of_the_sc", PERCPU_ARRAY, 16, knobs), map("domain_of", ARRAY, 4, number)];
-    assert_eq!(maps::found("knobs_of_the_scheduler.batch_ns", &maps, &btf), Ok((0, Field { offset: 8, size: 8, signed: false })));
-    assert_eq!(maps::found("knobs_of_the_sc.slice_ns", &maps, &btf), Ok((0, Field { offset: 0, size: 8, signed: false })));
-    assert_eq!(maps::found("domain_of", &maps, &btf), Ok((1, Field { offset: 0, size: 4, signed: false })), "a value that is one number, with no field named");
+    assert_eq!(maps::field_named("knobs_of_the_scheduler.batch_ns", &maps, &btf), Ok((0, Field { offset: 8, size: 8, signed: false })));
+    assert_eq!(maps::field_named("knobs_of_the_sc.slice_ns", &maps, &btf), Ok((0, Field { offset: 0, size: 8, signed: false })));
+    assert_eq!(maps::field_named("domain_of", &maps, &btf), Ok((1, Field { offset: 0, size: 4, signed: false })), "a value that is one number, with no field named");
 }
 
 #[test]
@@ -46,7 +46,7 @@ fn a_word_that_names_nothing_to_read_is_refused_in_words() {
         map("a_very_long_nam", ARRAY, 4, number),
         map("a_very_long_nam", ARRAY, 4, number),
     ];
-    let refused = |word: &str| maps::found(word, &maps, &btf).unwrap_err();
+    let refused = |word: &str| maps::field_named(word, &maps, &btf).unwrap_err();
     assert_eq!(refused("nothing.x"), "the loaded scheduler has no map nothing: it has a_very_long_nam, knobs_of_the_sc, short, tasks, untyped");
     assert_eq!(
         refused("a_very_long_namesake"),
@@ -56,7 +56,7 @@ fn a_word_that_names_nothing_to_read_is_refused_in_words() {
     assert_eq!(refused("untyped"), "untyped carries no type for its value");
     assert_eq!(refused("short.batch_ns"), "short.batch_ns lies past the 8 bytes of short's value");
     assert_eq!(refused("knobs_of_the_scheduler.nope"), "knobs_of_the_scheduler has no field 'nope': it has slice_ns, batch_ns");
-    assert_eq!(maps::found("m", &[], &btf).unwrap_err(), "the loaded scheduler holds no map that carries its types");
+    assert_eq!(maps::field_named("m", &[], &btf).unwrap_err(), "the loaded scheduler holds no map that carries its types");
 }
 
 #[test]

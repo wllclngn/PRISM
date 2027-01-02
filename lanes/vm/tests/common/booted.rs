@@ -1,11 +1,11 @@
-//! What an image's guest is booted with in a test: QEMU, ssh, qemu-img and
-//! curl as small programs of the case's own, and stat where PRISM asks a
-//! folder's room.
+//! What an image's guest is booted with in a test: QEMU, ssh and curl as
+//! small programs of the case's own, beside the qemu-img and the stat every
+//! case of the lane stands in.
 
 use std::fs;
 use std::path::PathBuf;
 
-use super::{fixture, stand_in};
+use super::{QEMU_IMG, STAT, fixture, stand_in};
 
 /// What stands in for QEMU: It keeps its words, reads cloud-init's seed
 /// where it is given one, says the guest is up on the descriptor it was
@@ -130,18 +130,6 @@ elif command.startswith(("cd ", "env ", "sudo env ")):
     sys.exit(int(said("exit", "0")))
 "#;
 
-pub const QEMU_IMG: &str = r#"#!/usr/bin/python3 -I
-import os, sys
-state = "@STATE@"
-argv = sys.argv[1:]
-with open(os.path.join(state, "qemu-img.log"), "a") as f:
-    f.write(" ".join(argv) + "\n")
-if argv[0] == "create":
-    made = argv[-1] if argv[-1].endswith(".qcow2") else argv[-2]
-    with open(made, "w") as f:
-        f.write("a stand-in's disk\n")
-"#;
-
 /// What stands in for curl: The mirror is two files of the test's own.
 pub const CURL: &str = r#"#!/usr/bin/python3 -I
 import hashlib, os, sys
@@ -164,23 +152,6 @@ if url.endswith(".SHA256"):
 else:
     with open(out, "wb") as f:
         f.write(image)
-"#;
-
-/// What stands in for stat where PRISM asks how much room a folder has: The
-/// GiB the case's state names, or more than any guest asks. Every other
-/// question goes to the box's own stat.
-pub const STAT: &str = r#"#!/usr/bin/python3 -I
-import os, sys
-state = "@STATE@"
-argv = sys.argv[1:]
-if argv[:1] != ["-f"]:
-    os.execv("/usr/bin/stat", ["stat"] + argv)
-try:
-    with open(os.path.join(state, "free-gib")) as f:
-        gib = float(f.read())
-except OSError:
-    gib = 1024.0
-print(int(gib * (1 << 30)) // 4096, 4096)
 "#;
 
 pub const IMAGE: &[u8] = b"the published image, as the stand-in mirror sends it\n";

@@ -7,12 +7,13 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use common::fixture;
+use common::{fixture, load_ticket};
+use prism_core::sha256;
 use prism_core::user::User;
 use prism_vm::cells;
-use prism_vm::report::{self, Across, Check, Eval, INCOMPLETE, MATCH, MISMATCH, NOT_RUN, Recorded};
+use prism_vm::report::{self, Across, Captured, Check, Eval, Found, INCOMPLETE, MATCH, MISMATCH, NOT_RUN, Offender, Recorded};
 use prism_vm::rig::Rig;
-use prism_vm::{Overrides, PHASES, Ticket, load_ticket, overlaid, sha256};
+use prism_vm::{Overrides, PHASES, Ticket, overlaid};
 use serde_json::{Value, json};
 
 const SHA: &str = "d346f59069676eda84b3313cbd2c2ab21045d3ee";
@@ -100,7 +101,7 @@ fn case(name: &str, ticket: &str) -> Case {
 /// under this directory as a home would be.
 fn held(dir: PathBuf, ticket: &str) -> Case {
     fs::write(dir.join("ticket.toml"), ticket).unwrap();
-    let rig = Rig { cache: dir.join(".cache/prism/vm-matrix"), build: dir.join("build"), logs: dir.join("logs"), programs: Vec::new() };
+    let rig = Rig { cache: dir.join(".cache/prism/vm"), build: dir.join("build"), logs: dir.join("logs"), programs: Vec::new() };
     let t = load_ticket(&dir.join("ticket.toml"), &dir).expect("the ticket holds");
     Case { dir, rig, t }
 }
@@ -132,8 +133,8 @@ fn stream(kv: &[(&str, &str)], files: &[(&str, &str, &str)], end: bool) -> Vec<u
     out
 }
 
-/// The spec.toml beside a run, which names the phases it ran.
-fn spec(phases: &[&str]) -> String {
+/// The ticket.toml beside a run, which names the phases it ran.
+fn kept(phases: &[&str]) -> String {
     format!("[run]\nphases = [{}]\n", phases.iter().map(|phase| format!("\"{phase}\"")).collect::<Vec<_>>().join(", "))
 }
 
@@ -166,8 +167,26 @@ fn cell(kernel: &Value, scheduler: &Value, rep: i64, reason: &str, seconds: f64)
     json!({"ticket": "sched-ext/scx#3966", "kernel": kernel["label"], "scheduler": scheduler["label"], "rep": rep, "reason": reason, "seconds": seconds, "kernel_identity": kernel, "scheduler_identity": scheduler})
 }
 
+/// A stand-in for whoever reads montauk's envelope for the lane: The
+/// document a case left at `at`, in the plain values a report takes.
+fn envelope(at: &Path) -> Option<Captured> {
+    let doc: Value = serde_json::from_slice(&fs::read(at).ok()?).ok()?;
+    let text = |held: &Value, key: &str| held.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+    let listed = |held: &Value, key: &str| held.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+    let header = |key: &str| doc.get("trace").and_then(|trace| trace.get(key)).cloned();
+    let count = |key: &str| header(key).and_then(|n| n.as_u64()).unwrap_or(0);
+    let offender = |o: &Value| Offender { sev: o.get("sev").and_then(Value::as_i64).unwrap_or(0), kind: text(o, "kind"), id: text(o, "id"), metric: text(o, "metric"), value: o.get("value").and_then(Value::as_f64) };
+    let found = |r: &Value| Found { name: text(r, "name"), class: text(r, "class"), verdict: text(r, "verdict"), offenders: listed(r, "offenders").iter().map(offender).collect() };
+    Some(Captured {
+        events: count("events"),
+        kept: header("capture_completeness").and_then(|kept| kept.as_f64()),
+        dropped: count("dropped_events"),
+        reports: listed(&doc, "reports").iter().map(found).collect(),
+    })
+}
+
 fn judge(c: &Case, run: &Path) -> Eval {
-    report::evaluate(&c.t, &cells::load(run))
+    report::evaluate(&c.t, &cells::read_run(run), &envelope)
 }
 
 fn check(field: &'static str, expected: &str, got: &str, ok: Option<bool>) -> Check {
@@ -221,7 +240,7 @@ fn refused(c: &Case, name: &str, rep: i64) -> PathBuf {
     let files = [("veristat.csv", csv, "full"), ("veristat-v.log", verbose, "full"), ("kmsg.txt", kmsg, "full"), ("sched.log", "libbpf: prog 'pandemonium_select_cpu': failed to load: -E2BIG\n", "full")];
     put(&run, "results.bin", stream(&kv, &files, true));
     put(&run, "console.log", "Linux version 7.4.0-rc1-gd346f5906967\n");
-    put(&run, "spec.toml", spec(&PHASES));
+    put(&run, "ticket.toml", kept(&PHASES));
     put(&run, "cell.json", cell(&git_kernel(SHA), &cargo_scheduler(), rep, "clean-exit", 41.26).to_string());
     run
 }
@@ -281,14 +300,14 @@ fn loaded(c: &Case, name: &str, rep: i64, strand: &str, splats: bool) -> PathBuf
     put(&run, "results.bin", stream(&kv, &files, true));
     let complaints = "[   12.000000] WARNING: possible circular locking dependency detected\n[   13.000000] WARNING: CPU: 1 PID: 214 at kernel/sched/ext.c:4321\n";
     put(&run, "console.log", format!("Linux version 7.3.9-arch1-1\n{}", if splats { complaints } else { "" }));
-    put(&run, "spec.toml", spec(&PHASES));
+    put(&run, "ticket.toml", kept(&PHASES));
     put(&run, "cell.json", cell(&image_kernel(), &cargo_scheduler(), rep, "clean-exit", 152.84).to_string());
     let analysis = json!({
-        "trace": {"path": "/tmp/prism/vm-matrix/captures/sched-ext-scx-3966/the-cell.bin", "events": 48211, "dropped_events": 12, "capture_completeness": 0.9995},
+        "trace": {"path": "/tmp/prism/vm/captures/sched-ext-scx-3966/the-cell.bin", "events": 48211, "dropped_events": 12, "capture_completeness": 0.9995},
         "reports": [
             {"name": "summary", "class": "summary", "verdict": "48211 events over 62.1 s", "offenders": []},
             {"name": "sched_latency", "class": "sched", "verdict": "p99 4.1 ms", "offenders": [
-                {"kind": "cpu", "id": 1, "metric": "idle_pct", "value": 3, "sev": 0},
+                {"kind": "cpu", "id": "1", "metric": "idle_pct", "value": 3, "sev": 0},
                 {"kind": "task", "id": "pand-strand-load", "metric": "wait_p99_ms", "value": 41.5, "sev": 2},
             ]},
             {"name": "kick", "class": "", "verdict": "none", "offenders": []},
@@ -307,7 +326,7 @@ fn frozen(c: &Case, name: &str) -> PathBuf {
     sent.extend(b"@@FILE kmsg.txt 4096 full\nthe start of the kernel's log");
     put(&run, "results.bin", sent);
     put(&run, "console.log", "Linux version 7.3.9-arch1-1\n[   30.100000] BUG: unable to handle page fault for address: 0000000000000010\n[   30.200000] Oops: 0002 [#1] PREEMPT SMP\n[   30.300000] Kernel panic - not syncing: Fatal exception\n");
-    put(&run, "spec.toml", spec(&PHASES));
+    put(&run, "ticket.toml", kept(&PHASES));
     put(&run, "cell.json", cell(&image_kernel(), &no_scheduler(), 0, "stall", 180.4).to_string());
     run
 }
@@ -348,15 +367,15 @@ fn golden(c: &Case, name: &str, actual: &str) {
 fn a_matrix_reads_as_its_report_and_its_summary() {
     let c = case("matrix", TICKET);
     matrix(&c);
-    let cells = report::judged(&c.t, &c.rig);
+    let cells = report::judged(&c.t, &c.rig, &envelope);
     let verdicts: Vec<(&str, &str, &str)> = cells.iter().map(|cell| (cell.kernel.as_str(), cell.scheduler.as_str(), cell.verdict)).collect();
     assert_eq!(verdicts, [("bpf-next", "baseline", MATCH), ("bpf-next", "eevdf", NOT_RUN), ("stock", "baseline", MISMATCH), ("stock", "eevdf", INCOMPLETE)]);
-    golden(&c, "report-matrix.txt", &report::text(&c.t, &cells, &[], "", "2026-12-22 03:04:05", &c.rig));
+    golden(&c, "report-matrix.txt", &report::ticket_text(&c.t, &cells, &[], "", "2026-12-22 03:04:05", &c.rig));
     golden(&c, "summary-matrix.md", &report::markdown(&c.t, &cells, &[], ""));
 
     // A narrowed report says what it was narrowed to, in both.
     let note = "kernels stock and schedulers all";
-    let narrowed = report::text(&c.t, &cells, &[], note, "2026-12-22 03:04:05", &c.rig);
+    let narrowed = report::ticket_text(&c.t, &cells, &[], note, "2026-12-22 03:04:05", &c.rig);
     assert_eq!(narrowed.lines().nth(4), Some("narrowed: kernels stock and schedulers all"));
     assert_eq!(narrowed.lines().nth(5), Some("generated: 2026-12-22 03:04:05"));
     assert_eq!(report::markdown(&c.t, &cells, &[], note).lines().nth(4), Some("Narrowed to kernels stock and schedulers all; summary.md covers the whole matrix."));
@@ -365,7 +384,7 @@ fn a_matrix_reads_as_its_report_and_its_summary() {
 /// The case's report as text, left beside it: What the original report is
 /// read against when the two are compared by hand.
 fn left(c: &Case) -> String {
-    let text = report::text(&c.t, &report::judged(&c.t, &c.rig), &[], "", "2026-12-22 03:04:05", &c.rig).replace(c.dir.to_str().unwrap(), "@DIR@");
+    let text = report::ticket_text(&c.t, &report::judged(&c.t, &c.rig, &envelope), &[], "", "2026-12-22 03:04:05", &c.rig).replace(c.dir.to_str().unwrap(), "@DIR@");
     fs::write(c.dir.join("report-actual.txt"), &text).unwrap();
     text
 }
@@ -375,7 +394,7 @@ fn left(c: &Case) -> String {
 fn narrow(c: &Case, name: &str, phases: &[&str], kv: &[(&str, &str)], files: &[(&str, &str, &str)]) -> PathBuf {
     let run = folder(c, "bpf-next", "baseline", name);
     put(&run, "results.bin", stream(kv, files, true));
-    put(&run, "spec.toml", spec(phases));
+    put(&run, "ticket.toml", kept(phases));
     put(&run, "cell.json", cell(&git_kernel(SHA), &cargo_scheduler(), 0, "clean-exit", 9.0).to_string());
     run
 }
@@ -441,7 +460,7 @@ fn a_run_is_judged_only_on_the_phases_it_ran() {
 
     // The verifier alone ran and verified nothing: Its fields are judged
     // and the attach's is not.
-    put(&run, "spec.toml", spec(&["veristat"]));
+    put(&run, "ticket.toml", kept(&["veristat"]));
     let e = judge(&c, &run);
     assert_eq!(
         e.checks,
@@ -460,7 +479,7 @@ fn a_run_is_judged_only_on_the_phases_it_ran() {
     let stock = |name: &str, phases: &[&str], kv: &[(&str, &str)]| {
         let run = folder(&c, "stock", "baseline", name);
         put(&run, "results.bin", stream(kv, &[], true));
-        put(&run, "spec.toml", spec(phases));
+        put(&run, "ticket.toml", kept(phases));
         put(&run, "cell.json", cell(&image_kernel(), &cargo_scheduler(), 0, "clean-exit", 9.0).to_string());
         judge(&c, &run)
     };
@@ -536,7 +555,7 @@ fn a_scheduler_s_program_is_held_to_the_end_its_ticket_says() {
     let ran = |name: &str, phases: &[&str], kv: &[(&str, &str)]| {
         let run = folder(&c, "stock", "baseline", name);
         put(&run, "results.bin", stream(kv, &[], true));
-        put(&run, "spec.toml", spec(phases));
+        put(&run, "ticket.toml", kept(phases));
         put(&run, "cell.json", cell(&image_kernel(), &cargo_scheduler(), 0, "clean-exit", 9.0).to_string());
         judge(&c, &run)
     };
@@ -702,9 +721,9 @@ fn a_run_that_did_not_finish_is_incomplete_whatever_it_matched() {
     assert_eq!(e.incomplete, ["the guest never ran: QEMU ended before its guest ran: It exited 1"]);
     assert_eq!(with("unstarted", json!({})).incomplete, ["the guest never ran"]);
     // A run read with no word for its end at all.
-    let mut ran = cells::load(&run);
+    let mut ran = cells::read_run(&run);
     ran.reason.clear();
-    assert_eq!(report::evaluate(&c.t, &ran).incomplete, ["reaped without a recorded reason"]);
+    assert_eq!(report::evaluate(&c.t, &ran, &envelope).incomplete, ["reaped without a recorded reason"]);
 
     // A stream with no end, cut between records or inside one.
     with("clean-exit", json!({}));
@@ -723,14 +742,14 @@ fn a_run_that_did_not_finish_is_incomplete_whatever_it_matched() {
 }
 
 #[test]
-fn a_run_with_no_spec_beside_it_is_judged_on_the_tickets_phases() {
-    let c = case("no-spec", TICKET);
+fn a_run_with_no_ticket_beside_it_is_judged_on_the_tickets_phases() {
+    let c = case("no-ticket", TICKET);
     let run = narrow(&c, "20261222-010000Z-rep0", &["attach"], &[("phase.attach.result", "fail")], &[]);
     assert_eq!(judge(&c, &run).phases.len(), 1);
     for unread in [None, Some("phases = [\"attach\"]\n"), Some("[run]\nphases = \"attach\"\n"), Some("[run]\nphases = [1]\n"), Some("no toml at [[[")] {
         match unread {
-            Some(text) => put(&run, "spec.toml", text),
-            None => fs::remove_file(run.join("spec.toml")).unwrap(),
+            Some(text) => put(&run, "ticket.toml", text),
+            None => fs::remove_file(run.join("ticket.toml")).unwrap(),
         }
         let e = judge(&c, &run);
         let ran: Vec<&str> = e.phases.iter().map(|phase| phase.phase.as_str()).collect();
@@ -744,7 +763,7 @@ fn a_run_with_no_spec_beside_it_is_judged_on_the_tickets_phases() {
 fn bare(c: &Case, name: &str, kv: &[(&str, &str)], files: &[(&str, &str, &str)], more: Value) -> PathBuf {
     let run = folder(c, "stock", "eevdf", name);
     put(&run, "results.bin", stream(kv, files, true));
-    put(&run, "spec.toml", spec(&["attach", "mixed", "detach"]));
+    put(&run, "ticket.toml", kept(&["attach", "mixed", "detach"]));
     let mut held = cell(&image_kernel(), &no_scheduler(), 0, "clean-exit", 9.0);
     held.as_object_mut().unwrap().extend(more.as_object().cloned().unwrap());
     put(&run, "cell.json", held.to_string());
@@ -850,7 +869,7 @@ fn what_the_kernel_complained_of_is_counted_on_the_console_and_in_its_log() {
         [("WARNING", 4, Some(4)), ("BUG", 1, Some(0)), ("Oops", 2, Some(1)), ("lockdep", 3, Some(4)), ("RCU stall", 2, Some(0)), ("soft lockup", 1, Some(0)), ("hard LOCKUP", 1, Some(0)), ("Kernel panic", 0, Some(1))]
     );
     assert!(e.incomplete.is_empty(), "the console holds no panic: {:?}", e.incomplete);
-    assert_eq!(report::cell_notes(&report::judged(&c.t, &c.rig)[3]), "splats: WARNING 4, BUG 1, Oops 2, lockdep 4, RCU stall 2, soft lockup 1, hard LOCKUP 1, Kernel panic 1");
+    assert_eq!(report::cell_notes(&report::judged(&c.t, &c.rig, &envelope)[3]), "splats: WARNING 4, BUG 1, Oops 2, lockdep 4, RCU stall 2, soft lockup 1, hard LOCKUP 1, Kernel panic 1");
     // A source that never arrived is not one that was clean.
     let run = bare(&c, "20261222-010001Z-rep0", &[], &[], json!({}));
     let e = judge(&c, &run);
@@ -878,7 +897,7 @@ fn a_cells_verdict_is_its_latest_batchs() {
     let c = case("batch-rerun", TICKET);
     loaded(&c, "20261222-010000Z-rep0", 0, "ok", false);
     loaded(&c, "20261222-020000Z-rep0", 0, "fail", false);
-    let cells = report::judged(&c.t, &c.rig);
+    let cells = report::judged(&c.t, &c.rig, &envelope);
     let cell = &cells[2];
     assert_eq!((cell.verdict, cell.total, report::reps(cell)), (MISMATCH, 2, "0/1".to_string()));
     assert_eq!(runs(cell), ["20261222-020000Z-rep0"]);
@@ -896,20 +915,20 @@ fn a_cells_verdict_is_its_latest_batchs() {
     loaded(&c, "20261222-010000Z-rep0", 0, "fail", false);
     loaded(&c, "20261222-010100Z-rep1", 1, "ok", false);
     loaded(&c, "20261222-010200Z-rep2", 2, "ok", false);
-    let cells = report::judged(&c.t, &c.rig);
+    let cells = report::judged(&c.t, &c.rig, &envelope);
     let cell = &cells[2];
     assert_eq!(runs(cell), ["20261222-010200Z-rep2", "20261222-010100Z-rep1", "20261222-010000Z-rep0"]);
     assert_eq!((cell.verdict, cell.rep, cell.total, report::reps(cell)), (MISMATCH, Some(2), 3, "2/3".to_string()));
     assert_eq!(cell.judged().unwrap().run, "20261222-010000Z-rep0");
     // Two that did not match: The newer of them.
     loaded(&c, "20261222-010100Z-rep1", 1, "skip", false);
-    let cells = report::judged(&c.t, &c.rig);
+    let cells = report::judged(&c.t, &c.rig, &envelope);
     assert_eq!((cells[2].rep, cells[2].judged().unwrap().run.as_str(), report::reps(&cells[2])), (Some(1), "20261222-010100Z-rep1", "1/3".to_string()));
     assert_eq!(report::cell_notes(&cells[2]), "phases: expected ok, got fail (strand=skip)");
     // And where every rep matched, the newest speaks for the cell.
     loaded(&c, "20261222-010000Z-rep0", 0, "ok", false);
     loaded(&c, "20261222-010100Z-rep1", 1, "ok", false);
-    let cells = report::judged(&c.t, &c.rig);
+    let cells = report::judged(&c.t, &c.rig, &envelope);
     assert_eq!((cells[2].verdict, cells[2].rep, cells[2].judged().unwrap().run.as_str(), report::reps(&cells[2])), (MATCH, Some(0), "20261222-010200Z-rep2", "3/3".to_string()));
 
     // A batch ends at its rep 0, and at a rep no lower than the one after.
@@ -917,13 +936,13 @@ fn a_cells_verdict_is_its_latest_batchs() {
     loaded(&c, "20261222-010000Z-rep1", 1, "fail", false);
     loaded(&c, "20261222-010100Z-rep0", 0, "ok", false);
     loaded(&c, "20261222-010200Z-rep2", 2, "ok", false);
-    let cells = report::judged(&c.t, &c.rig);
+    let cells = report::judged(&c.t, &c.rig, &envelope);
     assert_eq!(runs(&cells[2]), ["20261222-010200Z-rep2", "20261222-010100Z-rep0"]);
     assert_eq!((cells[2].verdict, cells[2].total), (MATCH, 3), "the mismatch is an earlier batch's");
     loaded(&c, "20261222-010300Z-rep2", 2, "ok", false);
-    assert_eq!(runs(&report::judged(&c.t, &c.rig)[2]), ["20261222-010300Z-rep2"]);
+    assert_eq!(runs(&report::judged(&c.t, &c.rig, &envelope)[2]), ["20261222-010300Z-rep2"]);
     loaded(&c, "20261222-010400Z-rep3", 3, "ok", false);
-    assert_eq!(runs(&report::judged(&c.t, &c.rig)[2]), ["20261222-010400Z-rep3", "20261222-010300Z-rep2"]);
+    assert_eq!(runs(&report::judged(&c.t, &c.rig, &envelope)[2]), ["20261222-010400Z-rep3", "20261222-010300Z-rep2"]);
     let text = left(&c);
     assert!(text.contains("  run: 20261222-010400Z-rep3 (rep 3; batch of 2, 2/2 MATCH; 3 earlier runs not counted)\n"), "{text}");
     let c = case("batch-one-earlier", TICKET);
@@ -1010,7 +1029,7 @@ fn a_run_of_another_revision_is_set_aside_and_said() {
     for identities in fresh {
         made("bpf-next", "baseline", identities);
     }
-    let cells = report::judged(&c.t, &c.rig);
+    let cells = report::judged(&c.t, &c.rig, &envelope);
     assert_eq!(cells[0].stale, want);
     assert_eq!((cells[0].total, cells[0].evals.len()), (counted, 1), "and the newest of the rest is the batch");
 
@@ -1026,13 +1045,13 @@ fn a_run_of_another_revision_is_set_aside_and_said() {
     ] {
         want.push((made("stock", "eevdf", Some((kid, sid))), vec![why.to_string()]));
     }
-    let cells = report::judged(&c.t, &c.rig);
+    let cells = report::judged(&c.t, &c.rig, &envelope);
     assert_eq!(cells[3].stale, want);
     assert_eq!((cells[3].verdict, cells[3].total), (NOT_RUN, 0));
     let newest = &want[3].0;
     assert_eq!(report::cell_notes(&cells[3]), format!("4 runs of another revision not counted, newest {newest}: scheduler args [\"x\"]"));
     made("stock", "eevdf", Some((k, s)));
-    assert_eq!(report::judged(&c.t, &c.rig)[3].total, 1);
+    assert_eq!(report::judged(&c.t, &c.rig, &envelope)[3].total, 1);
     let text = left(&c);
     assert!(text.contains(&format!("  stale: 4 runs of another revision not counted, newest {newest}: scheduler args [\"x\"]\n")), "{text}");
     assert!(text.contains("  stale: 14 runs of another revision not counted, newest 20261222-010014Z-rep0: kernel cc clang, scheduler binary /x/other, scheduler kind none\n"), "{text}");
@@ -1067,7 +1086,7 @@ fn a_tree_a_file_and_an_image_are_each_held_to_what_they_are_now() {
     let rebuilt = made("file", k.clone(), with(file.clone(), "binary_sha256", json!("0".repeat(64))));
     made("file", k.clone(), file.clone());
     let why = |text: &str| vec![text.to_string()];
-    let cells = report::judged(&c.t, &c.rig);
+    let cells = report::judged(&c.t, &c.rig, &envelope);
     assert_eq!(cells[0].stale, [(elsewhere.clone(), why("scheduler dir /elsewhere/tree/sub/dir")), (committed.clone(), why("scheduler source commit")), (moduled.clone(), why("kernel modules /usr/lib/modules/7.3.9"))]);
     assert_eq!(cells[1].stale, [(moved.clone(), why("scheduler binary /other/file")), (rebuilt.clone(), why("scheduler binary_sha256 000000000000"))]);
     assert_eq!((cells[0].total, cells[1].total), (1, 1));
@@ -1075,14 +1094,14 @@ fn a_tree_a_file_and_an_image_are_each_held_to_what_they_are_now() {
     // The image written over: Every run that booted the one before is of
     // another revision now, said by the bytes it booted.
     fs::write(&image, "the image after an update\n").unwrap();
-    let cells = report::judged(&c.t, &c.rig);
+    let cells = report::judged(&c.t, &c.rig, &envelope);
     let was = format!("kernel image_sha256 {}", &booted[..12]);
     assert_eq!((cells[0].total, cells[1].total, cells[0].stale.len(), cells[1].stale.len()), (0, 0, 4, 3));
     assert_eq!(cells[1].stale[2].1, [was.as_str()]);
     assert_eq!(cells[0].stale[2].1, ["kernel modules /usr/lib/modules/7.3.9".to_string(), was], "each field that differs, in the rule's order");
     // And an image that is gone holds no run either.
     fs::remove_file(&image).unwrap();
-    assert_eq!(report::judged(&c.t, &c.rig)[1].total, 0);
+    assert_eq!(report::judged(&c.t, &c.rig, &envelope)[1].total, 0);
 }
 
 #[test]
@@ -1092,7 +1111,7 @@ fn the_report_and_its_summary_are_written_beside_the_tickets_runs() {
     let me = User::invoking().expect("the invoking user");
     let dir = c.dir.to_str().unwrap();
     let fixture = |name: &str| fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)).unwrap().replace("@DIR@", dir);
-    let written = report::build(&c.t, "", "", &c.rig, &me, &unread).expect("the report is written");
+    let written = report::build(&c.t, "", "", &c.rig, &me, &envelope, &unread).expect("the report is written");
     let home = c.rig.cache.join("tickets/sched-ext-scx-3966");
     assert_eq!((written.text.clone(), written.summary.clone()), (home.join("report.txt"), home.join("summary.md")));
     assert_eq!(report::files(&c.t, "", &c.rig), (home.join("report.txt"), home.join("summary.md")));
@@ -1108,7 +1127,7 @@ fn the_report_and_its_summary_are_written_beside_the_tickets_runs() {
     // The terminal is shown the header and the matrix, and the result is a
     // match only where every cell is one.
     assert_eq!(written.overview, format!("{}\n", text.split("\n\nKERNELS\n").next().unwrap()));
-    assert!(written.overview.starts_with("vm-matrix report for sched-ext/scx#3966\n") && written.overview.ends_with("splats: BUG 1, Oops 1, Kernel panic 1\n"), "{}", written.overview);
+    assert!(written.overview.starts_with("PRISM report for sched-ext/scx#3966\n") && written.overview.ends_with("splats: BUG 1, Oops 1, Kernel panic 1\n"), "{}", written.overview);
     assert_eq!((written.cells.len(), written.all_match()), (4, false));
     assert_eq!(report::overview("a\nb\n\nc\nd\n\ne\n\nf\n"), "a\nb\n\nc\nd\n");
     assert_eq!(report::overview("only\n"), "only\n");
@@ -1117,7 +1136,7 @@ fn the_report_and_its_summary_are_written_beside_the_tickets_runs() {
     // matrix's stays as it was written.
     let only = Overrides { only_kernels: vec!["bpf-next".into()], only_schedulers: vec!["baseline".into()], ..Overrides::default() };
     let narrowed = overlaid(c.t.clone(), &only).expect("the narrowed ticket");
-    let part = report::build(&narrowed, "bpf-next__baseline", "kernels bpf-next and schedulers baseline", &c.rig, &me, &unread).expect("the report is written");
+    let part = report::build(&narrowed, "bpf-next__baseline", "kernels bpf-next and schedulers baseline", &c.rig, &me, &envelope, &unread).expect("the report is written");
     assert_eq!((part.text.clone(), part.summary.clone()), (home.join("report-bpf-next__baseline.txt"), home.join("summary-bpf-next__baseline.md")));
     assert_eq!((part.cells.len(), part.all_match()), (1, true));
     let narrow_text = fs::read_to_string(&part.text).unwrap();
@@ -1129,7 +1148,7 @@ fn the_report_and_its_summary_are_written_beside_the_tickets_runs() {
 
     // A matrix with nothing run is no match.
     let c = case("build-unrun", TICKET);
-    let written = report::build(&c.t, "", "", &c.rig, &me, &unread).expect("the report is written");
+    let written = report::build(&c.t, "", "", &c.rig, &me, &envelope, &unread).expect("the report is written");
     assert!(!written.all_match() && written.overview.contains("result: 0 MATCH, 0 MISMATCH, 0 INCOMPLETE, 4 NOT RUN of 4 cells\n"), "{}", written.overview);
     let summary = fs::read_to_string(&written.summary).unwrap();
     assert!(summary.contains("**Result:** 0 of 4 cells MATCH the ticket's expectations; 4 NOT RUN.\n") && !summary.contains("Failing programs"), "{summary}");
@@ -1152,7 +1171,7 @@ fn recording(run: &Path) -> PathBuf {
 fn own(c: &Case, name: &str, strand: &str) -> PathBuf {
     let run = folder(c, "stock", "eevdf", name);
     put(&run, "results.bin", stream(&[("uname.release", "7.3.9-arch1-1"), ("phase.attach.result", "skip"), ("phase.strand.result", strand)], &[], true));
-    put(&run, "spec.toml", spec(&["attach", "strand"]));
+    put(&run, "ticket.toml", kept(&["attach", "strand"]));
     put(&run, "cell.json", cell(&image_kernel(), &no_scheduler(), 0, "clean-exit", 30.0).to_string());
     run
 }
@@ -1168,7 +1187,7 @@ fn a_kernels_schedulers_that_left_recordings_are_compared_in_the_report() {
     let first = loaded(&c, "20261222-020000Z-rep0", 0, "ok", false);
     let second = loaded(&c, "20261222-020300Z-rep1", 1, "fail", false);
     let alone = own(&c, "20261222-030000Z-rep0", "skip");
-    let recorded = || report::recorded(&report::judged(&c.t, &c.rig));
+    let recorded = || report::recorded(&report::judged(&c.t, &c.rig, &envelope));
     // No run sent a recording, and then one scheduler's alone did: There is
     // nothing to compare it with.
     assert_eq!(recorded(), []);
@@ -1209,7 +1228,7 @@ fn a_kernels_schedulers_that_left_recordings_are_compared_in_the_report() {
         assert_eq!(*r, stock);
         read.clone()
     };
-    let written = report::build(&c.t, "", "", &c.rig, &me, &compare).expect("the report is written");
+    let written = report::build(&c.t, "", "", &c.rig, &me, &envelope, &compare).expect("the report is written");
     let text = fs::read_to_string(&written.text).unwrap();
     let section = format!(
         "\n  eevdf: provenance=none: the kernel's own scheduler source=none\n\
@@ -1244,25 +1263,25 @@ fn a_kernels_schedulers_that_left_recordings_are_compared_in_the_report() {
 
     // With no pair under the p there is no table, with no series left out
     // no line of them, and the summary lists the first twelve pairs of more.
-    let cells = report::judged(&c.t, &c.rig);
+    let cells = report::judged(&c.t, &c.rig, &envelope);
     let none = Across { under: Vec::new(), said: Vec::new(), whole: None, left_out: 0, ..read.clone() };
-    let text = report::text(&c.t, &cells, std::slice::from_ref(&none), "", "2026-12-22 03:04:05", &c.rig);
+    let text = report::ticket_text(&c.t, &cells, std::slice::from_ref(&none), "", "2026-12-22 03:04:05", &c.rig);
     assert!(text.contains("compared, 0 of 12 pairs under p 0.05 (about 0.6 expected by chance alone)\n\nCELL bpf-next x baseline\n"), "{text}");
     let summary = report::markdown(&c.t, &cells, std::slice::from_ref(&none), "");
     assert!(summary.ends_with("**stock** (baseline 2 runs, eevdf 1 run): 0 of 12 pairs under permutation p 0.05, about 0.6 expected by chance alone.\n"), "{summary}");
     let many = Across { under: (0..13).map(|n| pair(&format!("series_{n}"), "1", "2")).collect(), pairs: 300, ..read.clone() };
-    let text = report::text(&c.t, &cells, std::slice::from_ref(&many), "", "2026-12-22 03:04:05", &c.rig);
+    let text = report::ticket_text(&c.t, &cells, std::slice::from_ref(&many), "", "2026-12-22 03:04:05", &c.rig);
     assert!(text.contains("13 of 300 pairs under p 0.05 (about 15.0 expected by chance alone)\n") && text.contains("\n    series_12  "), "{text}");
     let summary = report::markdown(&c.t, &cells, std::slice::from_ref(&many), "");
     assert!(summary.ends_with("| series_11 | baseline vs eevdf | 1 | 2 | -1.00 | large | 0.0286 |\n") && !summary.contains("series_12"), "{summary}");
 
     // A comparison that could not be read says why in the kernel's line,
     // and the next kernel's follows it.
-    let failed = Across { kernel: "bpf-next".into(), error: "montauk is not on PATH".into(), ..read.clone() };
+    let failed = Across { kernel: "bpf-next".into(), error: "montauk is not on PATH: The comparison reads its rows".into(), ..read.clone() };
     let both = [failed, none];
-    let text = report::text(&c.t, &cells, &both, "", "2026-12-22 03:04:05", &c.rig);
-    assert!(text.contains("\n  bpf-next: baseline (2 runs), eevdf (1 run); not compared: montauk is not on PATH\n  stock: baseline (2 runs), eevdf (1 run); 12 of 40 series"), "{text}");
+    let text = report::ticket_text(&c.t, &cells, &both, "", "2026-12-22 03:04:05", &c.rig);
+    assert!(text.contains("\n  bpf-next: baseline (2 runs), eevdf (1 run); not compared: montauk is not on PATH: The comparison reads its rows\n  stock: baseline (2 runs), eevdf (1 run); 12 of 40 series"), "{text}");
     let summary = report::markdown(&c.t, &cells, &both, "");
-    let tail = "\n\n#### Schedulers compared\n\n**bpf-next** (baseline 2 runs, eevdf 1 run): not compared: montauk is not on PATH.\n\n**stock** (baseline 2 runs, eevdf 1 run): 0 of 12 pairs";
+    let tail = "\n\n#### Schedulers compared\n\n**bpf-next** (baseline 2 runs, eevdf 1 run): not compared: montauk is not on PATH: The comparison reads its rows.\n\n**stock** (baseline 2 runs, eevdf 1 run): 0 of 12 pairs";
     assert!(summary.contains(tail), "{summary}");
 }

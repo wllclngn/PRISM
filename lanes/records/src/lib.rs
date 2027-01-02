@@ -13,9 +13,8 @@ use std::path::{Path, PathBuf};
 
 use prism_core::guard::{self, Cleanup, Replay, Stage};
 use prism_core::log;
+use prism_core::paths;
 use prism_core::user::User;
-
-pub const TMP: &str = "/tmp/prism";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
@@ -27,7 +26,7 @@ pub struct Layout {
 
 impl Layout {
     pub fn for_user(user: &User) -> Layout {
-        Layout { cache: user.home.join(".cache").join("prism"), tmp: PathBuf::from(TMP) }
+        Layout { cache: paths::cache(&user.home), tmp: PathBuf::from(paths::TMP) }
     }
 
     /// An arm's folder beneath either root: The scheduler the kernel named,

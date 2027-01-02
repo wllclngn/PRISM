@@ -1,8 +1,8 @@
-//! The vm lane: vm-matrix's tickets. A ticket names the kernels to boot, the
-//! schedulers to load on them and what each pairing should do, every cell of
-//! the matrix one kernel and one scheduler. It is a TOML file or one the
-//! command line assembles, and its effective form goes beside every result,
-//! so a result carries the exact inputs that produced it.
+//! The vm lane: A ticket names the kernels to boot, the schedulers to load
+//! on them and what each pairing should do, every cell of the matrix one
+//! kernel and one scheduler. It is a TOML file or one the command line
+//! assembles, and its effective form goes beside every result, so a result
+//! carries the exact inputs that produced it.
 #![forbid(unsafe_code)]
 
 pub mod boot;
@@ -20,16 +20,20 @@ pub mod records;
 pub mod report;
 pub mod rig;
 pub mod schedulers;
-pub use prism_core::sha256;
+mod section;
 pub mod vfio;
 
 use std::fs;
 use std::path::Path;
 
-use prism_core::log::reason;
+use prism_core::log::{listed, reason};
+use prism_core::sha256;
+use prism_core::table;
+use prism_core::tools::identifier;
 use toml::{Table, Value};
 
 use ci::Ci;
+use section::{Section, set};
 
 /// The guest's phases in run order. veristat and attach need a scheduler
 /// with BPF; the load phases run under whatever scheduler the cell names,
@@ -72,9 +76,6 @@ pub const MAX_DURATION: i64 = 86_400;
 /// The guest prints a heartbeat every 30 s while it waits on a child, so a
 /// stall window under two heartbeats would reap a healthy guest.
 pub const MIN_STALL: i64 = 60;
-/// What the rig sets in a kernel build's environment itself, which a
-/// kernel's env may not replace.
-const RIG_ENV: [&str; 4] = ["HOST_GID", "HOST_UID", "KCC", "KLOCALVERSION"];
 /// The show table's columns, before the exit a ticket may name.
 const SHOWN: [&str; 8] = ["kernel", "scheduler", "veristat", "fail_progs", "error", "attach", "phases", "detach"];
 
@@ -84,9 +85,8 @@ const SCHEDULER_KEYS: [&str; 18] = [
     "inputs", "note",
 ];
 const EXPECT_KEYS: [&str; 9] = ["kernels", "schedulers", "veristat", "fail_progs", "error", "attach", "phases", "detach", "exit"];
-const RUN_KEYS: [&str; 15] = [
-    "smp", "threads", "sockets", "numa", "mem", "duration", "reps", "phases", "attach_hold_s", "timeout", "stall_s", "pin_vcpus", "kvm", "append", "scratch",
-];
+const RUN_KEYS: [&str; 14] =
+    ["smp", "threads", "sockets", "numa", "mem", "duration", "reps", "phases", "attach_hold_s", "timeout", "stall_s", "pin_vcpus", "append", "scratch"];
 const BENCH_KEYS: [&str; 6] = ["name", "cells", "iterations", "probes", "maps", "trace"];
 const SCRATCH_KEYS: [&str; 2] = ["fs", "iops"];
 const CI_KEYS: [&str; 2] = ["workflow", "jobs"];
@@ -287,7 +287,6 @@ pub struct TicketRun {
     /// Seconds with no output on any port that reap the guest: 0 never.
     pub stall_s: i64,
     pub pin_vcpus: bool,
-    pub kvm: bool,
     /// The kernel's own words, after PRISM's on its command line.
     pub append: String,
     /// The scratch disk's file system, which the host makes, the guest's
@@ -313,7 +312,6 @@ impl Default for TicketRun {
             timeout: 1800,
             stall_s: 180,
             pin_vcpus: false,
-            kvm: true,
             append: String::new(),
             scratch_fs: "ext4".into(),
             scratch_iops: 0,
@@ -474,14 +472,9 @@ pub fn slug(s: &str) -> String {
     if out.is_empty() { "x".into() } else { out.into() }
 }
 
-/// Python's repr of a string, as the ticket's refusals quote one.
+/// A word of the ticket's as a refusal quotes it.
 fn quoted(s: &str) -> String {
     format!("'{s}'")
-}
-
-/// Python's repr of a list of strings.
-fn listed<S: AsRef<str>>(items: &[S]) -> String {
-    format!("[{}]", items.iter().map(|s| quoted(s.as_ref())).collect::<Vec<_>>().join(", "))
 }
 
 /// `p` with a leading ~ for `home`, written as a POSIX path writes it:
@@ -507,10 +500,6 @@ fn sha40(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn env_name(s: &str) -> bool {
-    s.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
 /// qemu's -m syntax: Digits, then K, M, G or T, then B or iB, each of the
 /// two optional, in any case.
 fn mem_size(s: &str) -> bool {
@@ -525,82 +514,6 @@ fn mem_size(s: &str) -> bool {
         rest = &rest[1..];
     }
     rest.is_empty() || rest.eq_ignore_ascii_case("b") || rest.eq_ignore_ascii_case("ib")
-}
-
-/// One entry's table, each key one it knows.
-struct Fields<'a> {
-    table: &'a Table,
-    at: String,
-}
-
-impl<'a> Fields<'a> {
-    fn new(table: &'a Table, at: String, known: &[&str]) -> Result<Fields<'a>, String> {
-        let mut extra: Vec<&str> = table.keys().map(String::as_str).filter(|k| !known.contains(k)).collect();
-        extra.sort_unstable();
-        if !extra.is_empty() {
-            return Err(format!("{at}: unknown keys {}", listed(&extra)));
-        }
-        Ok(Fields { table, at })
-    }
-
-    fn wrong(&self, key: &str, v: &Value, kind: &str) -> String {
-        format!("{}.{key} = {v}: expected a {kind}", self.at)
-    }
-
-    fn text(&self, key: &str, into: &mut String) -> Result<(), String> {
-        match self.table.get(key) {
-            None => Ok(()),
-            Some(Value::String(s)) => {
-                into.clone_from(s);
-                Ok(())
-            }
-            Some(v) => Err(self.wrong(key, v, "str")),
-        }
-    }
-
-    /// A string, read as a list of one, or a list of strings.
-    fn texts(&self, key: &str, into: &mut Vec<String>) -> Result<(), String> {
-        match self.table.get(key) {
-            None => Ok(()),
-            Some(Value::String(s)) => {
-                *into = vec![s.clone()];
-                Ok(())
-            }
-            Some(Value::Array(items)) => {
-                *into = items
-                    .iter()
-                    .map(|v| match v {
-                        Value::String(s) => Ok(s.clone()),
-                        other => Err(self.wrong(key, other, "str")),
-                    })
-                    .collect::<Result<_, _>>()?;
-                Ok(())
-            }
-            Some(v) => Err(self.wrong(key, v, "tuple")),
-        }
-    }
-
-    fn int(&self, key: &str, into: &mut i64) -> Result<(), String> {
-        match self.table.get(key) {
-            None => Ok(()),
-            Some(Value::Integer(n)) => {
-                *into = *n;
-                Ok(())
-            }
-            Some(v) => Err(self.wrong(key, v, "int")),
-        }
-    }
-
-    fn flag(&self, key: &str, into: &mut bool) -> Result<(), String> {
-        match self.table.get(key) {
-            None => Ok(()),
-            Some(Value::Boolean(b)) => {
-                *into = *b;
-                Ok(())
-            }
-            Some(v) => Err(self.wrong(key, v, "bool")),
-        }
-    }
 }
 
 /// The label an entry's refusals name it by.
@@ -618,12 +531,12 @@ fn ci_of(head: &Table, kernels: &[Kernel], home: &Path) -> Result<Option<Ci>, St
     let raw = match head.get("ci") {
         None => return Ok(None),
         Some(Value::Table(raw)) => raw,
-        Some(v) => return Err(format!("ticket.ci = {v}: expected a table, {{ workflow = \"URL\", jobs = [\"JOB\"] }}")),
+        Some(v) => return Err(format!("{}, {{ workflow = \"URL\", jobs = [\"JOB\"] }}", section::wrong("[ticket]", "ci", v, "a table"))),
     };
-    let f = Fields::new(raw, "ticket.ci".into(), &CI_KEYS)?;
+    let f = Section::of(raw, "[ticket.ci]", &CI_KEYS, "ticket")?;
     let mut ci = Ci { workflow: String::new(), jobs: Vec::new(), kernels: Vec::new() };
-    f.text("workflow", &mut ci.workflow)?;
-    f.texts("jobs", &mut ci.jobs)?;
+    set(&mut ci.workflow, f.text("workflow"))?;
+    set(&mut ci.jobs, f.texts("jobs"))?;
     if !ci.workflow.starts_with("https://") {
         ci.workflow = expand(&ci.workflow, home);
         if !ci.workflow.starts_with('/') {
@@ -642,20 +555,20 @@ fn ci_of(head: &Table, kernels: &[Kernel], home: &Path) -> Result<Option<Ci>, St
 }
 
 fn kernel_of(raw: &Table, home: &Path) -> Result<Kernel, String> {
-    let f = Fields::new(raw, format!("kernel {}", label_of(raw)), &KERNEL_KEYS)?;
+    let f = Section::of(raw, format!("kernel {}", label_of(raw)), &KERNEL_KEYS, "ticket")?;
     let mut k = Kernel::default();
-    f.text("label", &mut k.label)?;
-    f.text("kind", &mut k.kind)?;
-    f.text("url", &mut k.url)?;
-    f.text("sha", &mut k.sha)?;
-    f.text("ref", &mut k.branch)?;
-    f.texts("mirrors", &mut k.mirrors)?;
-    f.texts("config", &mut k.config)?;
-    f.text("cc", &mut k.cc)?;
-    f.texts("env", &mut k.env)?;
-    f.text("image", &mut k.image)?;
-    f.text("modules", &mut k.modules)?;
-    f.text("note", &mut k.note)?;
+    set(&mut k.label, f.text("label"))?;
+    set(&mut k.kind, f.text("kind"))?;
+    set(&mut k.url, f.text("url"))?;
+    set(&mut k.sha, f.text("sha"))?;
+    set(&mut k.branch, f.text("ref"))?;
+    set(&mut k.mirrors, f.texts("mirrors"))?;
+    set(&mut k.config, f.texts("config"))?;
+    set(&mut k.cc, f.text("cc"))?;
+    set(&mut k.env, f.texts("env"))?;
+    set(&mut k.image, f.text("image"))?;
+    set(&mut k.modules, f.text("modules"))?;
+    set(&mut k.note, f.text("note"))?;
     k.image = expand(&k.image, home);
     k.modules = expand(&k.modules, home);
     if k.kind == "running" {
@@ -686,38 +599,38 @@ pub fn installed(root: &Path, release: &str) -> (String, String) {
 }
 
 fn scheduler_of(raw: &Table, home: &Path) -> Result<Scheduler, String> {
-    let f = Fields::new(raw, format!("scheduler {}", label_of(raw)), &SCHEDULER_KEYS)?;
+    let f = Section::of(raw, format!("scheduler {}", label_of(raw)), &SCHEDULER_KEYS, "ticket")?;
     let mut s = Scheduler::default();
-    f.text("label", &mut s.label)?;
-    f.text("kind", &mut s.kind)?;
-    f.text("repo", &mut s.repo)?;
-    f.text("url", &mut s.url)?;
-    f.texts("mirrors", &mut s.mirrors)?;
-    f.text("ref", &mut s.branch)?;
-    f.text("commit", &mut s.commit)?;
-    f.text("worktree", &mut s.worktree)?;
-    f.text("path", &mut s.path)?;
-    f.text("package", &mut s.package)?;
-    f.text("binary", &mut s.binary)?;
-    f.texts("objects", &mut s.objects)?;
-    f.texts("presets", &mut s.presets)?;
-    f.texts("args", &mut s.args)?;
-    f.text("ops", &mut s.ops)?;
+    set(&mut s.label, f.text("label"))?;
+    set(&mut s.kind, f.text("kind"))?;
+    set(&mut s.repo, f.text("repo"))?;
+    set(&mut s.url, f.text("url"))?;
+    set(&mut s.mirrors, f.texts("mirrors"))?;
+    set(&mut s.branch, f.text("ref"))?;
+    set(&mut s.commit, f.text("commit"))?;
+    set(&mut s.worktree, f.text("worktree"))?;
+    set(&mut s.path, f.text("path"))?;
+    set(&mut s.package, f.text("package"))?;
+    set(&mut s.binary, f.text("binary"))?;
+    set(&mut s.objects, f.texts("objects"))?;
+    set(&mut s.presets, f.texts("presets"))?;
+    set(&mut s.args, f.texts("args"))?;
+    set(&mut s.ops, f.text("ops"))?;
     match raw.get("sha256") {
         None => {}
         Some(Value::Table(pins)) => {
             for (path, hex) in pins {
                 match hex {
                     Value::String(h) => s.sha256.push((path.clone(), h.clone())),
-                    other => return Err(f.wrong("sha256", other, "str")),
+                    other => return Err(f.wrong("sha256", other, "a string")),
                 }
             }
             s.sha256.sort();
         }
-        Some(other) => return Err(f.wrong("sha256", other, "dict")),
+        Some(other) => return Err(f.wrong("sha256", other, "a table")),
     }
-    f.texts("inputs", &mut s.inputs)?;
-    f.text("note", &mut s.note)?;
+    set(&mut s.inputs, f.texts("inputs"))?;
+    set(&mut s.note, f.text("note"))?;
     Ok(placed(s, home))
 }
 
@@ -735,58 +648,57 @@ fn placed(mut s: Scheduler, home: &Path) -> Scheduler {
 }
 
 fn expect_of(raw: &Table) -> Result<Expect, String> {
-    let f = Fields::new(raw, "expect".into(), &EXPECT_KEYS)?;
+    let f = Section::of(raw, "[[expect]]", &EXPECT_KEYS, "ticket")?;
     let mut e = Expect::default();
-    f.texts("kernels", &mut e.kernels)?;
-    f.texts("schedulers", &mut e.schedulers)?;
-    f.text("veristat", &mut e.veristat)?;
-    f.texts("fail_progs", &mut e.fail_progs)?;
-    f.text("error", &mut e.error)?;
-    f.text("attach", &mut e.attach)?;
-    f.text("phases", &mut e.phases)?;
-    f.text("detach", &mut e.detach)?;
-    f.text("exit", &mut e.exit)?;
+    set(&mut e.kernels, f.texts("kernels"))?;
+    set(&mut e.schedulers, f.texts("schedulers"))?;
+    set(&mut e.veristat, f.text("veristat"))?;
+    set(&mut e.fail_progs, f.texts("fail_progs"))?;
+    set(&mut e.error, f.text("error"))?;
+    set(&mut e.attach, f.text("attach"))?;
+    set(&mut e.phases, f.text("phases"))?;
+    set(&mut e.detach, f.text("detach"))?;
+    set(&mut e.exit, f.text("exit"))?;
     Ok(e)
 }
 
 fn run_of(raw: &Table) -> Result<TicketRun, String> {
-    let f = Fields::new(raw, "run".into(), &RUN_KEYS)?;
+    let f = Section::of(raw, "[run]", &RUN_KEYS, "ticket")?;
     let mut r = TicketRun::default();
-    f.int("smp", &mut r.smp)?;
-    f.int("threads", &mut r.threads)?;
-    f.int("sockets", &mut r.sockets)?;
-    f.int("numa", &mut r.numa)?;
-    f.text("mem", &mut r.mem)?;
-    f.int("duration", &mut r.duration)?;
-    f.int("reps", &mut r.reps)?;
-    f.texts("phases", &mut r.phases)?;
-    f.int("attach_hold_s", &mut r.attach_hold_s)?;
-    f.int("timeout", &mut r.timeout)?;
-    f.int("stall_s", &mut r.stall_s)?;
-    f.flag("pin_vcpus", &mut r.pin_vcpus)?;
-    f.flag("kvm", &mut r.kvm)?;
-    f.text("append", &mut r.append)?;
+    set(&mut r.smp, f.int("smp"))?;
+    set(&mut r.threads, f.int("threads"))?;
+    set(&mut r.sockets, f.int("sockets"))?;
+    set(&mut r.numa, f.int("numa"))?;
+    set(&mut r.mem, f.text("mem"))?;
+    set(&mut r.duration, f.int("duration"))?;
+    set(&mut r.reps, f.int("reps"))?;
+    set(&mut r.phases, f.texts("phases"))?;
+    set(&mut r.attach_hold_s, f.int("attach_hold_s"))?;
+    set(&mut r.timeout, f.int("timeout"))?;
+    set(&mut r.stall_s, f.int("stall_s"))?;
+    set(&mut r.pin_vcpus, f.flag("pin_vcpus"))?;
+    set(&mut r.append, f.text("append"))?;
     match raw.get("scratch") {
         None => {}
         Some(Value::Table(scratch)) => {
-            let s = Fields::new(scratch, "run.scratch".into(), &SCRATCH_KEYS)?;
-            s.text("fs", &mut r.scratch_fs)?;
-            s.int("iops", &mut r.scratch_iops)?;
+            let s = Section::of(scratch, "[run.scratch]", &SCRATCH_KEYS, "ticket")?;
+            set(&mut r.scratch_fs, s.text("fs"))?;
+            set(&mut r.scratch_iops, s.int("iops"))?;
         }
-        Some(v) => return Err(f.wrong("scratch", v, "table")),
+        Some(v) => return Err(f.wrong("scratch", v, "a table")),
     }
     Ok(r)
 }
 
 fn bench_of(raw: &Table, home: &Path) -> Result<TicketBench, String> {
-    let f = Fields::new(raw, "bench".into(), &BENCH_KEYS)?;
+    let f = Section::of(raw, "[bench]", &BENCH_KEYS, "ticket")?;
     let mut b = TicketBench::default();
-    f.text("name", &mut b.name)?;
-    f.texts("cells", &mut b.cells)?;
-    f.int("iterations", &mut b.iterations)?;
-    f.texts("probes", &mut b.probes)?;
-    f.texts("maps", &mut b.maps)?;
-    f.flag("trace", &mut b.trace)?;
+    set(&mut b.name, f.text("name"))?;
+    set(&mut b.cells, f.texts("cells"))?;
+    set(&mut b.iterations, f.int("iterations"))?;
+    set(&mut b.probes, f.texts("probes"))?;
+    set(&mut b.maps, f.texts("maps"))?;
+    set(&mut b.trace, f.flag("trace"))?;
     // A bench's file may open with ~, as any path of a ticket may.
     if b.name.starts_with('~') {
         b.name = expand(&b.name, home);
@@ -823,11 +735,6 @@ pub fn is_ticket(bytes: &[u8]) -> bool {
     read.is_some_and(|raw| raw.get("ticket").is_some_and(Value::is_table))
 }
 
-/// The ticket at `path`, as [`ticket_of`] gives the one its bytes hold.
-pub fn load_ticket(path: &Path, home: &Path) -> Result<Ticket, String> {
-    ticket_of(&read_ticket(path)?, path, home)
-}
-
 /// The ticket `bytes` hold, read from `path`, held to every rule a ticket
 /// keeps, each path in it that opens with ~ under `home`. Whether this box
 /// holds the files it names is [`overlaid`]'s to say, once the command line
@@ -850,7 +757,7 @@ pub fn ticket_of(bytes: &[u8], path: &Path, home: &Path) -> Result<Ticket, Strin
     let said = |key: &str| match head.get(key) {
         None => Ok(String::new()),
         Some(Value::String(s)) => Ok(s.clone()),
-        Some(v) => Err(format!("ticket.{key} = {v}: expected a str")),
+        Some(v) => Err(section::wrong("[ticket]", key, v, "a string")),
     };
     let kernels = tables(&raw, "kernel")?.into_iter().map(|k| kernel_of(k, home)).collect::<Result<Vec<_>, _>>()?;
     let mut run = run_of(run)?;
@@ -968,14 +875,8 @@ fn rules(t: &Ticket) -> Result<(), String> {
                     return Err(format!("kernel {}: cc is gcc or clang", k.label));
                 }
                 for e in &k.env {
-                    let name = e.split_once('=').map(|(n, _)| n);
-                    if !name.is_some_and(|n| env_name(n) && !RIG_ENV.contains(&n)) {
-                        return Err(format!(
-                            "kernel {}: env {}: VAR=VALUE, VAR not one the rig sets itself ({})",
-                            k.label,
-                            quoted(e),
-                            RIG_ENV.join(", ")
-                        ));
+                    if !e.split_once('=').is_some_and(|(name, _)| identifier(name)) {
+                        return Err(format!("kernel {}: env {}: VAR=VALUE", k.label, quoted(e)));
                     }
                 }
             }
@@ -1540,7 +1441,6 @@ pub fn to_toml(t: &Ticket) -> String {
         format!("timeout = {}", r.timeout),
         format!("stall_s = {}", r.stall_s),
         format!("pin_vcpus = {}", r.pin_vcpus),
-        format!("kvm = {}", r.kvm),
         format!("append = {}", toml_text(&r.append)),
         format!("scratch = {{ fs = {}, iops = {} }}", toml_text(&r.scratch_fs), r.scratch_iops),
     ]);
@@ -1626,31 +1526,6 @@ pub fn to_toml(t: &Ticket) -> String {
     out.join("\n") + "\n"
 }
 
-/// Rows under their headers, each column as wide as its widest cell and two
-/// spaces apart, each line after `indent` and trimmed at its end.
-pub fn table(headers: &[&str], rows: &[Vec<String>], indent: &str) -> Vec<String> {
-    let mut width: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
-    for row in rows {
-        for (w, cell) in width.iter_mut().zip(row) {
-            *w = (*w).max(cell.chars().count());
-        }
-    }
-    let line = |cells: &[&str]| {
-        let mut s = indent.to_string();
-        for (i, (cell, w)) in cells.iter().zip(&width).enumerate() {
-            if i > 0 {
-                s.push_str("  ");
-            }
-            s.push_str(cell);
-            s.extend(std::iter::repeat_n(' ', w - cell.chars().count()));
-        }
-        s.trim_end().to_string()
-    };
-    let mut out = vec![line(headers)];
-    out.extend(rows.iter().map(|r| line(&r.iter().map(String::as_str).collect::<Vec<_>>())));
-    out
-}
-
 /// What show prints: The effective ticket, then each cell's merged
 /// expectation as comments, so the whole still reads as a ticket.
 pub fn shown(t: &Ticket) -> String {
@@ -1669,7 +1544,7 @@ pub fn shown(t: &Ticket) -> String {
         .collect();
     let headers: Vec<&str> = SHOWN.into_iter().chain(exits).collect();
     out.push_str(&format!("\n# cells: {}, each with its merged expectation\n", rows.len()));
-    for line in table(&headers, &rows, "") {
+    for line in table::plain(&headers, &rows, 0) {
         out.push_str(format!("# {line}").trim_end());
         out.push('\n');
     }

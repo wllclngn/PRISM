@@ -5,6 +5,7 @@ use std::io::Cursor;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{Duration, UNIX_EPOCH};
 
 use common::{as_helper, logged, message, role, fixture};
 use prism_core::log::{self, Level};
@@ -33,8 +34,6 @@ fn helper() {
             for (key, value) in log::child_env() {
                 println!("ENV {key}={}", value.to_string_lossy());
             }
-            let c = log::counts();
-            println!("COUNTS {} {} {} {}", c.debug, c.info, c.warn, c.error);
             log::finish();
         }
         "ask" => {
@@ -47,6 +46,10 @@ fn helper() {
         "lend" => {
             let file = std::env::var("PRISM_TEST_FILE").unwrap();
             log::into(file.as_ref(), || log::info("said after it"));
+        }
+        "dated" => {
+            let at = UNIX_EPOCH + Duration::from_secs(86_400);
+            println!("DATED={} STAMP={}", log::date_zone(at), log::stamp_at(at));
         }
         other => panic!("unknown role {other}"),
     }
@@ -129,6 +132,22 @@ fn an_error_is_told_in_the_kernels_words_without_its_number() {
 fn date(format: &str) -> String {
     let out = Command::new("date").arg(format).output().expect("date runs");
     String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A stamp is local time and names no zone, so a date says how far the box
+/// stood from UTC: Here a day past the epoch, on a box east of UTC by hours
+/// and a half, on one west of it and on one at it.
+#[test]
+fn a_date_says_how_far_its_box_stands_from_utc() {
+    for (zone, dated, stamp) in [
+        ("EAST-5:30", "1970-01-02 05:30:00 +0530", "19700102-053000"),
+        ("WEST8", "1970-01-01 16:00:00 -0800", "19700101-160000"),
+        ("UTC0", "1970-01-02 00:00:00 +0000", "19700102-000000"),
+    ] {
+        let out = as_helper("dated").env("TZ", zone).output().expect("the helper runs");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.lines().any(|line| line == format!("DATED={dated} STAMP={stamp}")), "{zone}: {said}");
+    }
 }
 
 #[test]
@@ -243,7 +262,6 @@ fn a_started_log_keeps_every_line_and_names_itself_last() {
     assert!(stdout.contains("ENV PRISM_CHILD=1"));
     assert!(stdout.contains("ENV PRISM_FLOOR=INFO"));
     assert!(stdout.contains(&format!("ENV PRISM_LOG={path}")));
-    assert!(stdout.contains("COUNTS 1 3 0 1"), "{stdout}");
 }
 
 /// A dead run's log is lent to what cleans up after it only while the
@@ -267,4 +285,30 @@ fn a_log_is_lent_only_while_its_folder_is_the_users_own() {
     fs::set_permissions(&runs, fs::Permissions::from_mode(0o777)).unwrap();
     lend();
     assert_eq!(kept(), ["said after it"], "and nothing more once others can write there");
+}
+
+/// A stamp at UTC is the calendar's whatever zone the box keeps.
+#[test]
+fn a_run_is_stamped_at_utc_by_the_calendar() {
+    for (secs, want) in [
+        (0, "19700101-000000Z"),
+        (946_684_799, "19991231-235959Z"),
+        (951_868_800, "20000301-000000Z"),
+        (1_709_210_096, "20240229-123456Z"),
+        (1_800_000_000, "20270115-080000Z"),
+        (4_102_444_800, "21000101-000000Z"),
+        (4_107_542_400, "21000301-000000Z"),
+    ] {
+        assert_eq!(log::stamp_utc(UNIX_EPOCH + Duration::from_secs(secs)), want, "{secs}");
+    }
+    let (earlier, later) = (log::stamp_utc(UNIX_EPOCH + Duration::from_secs(1_799_999_999)), log::stamp_utc(UNIX_EPOCH + Duration::from_secs(1_800_000_000)));
+    assert!(earlier < later, "a later run's name sorts after an earlier one's");
+}
+
+#[test]
+fn names_are_listed_as_a_sentence_lists_them() {
+    assert_eq!(log::listed::<&str>(&[]), "");
+    assert_eq!(log::listed(&["a"]), "a");
+    assert_eq!(log::listed(&["a", "b"]), "a and b");
+    assert_eq!(log::listed(&["a".to_string(), "b".to_string(), "c".to_string()]), "a, b and c");
 }

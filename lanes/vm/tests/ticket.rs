@@ -3,10 +3,11 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use common::fixture;
+use common::{fixture, load_ticket};
+use prism_vm::guest;
 use prism_vm::{
-    ENDING_PHASES, Expect, HOTPLUG_PHASES, Overrides, Scheduler, Ticket, TicketBench, is_ticket, load_ticket, overlaid, parse_kernel, parse_scheduler, read_ticket, shown, slug,
-    table, ticket_of, to_toml, validate_ticket,
+    ENDING_PHASES, Expect, HOTPLUG_PHASES, Overrides, Scheduler, Ticket, TicketBench, is_ticket, overlaid, parse_kernel, parse_scheduler, read_ticket, shown, slug,
+    ticket_of, to_toml, validate_ticket,
 };
 
 const HOME: &str = "/home/tester";
@@ -32,15 +33,30 @@ fn refusal(t: Result<Ticket, String>) -> String {
 }
 
 #[test]
-fn the_3966_ticket_shows_whole_and_still_reads_as_a_ticket() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ticket-3966.toml");
+fn one_mistake_reads_alike_in_a_ticket_and_in_a_guest_file() {
+    let ticket = |run: &str| refusal(ticket_of(format!("{}[run]\n{run}\n", base()).as_bytes(), Path::new("/w/t.toml"), home()));
+    let guest = |run: &str| guest::guest_of(&format!("name = \"g\"\n[image]\n[machine]\nmemory = \"2G\"\ncpus = 2\n[run]\n{run}\n"), Path::new("/w/guest.toml"), home()).expect_err("refused");
+    for (in_ticket, in_guest, wrong, kind) in [("reps", "bound", "\"3\"", "a whole number"), ("pin_vcpus", "root", "1", "true or false"), ("mem", "into", "7", "a string")] {
+        assert_eq!(ticket(&format!("{in_ticket} = {wrong}")), format!("[run] {in_ticket} = {wrong}: write it as {kind}"));
+        assert_eq!(guest(&format!("{in_guest} = {wrong}")), format!("[run] {in_guest} = {wrong}: write it as {kind}"));
+    }
+    let head = |said: String| said.split_once(": Its keys are ").expect("the keys it has follow").0.to_string();
+    assert_eq!(head(ticket("zeta = 1")), "[run] holds a key no ticket has, zeta");
+    assert_eq!(head(guest("zeta = 1")), "[run] holds a key no guest has, zeta");
+    assert_eq!(head(ticket("zeta = 1\nalpha = 2")), "[run] holds keys no ticket has, alpha, zeta");
+    assert_eq!(head(guest("zeta = 1\nalpha = 2")), "[run] holds keys no guest has, alpha, zeta");
+}
+
+#[test]
+fn a_whole_ticket_shows_whole_and_still_reads_as_a_ticket() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ticket.toml");
     let t = load_ticket(&path, home()).expect("the ticket holds");
     let source = fs::canonicalize(&path).unwrap().display().to_string();
-    let want = include_str!("fixtures/show-3966.txt").replace("# source = SOURCE", &format!("# source = {source}"));
+    let want = include_str!("fixtures/show.txt").replace("# source = SOURCE", &format!("# source = {source}"));
     assert_eq!(shown(&t), want);
     assert_eq!(t.cells().len(), 12);
     let read: toml::Table = toml::from_str(&shown(&t)).expect("the whole still reads as a ticket");
-    assert_eq!(read["ticket"]["id"].as_str(), Some("sched-ext/scx#3966"));
+    assert_eq!(read["ticket"]["id"].as_str(), Some("example/sched#12"));
 }
 
 #[test]
@@ -90,18 +106,18 @@ fn a_ticket_file_is_refused_where_it_breaks_a_rule() {
     let b = base();
     let kernel = format!("[[kernel]]\nlabel = \"k\"\nkind = \"git\"\nurl = \"u\"\nsha = \"{SHA}\"\n[[scheduler]]");
     let cases: Vec<(String, String)> = vec![
-        (b.replace("kind = \"git\"", "kind = \"git\"\nzeta = 1\nalpha = 2"), "kernel k: unknown keys ['alpha', 'zeta']".into()),
-        (b.clone() + "[run]\nsmpp = 4\n", "run: unknown keys ['smpp']".into()),
-        (b.clone() + "[run]\nsmp = 4.5\n", "run.smp = 4.5: expected a int".into()),
-        (b.clone() + "[run]\nkvm = 1\n", "run.kvm = 1: expected a bool".into()),
+        (b.replace("kind = \"git\"", "kind = \"git\"\nzeta = 1\nalpha = 2"), "kernel k holds keys no ticket has, alpha, zeta: Its keys are label, kind, url, sha, ref, mirrors, config, cc, env, image, modules, note".into()),
+        (b.clone() + "[run]\nsmpp = 4\n", "[run] holds a key no ticket has, smpp: Its keys are smp, threads, sockets, numa, mem, duration, reps, phases, attach_hold_s, timeout, stall_s, pin_vcpus, append, scratch".into()),
+        (b.clone() + "[run]\nsmp = 4.5\n", "[run] smp = 4.5: write it as a whole number".into()),
+        (b.clone() + "[run]\npin_vcpus = 1\n", "[run] pin_vcpus = 1: write it as true or false".into()),
         (b.replace("id = \"t\"", ""), "ticket.id is required".into()),
         ("[ticket]\nid = \"t\"\n[kernel]\nlabel = \"k\"\n".into(), "kernel: write each one as a [[kernel]] table".into()),
         ("ticket = 5\n".into(), "ticket PATH: [ticket], [run] and [bench] are tables".into()),
         ("bench = \"scale\"\n".to_string() + &b, "ticket PATH: [ticket], [run] and [bench] are tables".into()),
-        (b.replace("[[scheduler]]", &kernel), "duplicate kernel labels: ['k']".into()),
+        (b.replace("[[scheduler]]", &kernel), "duplicate kernel labels: k".into()),
         (
             b.clone() + "[[expect]]\nkernels = [\"k\", \"q\"]\nschedulers = [\"p\"]\nattach = \"ok\"\n",
-            "expect names unknown labels: ['p', 'q']".into(),
+            "expect names unknown labels: p and q".into(),
         ),
         (b.replace("[ticket]\nid = \"t\"\n", "[ticket]\nid = \"t\"\n[run]\nsmp = 6\nthreads = 4\n"), "run.smp 6 is not a multiple of numa*threads = 4".into()),
         (b.clone() + "[run]\nsmp = 12\nthreads = 2\nsockets = 4\n", "run.smp 12 is not a multiple of sockets*threads = 8".into()),
@@ -109,8 +125,8 @@ fn a_ticket_file_is_refused_where_it_breaks_a_rule() {
         (b.clone() + "[run]\nsockets = -2\n", "run.sockets -2 is the guest's sockets, or 0 for one a NUMA node".into()),
         (b.replace("kind = \"none\"", "kind = \"none\"\ninputs = [\"/a\"]"), "scheduler s: inputs are for cargo builds".into()),
         (b.replace("kind = \"none\"", "kind = \"rpm\""), "scheduler s: kind is cargo, binary or none".into()),
-        (b.clone() + "[run]\nscratch = \"xfs\"\n", "run.scratch = \"xfs\": expected a table".into()),
-        (b.clone() + "[run]\nscratch = { fs = \"xfs\", size = \"4G\" }\n", "run.scratch: unknown keys ['size']".into()),
+        (b.clone() + "[run]\nscratch = \"xfs\"\n", "[run] scratch = \"xfs\": write it as a table".into()),
+        (b.clone() + "[run]\nscratch = { fs = \"xfs\", size = \"4G\" }\n", "[run.scratch] holds a key no ticket has, size: Its keys are fs, iops".into()),
         (b.clone() + "[run]\nscratch = { fs = \"btrfs\" }\n", "run.scratch.fs 'btrfs' is no file system PRISM makes on the scratch disk: ext4 or xfs".into()),
         (b.clone() + "[run]\nscratch = { iops = -1 }\n", "run.scratch.iops -1 is the operations a second the scratch disk is throttled to, or 0 for no throttle".into()),
         (b.clone() + "[run]\nscratch = { fs = \"xfs\" }\n", "k: run.scratch.fs is xfs, which a kernel built here mounts only with CONFIG_XFS_FS=y among its config lines".into()),
@@ -170,12 +186,8 @@ fn a_kernel_or_scheduler_is_held_to_its_kind_s_rules() {
         ("k=git:https://e@abc".into(), "s=none".into(), "kernel k: sha must be the full 40-hex commit".into()),
         (format!("k=git:{SHA}"), "s=none".into(), "kernel k: git kernels need url".into()),
         (format!("{git},cc=icc"), "s=none".into(), "kernel k: cc is gcc or clang".into()),
-        (
-            format!("{git},env=KCC=gcc"),
-            "s=none".into(),
-            "kernel k: env 'KCC=gcc': VAR=VALUE, VAR not one the rig sets itself (HOST_GID, HOST_UID, KCC, KLOCALVERSION)".into(),
-        ),
-        (format!("{git},env=1X=y"), "s=none".into(), "kernel k: env '1X=y': VAR=VALUE, VAR not one the rig sets itself (HOST_GID, HOST_UID, KCC, KLOCALVERSION)".into()),
+        (format!("{git},env=1X=y"), "s=none".into(), "kernel k: env '1X=y': VAR=VALUE".into()),
+        (format!("{git},env=KCC"), "s=none".into(), "kernel k: env 'KCC': VAR=VALUE".into()),
         ("k=image:/nonexistent/bzImage".into(), "s=none".into(), "kernel k: image '/nonexistent/bzImage' not found".into()),
         (format!("k=image:{},modules=/nonexistent", image.display()), "s=none".into(), "kernel k: modules '/nonexistent' not a directory".into()),
         (git.clone(), "s=cargo:,bin=b".into(), "scheduler s: cargo needs a commit with repo or url, or a worktree".into()),
@@ -288,11 +300,11 @@ fn the_command_line_replaces_a_label_in_place_narrows_the_matrix_and_lays_each_r
     assert_eq!((o.run.reps, o.run.smp, o.run.threads, o.run.mem.as_str(), o.run.stall_s), (3, 4, 1, "2048M", 0));
     assert_eq!((o.run.duration, o.run.timeout, o.run.pin_vcpus), (20, 1800, false), "a field not given keeps the ticket's");
     let unknown = Overrides { only_kernels: vec!["nope".into(), "k".into(), "also".into()], ..Overrides::default() };
-    assert_eq!(refusal(overlaid(t.clone(), &unknown)), "--only-kernel: unknown labels ['also', 'nope']; known: k, k2");
+    assert_eq!(refusal(overlaid(t.clone(), &unknown)), "--only-kernel: unknown labels also and nope; known: k, k2");
     let run = |o: Overrides| refusal(overlaid(t.clone(), &o));
     let known = "veristat, attach, strand, ioflood, idleping, lockblock, affinity, mixed, detach, and where named narrow, offline, flap, widen, stall, sysrq";
     assert_eq!(run(Overrides { phases: Some(Vec::new()), ..Overrides::default() }), format!("run.phases is empty; name at least one of {known}"));
-    assert_eq!(run(Overrides { phases: Some(vec!["attach".into(), "warp".into(), "boot".into()]), ..Overrides::default() }), format!("unknown phases ['boot', 'warp']; known: {known}"));
+    assert_eq!(run(Overrides { phases: Some(vec!["attach".into(), "warp".into(), "boot".into()]), ..Overrides::default() }), format!("unknown phases boot and warp; known: {known}"));
     // A hotplug phase runs where it is named, and is held to what it needs:
     // A detach for flap to race, a narrow for widen to undo, a second CPU to
     // take offline and, under a scheduler of the ticket's, its attach.
@@ -436,8 +448,8 @@ fn a_ticket_s_bench_stands_in_the_load_phases_place_and_is_held_to_its_rules() {
     let bench = |table: &str| refusal(read(&format!("[bench]\n{table}\n")));
     assert_eq!(bench("name = \"\""), "bench.name is one of PRISM's benches by its name, or a bench file's path");
     assert_eq!(bench("cells = [\"ipc\"]"), "bench.name is one of PRISM's benches by its name, or a bench file's path");
-    assert_eq!(bench("name = \"scale\"\nzeta = 1"), "bench: unknown keys ['zeta']");
-    assert_eq!(bench("name = \"scale\"\niterations = \"3\""), "bench.iterations = \"3\": expected a int");
+    assert_eq!(bench("name = \"scale\"\nzeta = 1"), "[bench] holds a key no ticket has, zeta: Its keys are name, cells, iterations, probes, maps, trace");
+    assert_eq!(bench("name = \"scale\"\niterations = \"3\""), "[bench] iterations = \"3\": write it as a whole number");
     assert_eq!(bench("name = \"scale\"\ncells = [\"a b\"]"), "bench.cells 'a b': A cell is named by one word");
     assert_eq!(bench("name = \"scale\"\ncells = [\"a,b\"]"), "bench.cells 'a,b': A cell is named by one word");
     assert_eq!(bench("name = \"scale\"\nprobes = [\"\"]"), "bench.probes '': A probe set is named by one word");
@@ -605,7 +617,7 @@ fn the_effective_ticket_escapes_what_toml_must_and_reads_back_as_the_same_ticket
     t.run.append = "nohz_full=1-11 dyndbg=\"file a.c +p\"".into();
     t.run.scratch_iops = 50;
     let text = to_toml(&t);
-    assert!(text.contains("kvm = true\nappend = \"nohz_full=1-11 dyndbg=\\\"file a.c +p\\\"\"\nscratch = { fs = \"ext4\", iops = 50 }\n\n[[kernel]]\n"), "{text}");
+    assert!(text.contains("pin_vcpus = false\nappend = \"nohz_full=1-11 dyndbg=\\\"file a.c +p\\\"\"\nscratch = { fs = \"ext4\", iops = 50 }\n\n[[kernel]]\n"), "{text}");
     assert!(text.starts_with("[ticket]\nid = \"id \\\"q\\\" \\\\ back\"\nurl = \"\"\ntitle = \"\"\n# source = cli\n\n[run]\n"), "{text}");
     assert!(text.contains("note = \"x\\u0001y\\u007fz\\tw\"\n"), "{text}");
     assert!(text.contains("[[scheduler]]\nlabel = \"s\"\nkind = \"binary\"\npath = \".\"\n"), "{text}");
@@ -615,9 +627,7 @@ fn the_effective_ticket_escapes_what_toml_must_and_reads_back_as_the_same_ticket
 }
 
 #[test]
-fn a_table_pads_each_column_to_its_widest_cell_and_trims_each_line_and_a_slug_names_a_run_directory() {
-    let rows = vec![vec!["xxx".to_string(), "y".to_string()], vec!["z".to_string(), String::new()]];
-    assert_eq!(table(&["a", "bb"], &rows, "  "), ["  a    bb", "  xxx  y", "  z"]);
+fn a_slug_names_a_run_directory() {
     assert_eq!(slug("sched-ext/scx#3966"), "sched-ext-scx-3966");
     assert_eq!(slug("a  b__c.d"), "a-b__c.d");
     assert_eq!(slug("/#/"), "x");

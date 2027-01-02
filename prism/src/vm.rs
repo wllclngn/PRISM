@@ -1,13 +1,15 @@
-//! prism vm: The one doorway to a QEMU guest, and vm-matrix's command line.
+//! prism vm: The one doorway to a QEMU guest, and a ticket's command line.
 
 use std::ffi::OsString;
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use prism_capture::Envelope;
 use prism_capture::compare as pc;
-use prism_core::guard;
-use prism_core::line::{self, Asks};
+use prism_core::line::Asks;
 use prism_core::log::{self, Level};
+use prism_core::paths;
 use prism_core::tools::{self, SUBLIMATION};
 use prism_core::user::{self, User};
 use prism_records::Layout;
@@ -20,9 +22,10 @@ use prism_work::Staged;
 
 use crate::guests::{Given, Written};
 use crate::json::Json;
-use crate::words;
+use crate::words::{self, Flag, Forms};
+use crate::{Ends, Stop};
 
-const USAGE: &str = "usage: prism vm FORM [OPTIONS] GUEST.toml [CMD...]
+const USAGE_HEAD: &str = "usage: prism vm FORM [OPTIONS] GUEST.toml [CMD...]
        prism vm FORM TICKET [OPTIONS]
 
   The one doorway to a QEMU guest. A guest is a file in its project's tree: Arch's cloud image
@@ -55,26 +58,9 @@ forms:
   0 on anything else, such as guest-reset for a guest that panicked and reset; qemu-rcN where
   QEMU exited N; timeout past the bound; and stall for a guest stopped as frozen.
 
-options, ahead of GUEST.toml, every word after it being CMD's own:
-      --push DIR              one more tree to push, after the file's; repeatable (run, drive,
-                              shell)
-      --out DIR               the run's folder, in place of /tmp/prism/vm/NAME/STAMP (run, drive)
-      --montauk ARGS          CMD recorded in the guest by this box's montauk, from ahead of CMD's
-                              start to its end: ARGS is montauk's own, --trace PATTERN among it,
-                              as in '--trace make --trace-syscall-set'. The capture comes back as
-                              events.bin in the run's folder, what montauk printed beside it as
-                              montauk.log (run, drive)
-      --probes LIST           montauk's probe sets --montauk's recording arms: storm, resched,
-                              dsq and placed (run, drive)
-      --json                  the log on stderr, and one document on stdout where the run
-                              reached CMD, or a kernel's guest ran (run, drive)
-      --after LIST, --job NAME, --later
-                              the run's place in the line for the box, as prism --help says; a
-                              ticket's too (build, run, drive, shell)
-  -q, --quiet                 warnings and errors only
-  -v, --verbose               debug lines too
-  -h, --help                  this text
+options, ahead of GUEST.toml, every word after it being CMD's own:";
 
+const USAGE_TICKET: &str = "
 the guest file:
   name = \"NAME\"               what its images are kept under, and its hostname
   [image]                     disk = \"30G\", what the image's disk grows to; packages = [...];
@@ -111,13 +97,13 @@ the guest file:
                               once the console has started, before the guest is stopped as
                               frozen
 
-  vm-matrix: Each kernel a ticket names booted with each of its schedulers loaded, every
+  A ticket: Each kernel it names booted with each of its schedulers loaded, every
   pairing one cell held to what the ticket expects of it. TICKET is a ticket file, or - with
   --ticket-id for a matrix the --kernel and --scheduler flags give whole. A cell boots on the
   kernel's guest above: Its kernel and its scheduler built on this box, the scheduler in the
   image beside PRISM's own first process and this box's montauk, veristat run over the exact
   objects the binary loads, and what the guest sends kept in the run's folder under
-  ~/.cache/prism/vm-matrix/tickets. The image holds PRISM's workloads too, on PATH as
+  ~/.cache/prism/vm/tickets. The image holds PRISM's workloads too, on PATH as
   prism-probe, prism-work, prism-game and prism-load, the programs a bench runs on the box.
 
   A ticket that names a bench, by --bench or a [bench] table, runs its cells in every guest: As
@@ -173,68 +159,9 @@ a ticket may also say:
   [[expect]]                  exit = \"0\", how the scheduler's program ends, however it was
                               ended: A status, nonzero for any but 0, or a signal, sig6
 
-a ticket's options:
-      --keep-build            a kernel's worktree and objects stay once it is built (build, run)
-      --json                  the log on stderr, and one document on stdout: Each cell's
-                              verdict, with its verifier counts, and where a run read a bench
-                              each kernel's report and metrics (run, report)
-      --ticket-id ID          the ticket's id for -, or a new id for a ticket file
-      --kernel SPEC           a kernel, replacing the ticket's of its label or joining the
-                              matrix; repeatable: LABEL=git:URL@SHA[#REF] with mirror=,
-                              config=, env=, cc= and note=; LABEL=image:PATH with modules=
-                              and note=; or LABEL=running, the kernel this box runs, with
-                              note=, each option after a comma and no value holding one. A
-                              ticket's [[kernel]] says the same as kind = \"running\"
-      --scheduler SPEC        a scheduler, as --kernel: LABEL=cargo:DIR, a worktree as it
-                              stands, or LABEL=cargo:REPO@COMMIT[:SUBDIR], REPO a remote or a
-                              local repository, with bin=, pkg=, ops=, ref=, note=, arg=,
-                              sha256=RELPATH:HEX, mirror=, input= and preset=;
-                              LABEL=binary:PATH with obj=, arg=, ops=, note=, sha256= and
-                              preset=; or LABEL=none, the kernel's own, with arg=, ops= and
-                              note=
-      --only-kernel LIST      the matrix narrowed to these kernel labels; repeatable
-      --only-scheduler LIST   the matrix narrowed to these scheduler labels; repeatable
-      --reps N                runs of each cell: 1 with a bench, whose iterations are its runs
-      --duration SECS         seconds a load phase holds for
-      --smp N                 the guest's CPUs
-      --threads N             SMT threads a guest core
-      --sockets N             the guest's sockets, one a NUMA node unless given and a multiple
-                              of --numa: The way to more last-level caches than nodes
-      --numa N                the guest's NUMA nodes
-      --mem SIZE              the guest's memory as qemu's -m takes it, such as 4G or 4096M
-      --phases LIST           these of the guest's phases: veristat, attach, strand, ioflood,
-                              idleping, lockblock, affinity, mixed and detach. Four more run
-                              only where named, each a CPU hotplug beside the scheduler:
-                              narrow, the upper half of the CPUs offline ahead of the attach;
-                              offline, one down under load for the duration and no less than
-                              12 s, then back; flap, one down and back over and over while
-                              the detach runs; and widen, every CPU back after the detach.
-                              Two more end the scheduler in detach's place, and hold where the
-                              kernel gives that as its reason and the scheduler's program then
-                              leaves by itself: stall, a real-time thread over one of its tasks
-                              on one CPU until the kernel's own watchdog puts it out; and
-                              sysrq, SysRq-S, the clean way out. bench is a ticket's bench, and
-                              stands wherever the ticket names one
-      --bench NAME            the bench whose cells run in each guest: One PRISM carries, or a
-                              bench file's path
-      --cells LIST            these of the bench's cells
-      --iterations N          timed runs of each cell in one boot, the bench's own unless given
-      --probes LIST           montauk's probe sets each draw arms beside its cell's own
-      --maps LIST             fields of the scheduler's BPF maps, each MAP or MAP.FIELD, read
-                              in the guest once a second over each run, beside its cell's own
-      --no-trace              no recorded draw
-      --plan                  the run the ticket's bench would make, with nothing built or
-                              booted: Each boot's pass as prism bench --plan counts one arm at
-                              the guest's width, beside the bound --timeout gives the cell;
-                              with --json, one document (run)
-      --timeout SECS          wall seconds for one cell, its boot included
-      --stall SECS            seconds without output on any port that reap a guest: 0 never,
-                              else at least 60
-      --pin-vcpus             each vCPU on a host CPU of its own
-  -q, --quiet                 warnings and errors only
-  -v, --verbose               debug lines too
-  -h, --help                  this text
+a ticket's options:";
 
+const USAGE_TAIL: &str = "
 exit status: 0 when every part held: check where a run can go ahead, build where the guest is
 provisioned, run and drive where CMD exited 0, a kernel's run where its guest powered itself
 off, and a ticket's run and report where every cell matches what the ticket expects and its
@@ -273,6 +200,7 @@ struct Opts {
 }
 
 /// What a form that takes a guest file is asked.
+#[derive(Default)]
 struct Asked {
     form: String,
     file: PathBuf,
@@ -287,13 +215,131 @@ struct Asked {
     floor: Level,
 }
 
-/// The labels of a repeatable LIST flag, each value split at its commas.
-fn labels(into: &mut Vec<String>, value: &str) {
-    into.extend(value.split(',').filter(|x| !x.is_empty()).map(String::from));
+/// The forms that run a command beside or in a guest.
+const RUNS: Forms = &["run", "drive"];
+/// A guest file's forms that take a place in the line.
+const STARTS: Forms = &["build", "run", "drive", "shell"];
+/// A ticket's forms that build.
+const BUILDS: Forms = &["build", "run"];
+
+/// Every option of a guest file's forms, in the usage text's order, with
+/// the forms that take it: None for one every form takes.
+const GUEST: &[Flag<Asked, Forms>] = &[
+    Flag::valued(&["--push"], &["run", "drive", "shell"], |a, v| words::add(&mut a.push, PathBuf::from(v)), "      --push DIR              one more tree to push, after the file's; repeatable (run, drive,
+                              shell)"),
+    Flag::valued(&["--out"], RUNS, |a, v| words::set(&mut a.out, PathBuf::from(v)), "      --out DIR               the run's folder, in place of /tmp/prism/vm/NAME/STAMP (run, drive)"),
+    Flag::valued(&["--montauk"], RUNS, montauk, "      --montauk ARGS          CMD recorded in the guest by this box's montauk, from ahead of CMD's
+                              start to its end: ARGS is montauk's own, --trace PATTERN among it,
+                              as in '--trace make --trace-syscall-set'. The capture comes back as
+                              events.bin in the run's folder, what montauk printed beside it as
+                              montauk.log (run, drive)"),
+    Flag::valued(&["--probes"], RUNS, |a, v| prism_capture::probe_sets(&v).map(|sets| a.armed = prism_capture::probe_env(&sets)).map_err(|e| format!("--probes: {e}")), "      --probes LIST           montauk's probe sets --montauk's recording arms: storm, resched,
+                              dsq and placed (run, drive)"),
+    Flag::alone(&["--json"], RUNS, |a| a.json = true, "      --json                  the log on stderr, and one document on stdout where the run
+                              reached CMD, or a kernel's guest ran (run, drive)"),
+    Flag::valued(&["--after"], STARTS, |a, v| words::line(&mut a.line, "--after", v), "      --after LIST, --job NAME, --later
+                              the run's place in the line for the box, as prism --help says; a
+                              ticket's too (build, run, drive, shell)"),
+    Flag::valued(&["--job"], STARTS, |a, v| words::line(&mut a.line, "--job", v), ""),
+    Flag::alone(&["--later"], STARTS, |a| a.line.later = true, ""),
+    Flag::alone(&["-q", "--quiet"], &[], |a| a.floor = Level::Warn, "  -q, --quiet                 warnings and errors only"),
+    Flag::alone(&["-v", "--verbose"], &[], |a| a.floor = Level::Debug, "  -v, --verbose               debug lines too"),
+    Flag::help(&["-h", "--help"], &[], "  -h, --help                  this text"),
+];
+
+/// Every option of a ticket's forms, as GUEST holds a guest file's, and
+/// after them the line's, which the usage text says with a guest file's.
+const TICKET: &[Flag<Opts, Forms>] = &[
+    Flag::alone(&["--keep-build"], BUILDS, |o| o.keep_build = true, "      --keep-build            a kernel's worktree and objects stay once it is built (build, run)"),
+    Flag::alone(&["--json"], &["run", "report"], |o| o.json = true, "      --json                  the log on stderr, and one document on stdout: Each cell's
+                              verdict, with its verifier counts, and where a run read a bench
+                              each kernel's report and metrics (run, report)"),
+    Flag::valued(&["--ticket-id"], &[], |o, v| words::set(&mut o.ticket_id, v), "      --ticket-id ID          the ticket's id for -, or a new id for a ticket file"),
+    Flag::valued(&["--kernel"], &[], |o, v| words::add(&mut o.kernels, v), "      --kernel SPEC           a kernel, replacing the ticket's of its label or joining the
+                              matrix; repeatable: LABEL=git:URL@SHA[#REF] with mirror=,
+                              config=, env=, cc= and note=; LABEL=image:PATH with modules=
+                              and note=; or LABEL=running, the kernel this box runs, with
+                              note=, each option after a comma and no value holding one. A
+                              ticket's [[kernel]] says the same as kind = \"running\""),
+    Flag::valued(&["--scheduler"], &[], |o, v| words::add(&mut o.schedulers, v), "      --scheduler SPEC        a scheduler, as --kernel: LABEL=cargo:DIR, a worktree as it
+                              stands, or LABEL=cargo:REPO@COMMIT[:SUBDIR], REPO a remote or a
+                              local repository, with bin=, pkg=, ops=, ref=, note=, arg=,
+                              sha256=RELPATH:HEX, mirror=, input= and preset=;
+                              LABEL=binary:PATH with obj=, arg=, ops=, note=, sha256= and
+                              preset=; or LABEL=none, the kernel's own, with arg=, ops= and
+                              note="),
+    Flag::valued(&["--only-kernel"], &[], |o, v| more(&mut o.over.only_kernels, &v), "      --only-kernel LIST      the matrix narrowed to these kernel labels; repeatable"),
+    Flag::valued(&["--only-scheduler"], &[], |o, v| more(&mut o.over.only_schedulers, &v), "      --only-scheduler LIST   the matrix narrowed to these scheduler labels; repeatable"),
+    Flag::valued(&["--reps"], &[], |o, v| words::set(&mut o.over.reps, count("--reps", &v)?), "      --reps N                runs of each cell: 1 with a bench, whose iterations are its runs"),
+    Flag::valued(&["--duration"], &[], |o, v| words::set(&mut o.over.duration, count("--duration", &v)?), "      --duration SECS         seconds a load phase holds for"),
+    Flag::valued(&["--smp"], &[], |o, v| words::set(&mut o.over.smp, count("--smp", &v)?), "      --smp N                 the guest's CPUs"),
+    Flag::valued(&["--threads"], &[], |o, v| words::set(&mut o.over.threads, count("--threads", &v)?), "      --threads N             SMT threads a guest core"),
+    Flag::valued(&["--sockets"], &[], |o, v| words::set(&mut o.over.sockets, count("--sockets", &v)?), "      --sockets N             the guest's sockets, one a NUMA node unless given and a multiple
+                              of --numa: The way to more last-level caches than nodes"),
+    Flag::valued(&["--numa"], &[], |o, v| words::set(&mut o.over.numa, count("--numa", &v)?), "      --numa N                the guest's NUMA nodes"),
+    Flag::valued(&["--mem"], &[], |o, v| words::set(&mut o.over.mem, v), "      --mem SIZE              the guest's memory as qemu's -m takes it, such as 4G or 4096M"),
+    Flag::valued(&["--phases"], &[], |o, v| words::set(&mut o.over.phases, labels(&v)), "      --phases LIST           these of the guest's phases: veristat, attach, strand, ioflood,
+                              idleping, lockblock, affinity, mixed and detach. Four more run
+                              only where named, each a CPU hotplug beside the scheduler:
+                              narrow, the upper half of the CPUs offline ahead of the attach;
+                              offline, one down under load for the duration and no less than
+                              12 s, then back; flap, one down and back over and over while
+                              the detach runs; and widen, every CPU back after the detach.
+                              Two more end the scheduler in detach's place, and hold where the
+                              kernel gives that as its reason and the scheduler's program then
+                              leaves by itself: stall, a real-time thread over one of its tasks
+                              on one CPU until the kernel's own watchdog puts it out; and
+                              sysrq, SysRq-S, the clean way out. bench is a ticket's bench, and
+                              stands wherever the ticket names one"),
+    Flag::valued(&["--bench"], &[], |o, v| words::set(&mut o.over.bench, v), "      --bench NAME            the bench whose cells run in each guest: One PRISM carries, or a
+                              bench file's path"),
+    Flag::valued(&["--cells"], &[], |o, v| words::set(&mut o.over.bench_cells, labels(&v)), "      --cells LIST            these of the bench's cells"),
+    Flag::valued(&["--iterations"], &[], |o, v| words::set(&mut o.over.bench_iterations, count("--iterations", &v)?), "      --iterations N          timed runs of each cell in one boot, the bench's own unless given"),
+    Flag::valued(&["--probes"], &[], |o, v| words::set(&mut o.over.bench_probes, labels(&v)), "      --probes LIST           montauk's probe sets each draw arms beside its cell's own"),
+    Flag::valued(&["--maps"], &[], |o, v| words::set(&mut o.over.bench_maps, labels(&v)), "      --maps LIST             fields of the scheduler's BPF maps, each MAP or MAP.FIELD, read
+                              in the guest once a second over each run, beside its cell's own"),
+    Flag::alone(&["--no-trace"], &[], |o| o.over.bench_trace = Some(false), "      --no-trace              no recorded draw"),
+    Flag::alone(&["--plan"], &["run"], |o| o.plan = true, "      --plan                  the run the ticket's bench would make, with nothing built or
+                              booted: Each boot's pass as prism bench --plan counts one arm at
+                              the guest's width, beside the bound --timeout gives the cell;
+                              with --json, one document (run)"),
+    Flag::valued(&["--timeout"], &[], |o, v| words::set(&mut o.over.timeout, count("--timeout", &v)?), "      --timeout SECS          wall seconds for one cell, its boot included"),
+    Flag::valued(&["--stall"], &[], |o, v| words::set(&mut o.over.stall_s, count("--stall", &v)?), "      --stall SECS            seconds without output on any port that reap a guest: 0 never,
+                              else at least 60"),
+    Flag::alone(&["--pin-vcpus"], &[], |o| o.over.pin_vcpus = Some(true), "      --pin-vcpus             each vCPU on a host CPU of its own"),
+    Flag::alone(&["-q", "--quiet"], &[], |o| o.floor = Level::Warn, "  -q, --quiet                 warnings and errors only"),
+    Flag::alone(&["-v", "--verbose"], &[], |o| o.floor = Level::Debug, "  -v, --verbose               debug lines too"),
+    Flag::help(&["-h", "--help"], &[], "  -h, --help                  this text"),
+    Flag::valued(&["--after"], BUILDS, |o, v| words::line(&mut o.line, "--after", v), ""),
+    Flag::valued(&["--job"], BUILDS, |o, v| words::line(&mut o.line, "--job", v), ""),
+    Flag::alone(&["--later"], BUILDS, |o| o.line.later = true, ""),
+];
+
+fn montauk(a: &mut Asked, given: String) -> Result<(), String> {
+    let words = prism_arms::split(&given).map_err(|e| format!("--montauk: {e}"))?;
+    match recording::words_refusal(&words) {
+        Some(why) => Err(why),
+        None => words::set(&mut a.montauk, words),
+    }
+}
+
+/// The labels of a LIST, split at its commas.
+fn labels(value: &str) -> Vec<String> {
+    value.split(',').filter(|x| !x.is_empty()).map(String::from).collect()
+}
+
+/// A repeatable LIST's labels, after the ones given before it.
+fn more(into: &mut Vec<String>, value: &str) -> Result<(), String> {
+    into.extend(labels(value));
+    Ok(())
 }
 
 fn count(flag: &str, v: &str) -> Result<i64, String> {
     v.parse().map_err(|_| format!("{flag} {v}: a whole number"))
+}
+
+fn usage() -> String {
+    format!("{USAGE_HEAD}\n{}\n{USAGE_TICKET}\n{}\n{USAGE_TAIL}", words::lines(GUEST), words::lines(TICKET))
 }
 
 /// The words after `prism vm`, read as a ticket's form reads them: The
@@ -306,72 +352,27 @@ struct Read {
 }
 
 /// One word of a ticket's command line read into `o`, with the value an
-/// option takes after it: Whether the word asks for the usage.
-fn word(text: &str, rest: &mut std::slice::Iter<'_, OsString>, o: &mut Opts, ticket: &mut Option<String>) -> Result<bool, String> {
-    let (flag, written) = words::option(text);
-    let mut value = |name: &str| words::value(name, written, rest);
-    if o.line.option(flag, || value(flag))? {
-        return Ok(false);
+/// option takes after it: The option, where the word gives one.
+fn word(text: &str, rest: &mut std::slice::Iter<'_, OsString>, o: &mut Opts, ticket: &mut Option<String>) -> Result<Option<&'static Flag<Opts, Forms>>, String> {
+    if let Some(flag) = words::read(TICKET, text, rest, o)? {
+        return Ok(Some(flag));
     }
-    let r = &mut o.over;
-    match flag {
-        "-h" | "--help" => return Ok(true),
-        "-q" | "--quiet" => o.floor = Level::Warn,
-        "-v" | "--verbose" => o.floor = Level::Debug,
-        "--keep-build" => o.keep_build = true,
-        "--plan" => o.plan = true,
-        "--json" => o.json = true,
-        "--ticket-id" => o.ticket_id = Some(value(flag)?),
-        "--kernel" => o.kernels.push(value(flag)?),
-        "--scheduler" => o.schedulers.push(value(flag)?),
-        "--only-kernel" => labels(&mut r.only_kernels, &value(flag)?),
-        "--only-scheduler" => labels(&mut r.only_schedulers, &value(flag)?),
-        "--reps" => r.reps = Some(count(flag, &value(flag)?)?),
-        "--duration" => r.duration = Some(count(flag, &value(flag)?)?),
-        "--smp" => r.smp = Some(count(flag, &value(flag)?)?),
-        "--threads" => r.threads = Some(count(flag, &value(flag)?)?),
-        "--sockets" => r.sockets = Some(count(flag, &value(flag)?)?),
-        "--numa" => r.numa = Some(count(flag, &value(flag)?)?),
-        "--timeout" => r.timeout = Some(count(flag, &value(flag)?)?),
-        "--stall" => r.stall_s = Some(count(flag, &value(flag)?)?),
-        "--mem" => r.mem = Some(value(flag)?),
-        "--phases" => {
-            let mut phases = Vec::new();
-            labels(&mut phases, &value(flag)?);
-            r.phases = Some(phases);
+    let (name, written) = words::option(text);
+    // A guest file's own, read with its value so the word after it is
+    // still the one in the TICKET's place.
+    if let Some(guest) = words::flag(GUEST, name) {
+        if guest.reads_value() {
+            words::value(name, written, rest)?;
         }
-        "--pin-vcpus" => r.pin_vcpus = Some(true),
-        "--bench" => r.bench = Some(value(flag)?),
-        "--cells" => {
-            let mut cells = Vec::new();
-            labels(&mut cells, &value(flag)?);
-            r.bench_cells = Some(cells);
-        }
-        "--iterations" => r.bench_iterations = Some(count(flag, &value(flag)?)?),
-        // A guest file's too, where it arms the recording --montauk makes.
-        "--probes" => {
-            let mut probes = Vec::new();
-            labels(&mut probes, &value(flag)?);
-            r.bench_probes = Some(probes);
-        }
-        "--maps" => {
-            let mut maps = Vec::new();
-            labels(&mut maps, &value(flag)?);
-            r.bench_maps = Some(maps);
-        }
-        "--no-trace" => r.bench_trace = Some(false),
-        // A guest file's own, read with its value so the word after it is
-        // still the one in the TICKET's place.
-        "--push" | "--out" | "--montauk" => {
-            value(flag)?;
-            return Err(format!("{flag} goes with a guest file, not a ticket"));
-        }
+        return Err(format!("{name} goes with a guest file, not a ticket"));
+    }
+    match name {
         f if f.starts_with('-') && f != "-" => return Err(format!("unknown option {f}")),
         w if o.sub.is_empty() => o.sub = w.to_string(),
         w if ticket.is_none() => *ticket = Some(w.to_string()),
         w => return Err(format!("unexpected argument {w}")),
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Every word read as a ticket's form reads it. A word that cannot be is
@@ -393,6 +394,7 @@ fn parse(args: &[OsString]) -> Read {
         floor: Level::Info,
     };
     let (mut ticket, mut wrong, mut help) = (None, None, false);
+    let mut given = Vec::new();
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         let read = match arg.to_str() {
@@ -400,11 +402,12 @@ fn parse(args: &[OsString]) -> Read {
             None => Err(format!("{} is not UTF-8", arg.to_string_lossy())),
         };
         match read {
-            Ok(true) if wrong.is_none() => {
+            Ok(Some(flag)) if flag.helps() && wrong.is_none() => {
                 help = true;
                 break;
             }
-            Ok(_) => {}
+            Ok(Some(flag)) => given.push(flag),
+            Ok(None) => {}
             Err(e) => {
                 wrong.get_or_insert(e);
             }
@@ -412,18 +415,15 @@ fn parse(args: &[OsString]) -> Read {
     }
     let form = o.sub.clone();
     let sub = form.as_str();
-    let asked = match (wrong, ticket.clone()) {
-        (Some(e), _) => Err(e),
+    let asked = match (wrong, ticket.clone(), given.iter().find_map(|flag| flag.refused(sub))) {
+        (Some(e), ..) => Err(e),
         _ if help => Ok(None),
         _ if sub.is_empty() => Err("no subcommand given".into()),
         _ if !TICKET_FORMS.contains(&sub) => Err(format!("unknown subcommand {sub}")),
-        (None, None) => Err(format!("{sub} takes a TICKET: a ticket file, or - with --ticket-id")),
-        (None, Some(_)) if o.json && !matches!(sub, "run" | "report") => Err(format!("--json goes with run and report, not {sub}")),
-        (None, Some(_)) if o.keep_build && !matches!(sub, "build" | "run") => Err(format!("--keep-build goes with build and run, not {sub}")),
-        (None, Some(_)) if o.plan && sub != "run" => Err(format!("--plan goes with run, not {sub}")),
-        (None, Some(_)) if o.plan && (o.keep_build || o.line.given().is_some()) => Err(format!("--plan runs nothing, and {} is a run's", if o.keep_build { "--keep-build" } else { o.line.given().unwrap_or_default() })),
-        (None, Some(_)) if o.line.given().is_some() && !matches!(sub, "build" | "run") => Err(format!("{} goes with build and run, not {sub}", o.line.given().unwrap_or_default())),
-        (None, Some(t)) => {
+        (None, None, _) => Err(format!("{sub} takes a TICKET: a ticket file, or - with --ticket-id")),
+        (None, Some(_), Some(refusal)) => Err(refusal),
+        (None, Some(_), None) if o.plan && (o.keep_build || o.line.given().is_some()) => Err(format!("--plan runs nothing, and {} is a run's", if o.keep_build { "--keep-build" } else { o.line.given().unwrap_or_default() })),
+        (None, Some(t), None) => {
             o.ticket = t;
             Ok(Some(o))
         }
@@ -432,46 +432,29 @@ fn parse(args: &[OsString]) -> Read {
 }
 
 /// What `form` is asked: Its options, which come ahead of the guest file,
-/// the file, and every word after it as the command's own.
+/// the file, and every word after it as the command's own. An option the
+/// form does not take is refused where it stands, its value unread.
 fn parse_guest(form: &str, args: &[OsString]) -> Result<Option<Asked>, String> {
-    let runs = form == "run" || form == "drive";
-    let mut a = Asked { form: form.to_string(), file: PathBuf::new(), command: Vec::new(), push: Vec::new(), out: None, montauk: None, armed: Vec::new(), json: false, line: Asks::default(), floor: Level::Info };
+    let runs = RUNS.contains(&form);
+    let mut a = Asked { form: form.to_string(), ..Asked::default() };
     let said = |arg: &OsString| arg.to_str().map(String::from).ok_or_else(|| format!("{} is not UTF-8", arg.to_string_lossy()));
     let mut args = args.iter();
     let mut file = None;
     while let Some(arg) = args.next() {
         let text = said(arg)?;
-        let (flag, written) = words::option(&text);
-        let mut value = |name: &str| words::value(name, written, &mut args);
-        if a.line.option(flag, || value(flag))? {
-            continue;
-        }
-        match flag {
-            "-h" | "--help" => return Ok(None),
-            "-q" | "--quiet" => a.floor = Level::Warn,
-            "-v" | "--verbose" => a.floor = Level::Debug,
-            "--json" if runs => a.json = true,
-            "--push" if runs || form == "shell" => a.push.push(PathBuf::from(value(flag)?)),
-            "--out" if runs => a.out = Some(PathBuf::from(value(flag)?)),
-            "--montauk" if runs => {
-                let words = prism_arms::split(&value(flag)?).map_err(|e| format!("--montauk: {e}"))?;
-                if let Some(why) = recording::refused(&words) {
-                    return Err(why);
-                }
-                a.montauk = Some(words);
-            }
-            "--probes" if runs => a.armed = prism_capture::probe_env(&prism_capture::probe_sets(&value(flag)?).map_err(|e| format!("--probes: {e}"))?),
-            "--push" => return Err(format!("--push goes with run, drive and shell, not {form}")),
-            "--json" | "--out" | "--montauk" | "--probes" => return Err(format!("{flag} goes with run and drive, not {form}")),
-            f if f.starts_with('-') => return Err(format!("unknown option {f}")),
-            _ => {
+        let (name, written) = words::option(&text);
+        match words::flag(GUEST, name) {
+            Some(flag) if flag.helps() => return Ok(None),
+            Some(flag) => match flag.refused(form) {
+                Some(refusal) => return Err(refusal),
+                None => flag.take(written, &mut args, &mut a)?,
+            },
+            None if name.starts_with('-') => return Err(format!("unknown option {name}")),
+            None => {
                 file = Some(PathBuf::from(&text));
                 break;
             }
         }
-    }
-    if let Some(flag) = a.line.given().filter(|_| form == "check") {
-        return Err(format!("{flag} goes with build, run, drive and shell, not check"));
     }
     if !a.armed.is_empty() && a.montauk.is_none() {
         return Err("--probes arms the recording --montauk makes, and this run names none".into());
@@ -489,8 +472,8 @@ fn parse_guest(form: &str, args: &[OsString]) -> Result<Option<Asked>, String> {
     }
 }
 
-/// prism vm: Its exit code.
-pub fn run(args: &[OsString]) -> i32 {
+/// prism vm.
+pub fn run(args: &[OsString]) -> Ends {
     // PRISM's own word to itself inside a ticket's guest.
     if args.first().is_some_and(|first| first == "inside") {
         return crate::inside::run(&args[1..]);
@@ -510,22 +493,12 @@ pub fn run(args: &[OsString]) -> i32 {
         return match args.first().and_then(|first| first.to_str()) {
             Some(first) if first == form => guest_form(form, &args[1..]),
             _ => {
-                let _ = writeln!(io::stderr(), "prism vm: {form} comes first and its options after it, as in prism vm {form} [OPTIONS] GUEST.toml\n\n{USAGE}");
-                2
+                let _ = writeln!(io::stderr(), "prism vm: {form} comes first and its options after it, as in prism vm {form} [OPTIONS] GUEST.toml\n\n{}", usage());
+                Ok(2)
             }
         };
     }
-    let mut o = match read.asked {
-        Ok(Some(o)) => o,
-        Ok(None) => {
-            println!("{USAGE}");
-            return 0;
-        }
-        Err(e) => {
-            let _ = writeln!(io::stderr(), "prism vm: {e}\n\n{USAGE}");
-            return 2;
-        }
-    };
+    let mut o = words::asked("prism vm", &usage(), read.asked)?;
     if let Some(file) = file {
         o.file = file;
     }
@@ -535,13 +508,7 @@ pub fn run(args: &[OsString]) -> i32 {
     // stdout carries the ticket alone, or the plan.
     log::to_stderr();
     log::set_floor(o.floor);
-    let me = match User::invoking() {
-        Ok(me) => me,
-        Err(e) => {
-            log::error(format!("the invoking user: {e}"));
-            return 2;
-        }
-    };
+    let me = crate::invoking()?;
     let said = effective(&o, &me.home).and_then(|t| match o.plan {
         false => {
             let mut out = io::stdout().lock();
@@ -557,13 +524,7 @@ pub fn run(args: &[OsString]) -> i32 {
             None => Err("--plan says the run a ticket's bench would make, and this ticket names none: Add --bench NAME".to_string()),
         },
     });
-    match said {
-        Ok(()) => 0,
-        Err(e) => {
-            log::error(e);
-            2
-        }
-    }
+    said.map(|()| 0).map_err(crate::setup_error)
 }
 
 /// The ticket the command line gives: Its file, or a new one for -, with
@@ -587,43 +548,28 @@ fn effective(o: &Opts, home: &Path) -> Result<Ticket, String> {
     prism_vm::overlaid(t, &over)
 }
 
-/// A form on a ticket that builds, boots or judges: Its exit code. Whatever
-/// it starts is a child under the exit guard, which the form's own exit
-/// runs.
-fn ticket_form(o: &Opts) -> i32 {
-    if o.json {
-        log::to_stderr();
-    }
-    log::set_floor(o.floor);
-    line::ask(o.line.clone());
-    let _guard = guard::install();
-    if let Err(e) = guard::stop_with_parent() {
-        log::warn(format!("PRISM will not stop with its launcher: {e}"));
-    }
-    guard::exit(ticket_served(o))
+/// A form on a ticket that builds, boots or judges. Whatever it starts is a
+/// child under the exit guard, which the form's own exit runs.
+fn ticket_form(o: &Opts) -> Ends {
+    let _guard = crate::open(o.json, Some(o.floor), Some(&o.line));
+    crate::end(ticket_served(o))
 }
 
-fn ticket_served(o: &Opts) -> i32 {
+fn ticket_served(o: &Opts) -> Ends {
     crate::intro(&format!("vm {}", o.sub), None);
-    let me = match User::invoking() {
-        Ok(me) => me,
-        Err(e) => return crate::setup_error(format!("the invoking user: {e}")),
-    };
+    let me = crate::invoking()?;
     // A ticket that breaks a rule is refused with nothing written.
-    let t = match effective(o, &me.home) {
-        Ok(t) => t,
-        Err(e) => return crate::setup_error(e),
-    };
+    let t = effective(o, &me.home).map_err(crate::setup_error)?;
     // Recorded runs are held to the ticket's programs as they stand, and a
     // program that is not there holds none of them.
     if o.sub == "report"
         && let Some(gone) = prism_vm::unbuilt(&t).into_iter().next()
     {
-        return crate::setup_error(gone);
+        return Err(crate::setup_error(gone));
     }
     let layout = Layout::for_user(&me);
     if let Some(why) = user::refused(&layout.tmp, Some(&me)) {
-        return crate::setup_error(why);
+        return Err(crate::setup_error(why));
     }
     if let Err(e) = log::start("prism-vm", &layout.tmp, o.floor, Some(&me)) {
         log::warn(format!("no log file in {}: {e}", layout.tmp.display()));
@@ -632,40 +578,31 @@ fn ticket_served(o: &Opts) -> i32 {
     let builds = matches!(o.sub.as_str(), "build" | "run");
     // Every cell's image carries PRISM's workloads as the box runs them.
     if builds {
-        match Staged::stage(&user::runtime().join("bin")) {
-            Ok(staged) => rig.programs = staged.all(),
-            Err(e) => return crate::setup_error(format!("the workloads did not stage: {e}")),
-        }
+        rig.programs = Staged::stage(&paths::workloads()).map_err(|e| crate::setup_error(format!("the workloads did not stage: {e}")))?.all();
     }
     // A ticket's bench is read ahead of anything built: One that no guest
     // takes is refused with nothing written.
     let given = match o.sub.as_str() {
         "report" => None,
-        _ => match Given::of(&t, &rig) {
-            Ok(given) => given,
-            Err(e) => return crate::setup_error(e),
-        },
+        _ => Given::of(&t, &rig).map_err(crate::setup_error)?,
     };
     // Its cells are run in the guest by PRISM itself, as this binary stands.
     if builds && given.is_some() {
-        match own_binary() {
-            Ok(own) => rig.programs.push(own),
-            Err(e) => return crate::setup_error(e),
-        }
+        rig.programs.push(own_binary().map_err(crate::setup_error)?);
     }
     let cells = t.cells().len();
     log::info(format!("TICKET: {}, {} kernels by {} schedulers, {cells} cells of {} reps", t.id, t.kernels.len(), t.schedulers.len(), t.run.reps));
     if let Some(given) = &given {
         log::info(format!("BENCH: {}", given.said()));
     }
-    let code = match o.sub.as_str() {
-        "check" => ticket_check(&t, &rig, &me),
-        "build" => ticket_build(o, &t, &rig, &me).map_or_else(|code| code, |_| 0),
+    let ends = match o.sub.as_str() {
+        "check" => Ok(ticket_check(&t, &rig, &me)),
+        "build" => ticket_build(o, &t, &rig, &me).map(|_| 0),
         "run" => ticket_run(o, &t, &rig, &me, &layout, given.as_ref()),
-        _ => ticket_report(o, &t, &rig, &me, 0, None),
+        _ => Ok(ticket_report(o, &t, &rig, &me, 0, None)),
     };
     log::finish();
-    code
+    ends
 }
 
 /// PRISM's own binary as a cell's image takes it: Under the name the
@@ -682,22 +619,24 @@ fn ticket_check(t: &Ticket, rig: &Rig, me: &User) -> i32 {
     for short in matrix::tight(t, rig, me) {
         log::warn(format!("TIGHT: {short}"));
     }
-    let lacks = matrix::lacks(t, rig, me);
-    for lack in &lacks {
+    lacking(&matrix::lacks(t, rig, me), format!("{} can be built and run on this box", t.id))
+}
+
+/// Each lack named, or `clear` said where the box lacks nothing: Whether it
+/// lacks something, as an exit code.
+fn lacking(lacks: &[String], clear: String) -> i32 {
+    for lack in lacks {
         log::error(format!("LACK: {lack}"));
     }
-    match lacks.is_empty() {
-        true => {
-            log::info(format!("{} can be built and run on this box", t.id));
-            0
-        }
-        false => 1,
+    if lacks.is_empty() {
+        log::info(clear);
     }
+    i32::from(!lacks.is_empty())
 }
 
 /// Everything the ticket's cells boot, built under the box lock, which the
-/// caller holds on with: An error is the form's exit code.
-fn ticket_build(o: &Opts, t: &Ticket, rig: &Rig, me: &User) -> Result<(matrix::Built, Option<prism_core::boxlock::BoxLock>), i32> {
+/// caller holds on with.
+fn ticket_build(o: &Opts, t: &Ticket, rig: &Rig, me: &User) -> Result<(matrix::Built, Option<prism_core::boxlock::BoxLock>), Stop> {
     // What can be refused is refused before the wait on the box.
     matrix::able(t, rig, me).map_err(|e| fault(&e))?;
     let lock = crate::take_box(me)?;
@@ -710,17 +649,14 @@ fn ticket_build(o: &Opts, t: &Ticket, rig: &Rig, me: &User) -> Result<(matrix::B
 /// A ticket's run: 0 where every cell matches what the ticket expects of
 /// it, 1 where one does not or could not run or the build failed, and 2
 /// where the box cannot build the ticket.
-fn ticket_run(o: &Opts, t: &Ticket, rig: &Rig, me: &User, layout: &Layout, given: Option<&Given>) -> i32 {
-    let (built, lock) = match ticket_build(o, t, rig, me) {
-        Ok(built) => built,
-        Err(code) => return code,
-    };
-    let unrun = matrix::run(t, &built, rig, me, given.map(Given::inside));
+fn ticket_run(o: &Opts, t: &Ticket, rig: &Rig, me: &User, layout: &Layout, given: Option<&Given>) -> Ends {
+    let (built, lock) = ticket_build(o, t, rig, me)?;
+    let unrun = matrix::run(t, &built, rig, me, given.map(Given::inside), &captured);
     // A bench's passes are read with the box still held: montauk reads
     // each draw's capture whole.
     let bench = given.map(|given| (given.name(), given.read(t, &built, layout, me)));
     drop(lock);
-    ticket_report(o, t, rig, me, unrun, bench.as_ref().map(|(name, written)| (*name, written)))
+    Ok(ticket_report(o, t, rig, me, unrun, bench.as_ref().map(|(name, written)| (*name, written))))
 }
 
 /// The words a narrowed matrix's report is named and headed by: Nothing
@@ -759,6 +695,17 @@ fn cell_json(c: &Judged) -> Json {
     ])
 }
 
+/// montauk's envelope at `at`, a run's analysis as this box's montauk
+/// printed it, in the plain values the guests' report takes: None where
+/// there is none, or none that reads.
+fn captured(at: &Path) -> Option<report::Captured> {
+    let envelope = Envelope::parse(&fs::read(at).ok()?).ok()?;
+    let count = |field: &str| envelope.trace(field).map_or(0, |n| n as u64);
+    let offender = |o: &prism_capture::Offender| report::Offender { sev: o.sev, kind: o.kind.clone(), id: o.id.clone(), metric: o.metric.clone(), value: o.value };
+    let found = |r: &prism_capture::Report| report::Found { name: r.name.clone(), class: r.class.clone(), verdict: r.verdict.clone(), offenders: r.offenders.iter().map(offender).collect() };
+    Some(report::Captured { events: count("events"), kept: envelope.trace("capture_completeness"), dropped: count("dropped_events"), reports: envelope.reports.iter().map(found).collect() })
+}
+
 /// One kernel's schedulers compared on their recordings as prism compare
 /// reads them, a group a scheduler and a run a rep, with the whole
 /// comparison kept beside the report: montauk's version and commit are the
@@ -768,8 +715,8 @@ fn cell_json(c: &Judged) -> Json {
 fn across(t: &Ticket, tag: &str, rig: &Rig, me: &User, r: &report::Recorded) -> report::Across {
     let schedulers = r.schedulers.iter().map(|(name, runs)| (name.clone(), runs.len())).collect();
     let mut out = report::Across { kernel: r.kernel.clone(), schedulers, ..report::Across::default() };
-    let read = || -> Result<(pc::Compared, usize), String> {
-        let montauk = tools::on_path("montauk").ok_or("montauk is not on PATH")?;
+    let read = || -> Result<(pc::Compared, usize, Vec<[String; 7]>), String> {
+        let montauk = tools::montauk("The comparison reads its rows")?;
         if tools::on_path(SUBLIMATION).is_none() {
             return Err(format!("{SUBLIMATION} is not on PATH"));
         }
@@ -781,9 +728,11 @@ fn across(t: &Ticket, tag: &str, rig: &Rig, me: &User, r: &report::Recorded) -> 
             ..pc::Ask::by("group")
         };
         let (rows, left_out) = pc::without(pc::rows(montauk.as_os_str(), &paths, None)?, &report::OF_ONE_BOOT);
-        Ok((pc::compared(&rows, &ask)?, left_out))
+        let c = pc::compared(&rows, &ask)?;
+        let under = pc::pairs_under(&c, report::UNDER_P)?;
+        Ok((c, left_out, under))
     };
-    let (c, left_out) = match read() {
+    let (c, left_out, under) = match read() {
         Ok(read) => read,
         Err(e) => {
             log::warn(format!("{}: its schedulers are not compared: {e}", r.kernel));
@@ -797,10 +746,10 @@ fn across(t: &Ticket, tag: &str, rig: &Rig, me: &User, r: &report::Recorded) -> 
     out.compared = series().filter(|cell| cell.groups.len() > 1).count();
     out.left_out = left_out;
     out.pairs = series().map(|cell| cell.pairs.len()).sum();
-    out.under = pc::pairs_under(&c, report::UNDER_P);
+    out.under = under;
     out.said = c.warnings.clone();
     let at = report::compared_file(t, tag, &r.kernel, rig);
-    match rig::write_whole(&at, format!("{}\n", crate::compare::document(&c).render()).as_bytes(), me) {
+    match rig::write_whole(&at, format!("{}\n", pc::document(&c)).as_bytes(), me) {
         Ok(()) => {
             log::info(format!("COMPARED: {}", at.display()));
             out.whole = Some(at);
@@ -815,7 +764,7 @@ fn across(t: &Ticket, tag: &str, rig: &Rig, me: &User, r: &report::Recorded) -> 
 /// one, held in every guest.
 fn ticket_report(o: &Opts, t: &Ticket, rig: &Rig, me: &User, unrun: usize, bench: Option<(&str, &Written)>) -> i32 {
     let (tag, note) = narrowed(o);
-    let written = match report::build(t, &tag, &note, rig, me, &|r| across(t, &tag, rig, me, r)) {
+    let written = match report::build(t, &tag, &note, rig, me, &captured, &|r| across(t, &tag, rig, me, r)) {
         Ok(written) => written,
         Err(e) => {
             log::error(format!("the report is not written: {e}"));
@@ -846,58 +795,34 @@ fn ticket_report(o: &Opts, t: &Ticket, rig: &Rig, me: &User, unrun: usize, bench
 
 /// A form that takes a guest file: Its exit code. Whatever it starts is a
 /// child under the exit guard, which the form's own exit runs.
-fn guest_form(form: &str, args: &[OsString]) -> i32 {
-    let asked = match parse_guest(form, args) {
-        Ok(Some(asked)) => asked,
-        Ok(None) => {
-            println!("{USAGE}");
-            return 0;
-        }
-        Err(e) => {
-            let _ = writeln!(io::stderr(), "prism vm: {e}\n\n{USAGE}");
-            return 2;
-        }
-    };
-    if asked.json {
-        log::to_stderr();
-    }
-    log::set_floor(asked.floor);
-    line::ask(asked.line.clone());
-    let _guard = guard::install();
-    if let Err(e) = guard::stop_with_parent() {
-        log::warn(format!("PRISM will not stop with its launcher: {e}"));
-    }
-    guard::exit(served(&asked))
+fn guest_form(form: &str, args: &[OsString]) -> Ends {
+    let asked = words::asked("prism vm", &usage(), parse_guest(form, args))?;
+    let _guard = crate::open(asked.json, Some(asked.floor), Some(&asked.line));
+    crate::end(served(&asked))
 }
 
-fn served(a: &Asked) -> i32 {
+fn served(a: &Asked) -> Ends {
     crate::intro(&format!("vm {}", a.form), None);
-    let me = match User::invoking() {
-        Ok(me) => me,
-        Err(e) => return crate::setup_error(format!("the invoking user: {e}")),
-    };
+    let me = crate::invoking()?;
     // A file that breaks a rule is refused with nothing written.
-    let g = match guest::load(&a.file, &me.home) {
-        Ok(g) => g,
-        Err(e) => return crate::setup_error(e),
-    };
+    let g = guest::guest_at(&a.file, &me.home).map_err(crate::setup_error)?;
     let layout = Layout::for_user(&me);
     if let Some(why) = user::refused(&layout.tmp, Some(&me)) {
-        return crate::setup_error(why);
+        return Err(crate::setup_error(why));
     }
     if let Err(e) = log::start("prism-vm", &layout.tmp, a.floor, Some(&me)) {
         log::warn(format!("no log file in {}: {e}", layout.tmp.display()));
     }
-    let places = places(&layout);
-    let code = match (a.form.as_str(), g.kernel.is_some()) {
-        ("check", false) => check(&g, &places, &me),
+    let places = Places::for_home(&me.home);
+    let ends = match (a.form.as_str(), g.kernel.is_some()) {
+        ("check", false) => Ok(check(&g, &places, &me)),
         ("build", false) => build(&g, &places, &me),
         ("shell", false) => shell(a, &g, &places, &me),
         (_, false) => command(a, &g, &places, &me),
-        ("check", true) => kernel_check(&g, &places, &me),
+        ("check", true) => Ok(kernel_check(&g, &places, &me)),
         ("build", true) => {
             log::info(format!("{} boots a kernel as it is: There is nothing to provision", g.name));
-            0
+            Ok(0)
         }
         ("run", true) if a.push.is_empty() && a.montauk.is_none() => kernel_run(a, &g, &places, &me),
         (form, true) => {
@@ -906,26 +831,21 @@ fn served(a: &Asked) -> i32 {
                 "run" => "--push",
                 form => form,
             };
-            crate::setup_error(format!("{asked} goes with a guest that boots an image: Nothing reaches into {}, which boots a kernel", g.name))
+            Err(crate::setup_error(format!("{asked} goes with a guest that boots an image: Nothing reaches into {}, which boots a kernel", g.name)))
         }
     };
     log::finish();
-    code
+    ends
 }
 
-/// Log why a form did not hold: 2 where nothing was booted, 1 where a guest
-/// was and it or something in it failed.
-fn fault(e: &Fault) -> i32 {
+/// Why a form did not hold, said: 2 where nothing was booted, 1 where a
+/// guest was and it or something in it failed.
+fn fault(e: &Fault) -> Stop {
     log::error(e);
-    match e {
+    Stop(match e {
         Fault::Setup(_) => 2,
         Fault::Failed(_) => 1,
-    }
-}
-
-/// Where every guest's files sit.
-fn places(layout: &Layout) -> Places {
-    Places { cache: layout.cache.join("vm"), tmp: layout.tmp.join("vm") }
+    })
 }
 
 /// What this box lacks for a run of `g`. A provision to build is the last
@@ -955,7 +875,7 @@ fn named(words: &[String], me: &User) -> Result<Named, String> {
         return effective(&o, &me.home).map(|ticket| Named::Ticket(Box::new(ticket)));
     }
     match words {
-        [_] => guest::load(Path::new(&o.ticket), &me.home).map(|guest| Named::Guest(Box::new(guest))),
+        [_] => guest::guest_at(Path::new(&o.ticket), &me.home).map(|guest| Named::Guest(Box::new(guest))),
         _ => Err(format!("{} goes with a ticket, and {} is a guest's file", words[0], o.ticket)),
     }
 }
@@ -964,7 +884,7 @@ fn named(words: &[String], me: &User) -> Result<Named, String> {
 /// check reads it for either: One that breaks a rule of its own lacks that.
 pub fn lacks(words: &[String], me: &User) -> Vec<String> {
     match named(words, me) {
-        Ok(Named::Guest(g)) => guest_lacks(&g, &places(&Layout::for_user(me)), me),
+        Ok(Named::Guest(g)) => guest_lacks(&g, &Places::for_home(&me.home), me),
         Ok(Named::Ticket(t)) => matrix::lacks(&t, &Rig::of(&me.home), me),
         Err(e) => vec![e],
     }
@@ -988,20 +908,10 @@ fn check(g: &Guest, places: &Places, me: &User) -> i32 {
     if let Provision::Fresh { digest, kernel } = boot::provision(g, places) {
         log::info(format!("PROVISION: {digest}, kernel {kernel}"));
     }
-    let lacks = guest_lacks(g, places, me);
-    for lack in &lacks {
-        log::error(format!("LACK: {lack}"));
-    }
-    match lacks.is_empty() {
-        true => {
-            log::info(format!("a run of {} can go ahead on this box", g.name));
-            0
-        }
-        false => 1,
-    }
+    lacking(&guest_lacks(g, places, me), format!("a run of {} can go ahead on this box", g.name))
 }
 
-fn build(g: &Guest, places: &Places, me: &User) -> i32 {
+fn build(g: &Guest, places: &Places, me: &User) -> Ends {
     let said = |built: &boot::Built| {
         let how = if built.fresh { "is built from what its file says now" } else { "is provisioned" };
         log::info(format!("{} {how}: {}, kernel {}", g.name, built.digest, built.kernel));
@@ -1010,37 +920,21 @@ fn build(g: &Guest, places: &Places, me: &User) -> i32 {
     // box either.
     if let Provision::Fresh { digest, kernel } = boot::provision(g, places) {
         said(&boot::Built { digest, kernel, fresh: true });
-        return 0;
+        return Ok(0);
     }
-    if let Err(e) = boot::able(g, places, me, None) {
-        return fault(&e);
-    }
-    let _lock = match crate::take_box(me) {
-        Ok(lock) => lock,
-        Err(code) => return code,
-    };
-    match boot::build(g, places, me) {
-        Ok(built) => {
-            log::blank();
-            said(&built);
-            0
-        }
-        Err(e) => fault(&e),
-    }
+    boot::able(g, places, me, None).map_err(|e| fault(&e))?;
+    let _lock = crate::take_box(me)?;
+    let built = boot::build(g, places, me).map_err(|e| fault(&e))?;
+    log::blank();
+    said(&built);
+    Ok(0)
 }
 
-fn shell(a: &Asked, g: &Guest, places: &Places, me: &User) -> i32 {
-    if let Err(e) = boot::bootable(g, places, me, &a.push) {
-        return fault(&e);
-    }
-    let _lock = match crate::take_box(me) {
-        Ok(lock) => lock,
-        Err(code) => return code,
-    };
-    match boot::shell(g, places, me, &a.push) {
-        Ok(()) => 0,
-        Err(e) => fault(&e),
-    }
+fn shell(a: &Asked, g: &Guest, places: &Places, me: &User) -> Ends {
+    boot::bootable(g, places, me, &a.push).map_err(|e| fault(&e))?;
+    let _lock = crate::take_box(me)?;
+    boot::shell(g, places, me, &a.push).map_err(|e| fault(&e))?;
+    Ok(0)
 }
 
 fn kernel_check(g: &Guest, places: &Places, me: &User) -> i32 {
@@ -1048,35 +942,17 @@ fn kernel_check(g: &Guest, places: &Places, me: &User) -> i32 {
     let cpus = if m.cpus == 1 { "1 CPU".to_string() } else { format!("{} CPUs", m.cpus) };
     let image = g.kernel.as_ref().map(|kernel| kernel.image.display().to_string()).unwrap_or_default();
     log::info(format!("GUEST: {}, {} and {cpus}, kernel {image}", g.name, m.memory));
-    let lacks = guest_lacks(g, places, me);
-    for lack in &lacks {
-        log::error(format!("LACK: {lack}"));
-    }
-    match lacks.is_empty() {
-        true => {
-            log::info(format!("a run of {} can go ahead on this box", g.name));
-            0
-        }
-        false => 1,
-    }
+    lacking(&guest_lacks(g, places, me), format!("a run of {} can go ahead on this box", g.name))
 }
 
 /// A kernel's run: 0 where its guest powered itself off within its bound, 1
 /// for any other end and for a QEMU whose guest never ran, and 2 for a run
 /// that started nothing.
-fn kernel_run(a: &Asked, g: &Guest, places: &Places, me: &User) -> i32 {
+fn kernel_run(a: &Asked, g: &Guest, places: &Places, me: &User) -> Ends {
     // What can be refused is refused before the wait on the box.
-    if let Err(e) = kernel::able(g, places, me) {
-        return fault(&e);
-    }
-    let _lock = match crate::take_box(me) {
-        Ok(lock) => lock,
-        Err(code) => return code,
-    };
-    let reaped = match kernel::run(g, places, me, a.out.as_deref()) {
-        Ok(reaped) => reaped,
-        Err(e) => return fault(&e),
-    };
+    kernel::able(g, places, me).map_err(|e| fault(&e))?;
+    let _lock = crate::take_box(me)?;
+    let reaped = kernel::run(g, places, me, a.out.as_deref()).map_err(|e| fault(&e))?;
     let console = reaped.folder.join(guest::CONSOLE);
     match reaped.held() {
         true => log::info(format!("REAPED: {} after {:.1} s", reaped.reason, reaped.seconds)),
@@ -1091,29 +967,21 @@ fn kernel_run(a: &Asked, g: &Guest, places: &Places, me: &User) -> i32 {
             ("folder", Json::str(reaped.folder.to_string_lossy())),
         ]));
     }
-    i32::from(!reaped.held())
+    Ok(i32::from(!reaped.held()))
 }
 
 /// run and drive: The command's own verdict, 0, 1 or its 77 or 78. A guest
 /// that was started and failed ahead of the command is 1 too, and 2 is a run
 /// that booted nothing.
-fn command(a: &Asked, g: &Guest, places: &Places, me: &User) -> i32 {
+fn command(a: &Asked, g: &Guest, places: &Places, me: &User) -> Ends {
     // What can be refused is refused before the wait on the box.
-    if let Err(e) = boot::bootable(g, places, me, &a.push) {
-        return fault(&e);
-    }
+    boot::bootable(g, places, me, &a.push).map_err(|e| fault(&e))?;
     if let Some(lack) = a.montauk.as_ref().and_then(|_| recording::lack()) {
-        return fault(&Fault::Setup(lack));
+        return Err(fault(&Fault::Setup(lack)));
     }
-    let _lock = match crate::take_box(me) {
-        Ok(lock) => lock,
-        Err(code) => return code,
-    };
+    let _lock = crate::take_box(me)?;
     let ask = Ask { command: &a.command, beside: a.form == "drive", push: &a.push, out: a.out.as_deref(), montauk: a.montauk.as_deref(), armed: &a.armed };
-    let ran = match boot::run(g, places, me, &ask) {
-        Ok(ran) => ran,
-        Err(e) => return fault(&e),
-    };
+    let ran = boot::run(g, places, me, &ask).map_err(|e| fault(&e))?;
     match ran.timed_out {
         true => log::error(format!("COMMAND: {}, past its bound of {} s", ran.ended, g.run.bound)),
         false => log::info(format!("COMMAND: {}", ran.ended)),
@@ -1132,5 +1000,5 @@ fn command(a: &Asked, g: &Guest, places: &Places, me: &User) -> i32 {
             ("journal", ran.journal.as_ref().map_or(Json::Null, path)),
         ]));
     }
-    if ran.timed_out { 1 } else { crate::answer(&ran.ended) }
+    Ok(if ran.timed_out { 1 } else { crate::answer(&ran.ended) })
 }

@@ -52,12 +52,9 @@ fn goes(line: &[Place], place: &Place) -> String {
     why.join(", ")
 }
 
-pub fn run(o: &Opts) -> i32 {
-    let (path, held) = match box_holder() {
-        Ok(found) => found,
-        Err(e) => return crate::setup_error(format!("the box lock: {e}")),
-    };
-    let line = line::read(&path);
+pub fn run(o: &Opts) -> crate::Ends {
+    let (path, held) = box_holder().map_err(|e| crate::setup_error(format!("the box lock: {e}")))?;
+    let line = line::places_of(&path);
     let standing: Vec<&Place> = line::order(&line).into_iter().map(|at| &line[at]).filter(|place| matches!(place.stands, Stands::Waits | Stands::Between)).collect();
     // A program that takes the lock and knows no line stands among them in no
     // order anyone keeps.
@@ -81,7 +78,7 @@ pub fn run(o: &Opts) -> i32 {
             ("line", Json::Arr(standing.iter().enumerate().map(place).collect())),
             ("outside", Json::Arr(outside.iter().map(|by| Json::obj([("pid", Json::Int(i64::from(by.pid))), ("command", Json::str(by.command()))])).collect())),
         ]));
-        return 0;
+        return Ok(0);
     }
     intro("queue", None);
     let mut rows: Vec<Vec<String>> = Vec::new();
@@ -100,8 +97,8 @@ pub fn run(o: &Opts) -> i32 {
     }
     if rows.is_empty() {
         log::info("the box is free, and no run waits for it");
-        return 0;
+        return Ok(0);
     }
-    print_out(&prism_vm::table(&["NEXT", "JOB", "FOR", "GOES", "COMMAND"], &rows, "").join("\n"));
-    0
+    print_out(&prism_core::table::plain(&["NEXT", "JOB", "FOR", "GOES", "COMMAND"], &rows, 0).join("\n"));
+    Ok(0)
 }

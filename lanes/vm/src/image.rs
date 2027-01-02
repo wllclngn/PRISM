@@ -1,7 +1,8 @@
 //! The guest's image, in three kept parts. base holds what every cell
 //! boots: The static first process, the workloads, the box's own montauk
-//! and veristat, and the programs its rig names. sched holds one scheduler: Its binary, its BPF objects and
-//! sched.conf. kmod holds the scratch disk's drivers where an image kernel
+//! and veristat, montauk.conf, the command line the first process starts
+//! montauk by, and the programs its rig names. sched holds one scheduler:
+//! Its binary, its BPF objects and sched.conf. kmod holds the scratch disk's drivers where an image kernel
 //! ships them as modules. Each part sits under a key of every input whose
 //! content lands in it, never under a name, so a changed input rebuilds
 //! exactly the parts it reaches. A cell's image is its parts end to end:
@@ -20,8 +21,10 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use prism_core::child::Spawn;
+use prism_core::montauk::Words;
+use prism_core::tools::MONTAUK;
+use prism_core::log;
 use prism_core::user::{self, User};
-use prism_core::{log, tools};
 use serde_json::{Map, Value, json};
 
 use crate::boot::{self, Fault};
@@ -31,7 +34,7 @@ use crate::{cpio, kernels, reason, recording, schedulers, sha256, slug};
 /// The guest's first process.
 pub const INIT: &str = include_str!("../guest/vmm-init.c");
 /// The programs the guest's load phases run, each by its file's name.
-pub const WORKLOADS: [(&str, &str); 5] = [
+pub const GUEST_WORKLOADS: [(&str, &str); 5] = [
     ("pand-affinity-churn.c", include_str!("../guest/pand-affinity-churn.c")),
     ("pand-idle-ping.c", include_str!("../guest/pand-idle-ping.c")),
     ("pand-io-flood.c", include_str!("../guest/pand-io-flood.c")),
@@ -65,6 +68,15 @@ const SYSTEM_LIB: &str = "/usr/lib";
 const LOADED: [(&str, bool); 2] = [("libbpf.so.1", true), ("liburing.so.2", false)];
 /// What names this build's steps in a part's key.
 const RECIPE: &str = "host-1";
+/// montauk as the first process starts it and waits for it, under
+/// /etc/vmm.
+pub const MONTAUK_CONF: &str = "montauk.conf";
+/// The ring of a guest's trace: A 1 MiB ring drops most of the per-switch
+/// stream on a busy guest.
+const GUEST_RING: &str = "64M";
+/// How often a guest's montauk writes a snapshot, in ms: What montauk's
+/// comparison across runs reads.
+const GUEST_SNAPSHOT_MS: u32 = 1000;
 
 fn unkept(what: &Path, e: io::Error) -> Fault {
     Fault::Failed(format!("{}: {}", what.display(), reason(&e)))
@@ -191,7 +203,7 @@ fn kept_part(part: &Part, prefix: &str, rig: &Rig, me: &User, assemble: impl FnO
     record.extend(part.extra.clone());
     record.insert("sha256".into(), rig::hashed(&out)?.into());
     record.insert("bytes".into(), bytes.into());
-    record.insert("built".into(), rig::stamp(SystemTime::now()).into());
+    record.insert("built".into(), log::stamp_utc(SystemTime::now()).into());
     rig::write_json(&side, &Value::Object(record), me).map_err(|e| unkept(&side, e))?;
     let _ = fs::remove_dir_all(&stage);
     log::info(format!("guest {}: {} ({bytes} bytes)", part.name, out.display()));
@@ -330,7 +342,7 @@ pub fn ensure_veristat(rig: &Rig, me: &User) -> Result<PathBuf, Fault> {
     kept.insert("key".into(), key.into());
     kept.insert("libbpf".into(), rig::said(rig::git(&src.join("libbpf"), &["rev-parse", "HEAD"], me)).unwrap_or_default().into());
     kept.insert("sha256".into(), sha256::hex(&bytes).into());
-    kept.insert("built".into(), rig::stamp(SystemTime::now()).into());
+    kept.insert("built".into(), log::stamp_utc(SystemTime::now()).into());
     rig::write_json(&side, &Value::Object(kept), me).map_err(|e| unkept(&side, e))?;
     log::info(format!("veristat: {}", out.display()));
     Ok(out)
@@ -345,11 +357,12 @@ fn compiled(src: &Path, to: &Path, log_file: &Path, me: &User) -> Result<(), Fau
 
 /// The part every cell boots.
 pub fn base_image(rig: &Rig, me: &User) -> Result<PathBuf, Fault> {
-    let Some(montauk) = tools::on_path("montauk") else { return Err(Fault::Setup(recording::lack().unwrap_or_default())) };
+    let montauk = recording::montauk().map_err(Fault::Setup)?;
     let veristat = ensure_veristat(rig, me)?;
     let mut staged = BTreeMap::new();
     staged.insert("vmm-init.c".to_string(), Input::Text(INIT.into()));
-    for (name, source) in WORKLOADS {
+    staged.insert(MONTAUK_CONF.to_string(), Input::Text(Words::guest(&format!("/bin/{MONTAUK}"), GUEST_RING, GUEST_SNAPSHOT_MS).into()));
+    for (name, source) in GUEST_WORKLOADS {
         staged.insert(format!("workloads/{name}"), Input::Text(source.into()));
     }
     let mut libs = libraries(&montauk, me)?;
@@ -367,7 +380,7 @@ pub fn base_image(rig: &Rig, me: &User) -> Result<PathBuf, Fault> {
     libs.extend(libraries(&veristat, me)?);
     // The rig's programs go in as they stand on the box, each under its
     // file's name beside the part's own.
-    let mut in_bin: BTreeSet<String> = ["montauk", "veristat"].into_iter().chain(WORKLOADS.iter().map(|(source, _)| source.trim_end_matches(".c"))).map(String::from).collect();
+    let mut in_bin: BTreeSet<String> = [MONTAUK, "veristat"].into_iter().chain(GUEST_WORKLOADS.iter().map(|(source, _)| source.trim_end_matches(".c"))).map(String::from).collect();
     for program in &rig.programs {
         let name = name_of(program);
         if name.is_empty() || !in_bin.insert(name.clone()) {
@@ -379,7 +392,7 @@ pub fn base_image(rig: &Rig, me: &User) -> Result<PathBuf, Fault> {
     for (rel, lib) in libs {
         staged.entry(rel).or_insert(Input::File(lib));
     }
-    staged.insert("montauk".to_string(), Input::File(montauk.clone()));
+    staged.insert(MONTAUK.to_string(), Input::File(montauk.clone()));
     staged.insert("veristat".to_string(), Input::File(veristat.clone()));
     let (cc, libc) = compiler(me)?;
     let part = Part {
@@ -395,11 +408,12 @@ pub fn base_image(rig: &Rig, me: &User) -> Result<PathBuf, Fault> {
             rig::folder(&root.join(dir), me)?;
         }
         compiled(&staged.join("vmm-init.c"), &root.join("init"), log_file, me)?;
+        placed(&staged.join(MONTAUK_CONF), &root.join("etc/vmm").join(MONTAUK_CONF), 0o644, me)?;
         for src in &workloads {
             let stem = Path::new(src).file_stem().unwrap_or_default();
             compiled(&staged.join(src), &root.join("bin").join(stem), log_file, me)?;
         }
-        for name in ["montauk", "veristat"] {
+        for name in [MONTAUK, "veristat"] {
             let at = root.join("bin").join(name);
             placed(&staged.join(name), &at, 0o755, me)?;
             rig::step(Spawn::new([OsStr::new("strip"), OsStr::new("--strip-unneeded"), at.as_os_str()]).as_user(me), log_file, rig::SMALL, &format!("strip {name}"))?;
@@ -714,7 +728,7 @@ pub fn initramfs(k: &kernels::Built, s: &schedulers::Built, fs: &str, rig: &Rig,
         let joined = File::create(&tmp).and_then(|mut whole| parts.iter().try_for_each(|(_, path)| File::open(path).and_then(|mut part| io::copy(&mut part, &mut whole)).map(drop)));
         joined.and_then(|()| user::give(&tmp, Some(me))).and_then(|()| fs::rename(&tmp, &out)).map_err(|e| unkept(&out, e))?;
         let names: Vec<String> = parts.iter().map(|(_, path)| name_of(path)).collect();
-        let record = json!({"digest": key, "parts": names, "sha256": rig::hashed(&out)?, "built": rig::stamp(SystemTime::now())});
+        let record = json!({"digest": key, "parts": names, "sha256": rig::hashed(&out)?, "built": log::stamp_utc(SystemTime::now())});
         rig::write_json(&side, &record, me).map_err(|e| unkept(&side, e))?;
     }
     let bytes = fs::metadata(&out).map_err(|e| unkept(&out, e))?.len();

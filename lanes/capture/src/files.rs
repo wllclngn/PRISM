@@ -11,8 +11,8 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use prism_core::montauk::Words;
 use prism_core::tools::{self, SUBLIMATION};
-use serde::Deserialize;
 use serde_json::Value;
 
 /// The calls a recording for this keeps: Those that touch a file, and those
@@ -276,7 +276,7 @@ impl Cells<'_> {
 fn events(montauk: &OsStr, at: &Path) -> Result<Vec<Event>, String> {
     let mut all = Vec::new();
     let mut ask = |class: &str, by: &str, did: &dyn Fn(&Cells) -> Did| -> Result<(), String> {
-        let answered = crate::rows(montauk, at, &["--select", class, "--by", by, "--count"])?;
+        let answered = crate::rows(Words::analyze(montauk, [at]).select(class).by(by).count())?;
         all.extend(answered.rows.iter().map(|row| {
             let cells = Cells { columns: &answered.columns, row };
             Event { at: cells.number("timestamp_ns"), pid: cells.pid("pid"), did: did(&cells) }
@@ -314,11 +314,6 @@ pub struct Meets {
     pub file: String,
 }
 
-#[derive(Deserialize)]
-struct Joined {
-    lines: Vec<String>,
-}
-
 /// Every file of `touches` that one of `writes` holds under another place, by
 /// sublimation's join of the two as lists of lines in `dir`: A writer at a
 /// time, since a join answers a line with the first that matches it. A
@@ -337,7 +332,7 @@ pub fn meets(dir: &Path, touches: &[&BTreeSet<String>], writes: &[&BTreeSet<Stri
         let theirs = list(format!("written-{wrote}.lines"), paths.iter().filter(listed).map(|path| format!("{path}\n")).collect())?;
         let words: [&OsStr; 6] = ["join".as_ref(), "1".as_ref(), theirs.as_os_str(), "--delim".as_ref(), "\t".as_ref(), touched.as_os_str()];
         let answer = tools::sublimation(words, None, "join")?;
-        let joined: Joined = serde_json::from_slice(&answer).map_err(|e| format!("{SUBLIMATION} join: its answer did not read: {e}"))?;
+        let joined: crate::Lines = serde_json::from_slice(&answer).map_err(|e| format!("{SUBLIMATION} join: its answer did not read: {e}"))?;
         let row = |line: &String| line.rsplit_once('\t').and_then(|(file, by)| Some(Meets { by: by.parse().ok()?, wrote, file: file.to_string() }));
         met.extend(joined.lines.iter().filter_map(row).filter(|meets| meets.by != wrote));
     }

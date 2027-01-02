@@ -8,17 +8,19 @@
 mod common;
 
 use std::fs;
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
-use common::{Entry, all_said, archive, as_helper, compile, fixture, image_needs, kept, printed, rig, role, said};
+use common::{Entry, MONTAUK_CONF, all_said, archive, as_helper, compile, fixture, image_needs, kept, load_ticket, printed, rig, role, said};
 use prism_core::user::User;
-use prism_core::{guard, journal};
+use prism_core::{guard, journal, sha256};
 use prism_vm::boot::Fault;
-use prism_vm::image::{self, INIT, VERISTAT_COMMIT, WORKLOADS, module_plan};
+use prism_vm::image::{self, GUEST_WORKLOADS, INIT, VERISTAT_COMMIT, module_plan};
 use prism_vm::rig::{digest, read_json};
-use prism_vm::{BENCH_PHASE, ENDING_PHASES, HOTPLUG_PHASES, PHASES, cells, kernels, load_ticket, records, schedulers, sha256};
+use prism_vm::{BENCH_PHASE, ENDING_PHASES, HOTPLUG_PHASES, PHASES, cells, kernels, records, schedulers};
 use serde_json::{Value, json};
 
 /// A directory for one case: What a guest's image is built from.
@@ -322,19 +324,21 @@ fn the_base_part_holds_what_every_cell_boots_all_of_it_built_here() {
     let entries = unpacked(&base);
 
     // The tree: The folders the first process mounts over, itself, the
-    // workloads, montauk and veristat, a console, and the libraries the
-    // box's own loader resolves, montauk's libbpf among them.
+    // workloads, montauk and veristat, montauk's command line as the first
+    // process starts it, a console, and the libraries the box's own loader
+    // resolves, montauk's libbpf among them.
     let (libs, rest): (Vec<&Entry>, Vec<&Entry>) = entries.iter().partition(|e| e.name.starts_with("usr/lib/") || e.name.starts_with("lib64/"));
     assert_eq!(
         rest.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
         [
             "bin", "bin/montauk", "bin/pand-affinity-churn", "bin/pand-idle-ping", "bin/pand-io-flood", "bin/pand-lock-block", "bin/pand-strand-load", "bin/veristat",
-            "dev", "dev/console", "etc", "etc/vmm", "init", "lib64", "proc", "scratch", "sys", "sys/fs", "sys/fs/bpf", "tmp", "usr", "usr/lib",
+            "dev", "dev/console", "etc", "etc/vmm", "etc/vmm/montauk.conf", "init", "lib64", "proc", "scratch", "sys", "sys/fs", "sys/fs/bpf", "tmp", "usr", "usr/lib",
         ]
     );
     for e in &rest {
         match e.name.as_str() {
             "dev/console" => assert_eq!((e.mode, e.rdev, e.body.len()), (0o020600, (5, 1), 0)),
+            "etc/vmm/montauk.conf" => assert_eq!((e.mode, String::from_utf8_lossy(&e.body).as_ref()), (0o100644, MONTAUK_CONF)),
             name if name == "init" || name.starts_with("bin/") => assert!(e.mode == 0o100755 && e.body.starts_with(b"\x7fELF"), "{name}"),
             name => assert_eq!((e.mode, e.nlink), (0o040755, 2), "{name}"),
         }
@@ -351,12 +355,20 @@ fn the_base_part_holds_what_every_cell_boots_all_of_it_built_here() {
     // The first process is PRISM's own source, and each workload a whole
     // program that asks the guest for no library and says its own usage.
     assert!(entry(&entries, "init").body.windows(11).any(|w| w == b"vmm.results"));
-    for (source, _) in WORKLOADS {
+    for (source, _) in GUEST_WORKLOADS {
         let name = source.trim_end_matches(".c");
         let program = dir.join(name);
         fs::write(&program, &entry(&entries, &format!("bin/{name}")).body).unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
-        let bare = Command::new(&program).output().unwrap();
+        // A sibling test's fork holds the program open to write until its
+        // child execs, and a file open so does not start.
+        let mut ran = Command::new(&program).output();
+        let start = Instant::now();
+        while ran.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::ExecutableFileBusy) && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+            ran = Command::new(&program).output();
+        }
+        let bare = ran.unwrap();
         assert!(bare.status.code().is_some_and(|code| code != 0) && String::from_utf8_lossy(&bare.stderr).starts_with("usage: "), "{name}: {bare:?}");
         let ldd = Command::new("ldd").arg(&program).output().unwrap();
         assert!(format!("{}{}", String::from_utf8_lossy(&ldd.stdout), String::from_utf8_lossy(&ldd.stderr)).contains("not a dynamic executable"), "{name}");
@@ -377,8 +389,9 @@ fn the_base_part_holds_what_every_cell_boots_all_of_it_built_here() {
     assert_eq!(digest(&pairs), key);
     for (name, want) in [
         ("vmm-init.c", sha256::hex(INIT.as_bytes())),
-        ("workloads/pand-affinity-churn.c", sha256::hex(WORKLOADS[0].1.as_bytes())),
-        ("workloads/pand-strand-load.c", sha256::hex(WORKLOADS[4].1.as_bytes())),
+        ("montauk.conf", sha256::hex(MONTAUK_CONF.as_bytes())),
+        ("workloads/pand-affinity-churn.c", sha256::hex(GUEST_WORKLOADS[0].1.as_bytes())),
+        ("workloads/pand-strand-load.c", sha256::hex(GUEST_WORKLOADS[4].1.as_bytes())),
         ("montauk", sha256::hex(&montauk)),
         ("veristat", sha256::hex(&veristat)),
         ("usr/lib/libc.so.6", sha256::hex(&fs::read("/usr/lib/libc.so.6").unwrap())),
@@ -389,7 +402,7 @@ fn the_base_part_holds_what_every_cell_boots_all_of_it_built_here() {
         assert_eq!(inputs[name], want, "{name}");
     }
     assert_eq!(inputs["libc.a"].as_str().unwrap().len(), 64);
-    assert_eq!(inputs.len(), 4 + 6 + 2 + libs.len(), "the facts, the six sources, the two binaries and each library");
+    assert_eq!(inputs.len(), 4 + 6 + 1 + 2 + libs.len(), "the facts, the six sources, montauk's command line, the two binaries and each library");
     let data = fs::read(&base).unwrap();
     assert_eq!((&record["part"], &record["sha256"], &record["bytes"]), (&json!("base"), &json!(sha256::hex(&data)), &json!(data.len())));
     assert_eq!(record["provenance"], json!({"montauk": dir.join("bin/montauk"), "veristat": rig.tools().join("veristat"), "veristat_commit": VERISTAT_COMMIT}));

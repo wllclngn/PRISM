@@ -14,10 +14,10 @@ use prism_suite::needs;
 /// project at `root` whose step starts with `env`.
 fn lacks(root: &Path, needs: &str, env: &str) -> Vec<String> {
     let text = format!("project = \"x\"\n[[step]]\nname = \"a\"\nrun = [\"true\"]\nlimit = \"1s\"\nneeds = {{ {needs} }}\nenv = {{ {env} }}");
-    let read = file::parse(&text, root, Path::new("/home/u"));
+    let read = file::suite_of(&text, root, Path::new("/home/u"));
     assert_eq!(read.faults, Vec::<String>::new());
     let asked = |words: &[String]| vec![format!("asked of {}", words.join(" "))];
-    needs::lacks(&read.project, &read.project.steps[0], &User::invoking().unwrap(), &asked)
+    needs::unmet(&read.project, &read.project.steps[0], &User::invoking().unwrap(), &asked)
 }
 
 #[test]

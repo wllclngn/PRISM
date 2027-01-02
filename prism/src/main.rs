@@ -4,10 +4,13 @@
 
 mod background;
 mod bench;
+mod beside;
 mod compare;
+mod draw;
 mod guests;
 mod inside;
 mod json;
+mod left;
 mod maps;
 mod montauk;
 mod old;
@@ -29,6 +32,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use beside::Edge;
+use left::Stood;
 use json::Json;
 use prism_core::boxlock::{self, BoxLock, Hold, Holder};
 use prism_core::carry;
@@ -37,30 +42,19 @@ use prism_core::guard::{self, Cleanup, Replay, Stage};
 use prism_core::journal;
 use prism_core::line::{self, Asks};
 use prism_core::log::{self, Level};
+use prism_core::paths;
 use prism_core::tools;
 use prism_core::user::{self, User};
 use prism_records::{Layout, file_safe};
 use prism_sched::{Eevdf, LoadError, LoadSpec, Loaded, Record, SchedExt, Unloaded, Watch, unit};
+use words::Flag;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// The scheduler a load left for an unload. /run is cleared at boot, as the
-/// scheduler is.
-const RECORD: &str = "/run/prism/loaded";
-
-/// The box lock, under the invoking user's home: One for every bench, guest
-/// and suite, so no two of them share the box.
-const BOX_LOCK: &str = ".cache/prism/box.lock";
-
-/// The lock a run holds for as long as a scheduler it loaded is sched_ext's:
-/// Root's, as every load is.
-const SCHEDULER_LOCK: &str = "/run/prism/scheduler.lock";
-
 
 const STOP_BOUND: Duration = Duration::from_secs(3);
 const UNLOAD: Duration = Duration::from_secs(5);
 
-const USAGE: &str = "usage: prism COMMAND [OPTIONS] [CMD...]
+const USAGE_HEAD: &str = "usage: prism COMMAND [OPTIONS] [CMD...]
 
   loads a sched_ext scheduler, runs a command or a bench under it and leaves the box as it
   found it. PRISM's options come first: CMD's first word ends them, and every word after
@@ -84,8 +78,9 @@ commands:
                               workload, power, profile or migration, PRISM's own, or a
                               bench file
   vm FORM [OPTIONS] FILE      a QEMU guest booted from a file in its project's tree, a
-                              command run in it or beside it, and vm-matrix's tickets; its
-                              options follow it, and prism vm --help lists them
+                              command run in it or beside it, and a ticket's kernels by its
+                              schedulers; its options follow it, and prism vm --help lists
+                              them
   compare [OPTIONS] PATH...   runs compared across arms, cell by cell, from their .prom
                               files; its options follow it, and prism compare --help lists
                               them
@@ -98,91 +93,71 @@ commands:
 
 the line: a run that needs the box waits its turn for it and starts by itself, in the order
 the runs asked. These set another, for load, arm, bench, prism vm's build, run, drive and
-shell and prism suite run:
-      --after LIST            go only once these have passed, wherever they stand in the line
-                              or as they run: a project, for all it has in the line, one job
-                              as PROJECT:JOB, or one step of a suite as PROJECT:STEP. One of
-                              this project's own is its name alone. Where one did not pass
-                              this run never starts, and ends 77
-      --job NAME              what another run's --after calls this one
-      --later                 behind every run that does not say this too, as work for the
-                              night is
+shell and prism suite run:";
 
-options, each named with the commands that take it and refused by any other:
-      --json                  one JSON document on stdout; the log goes to stderr
-      --mode MODE             the arm's mode, filed beneath its scheduler (load, arm)
-      --scheduler CMD         the scheduler an arm loads, one shell-quoted command, or
-                              eevdf for the kernel's own with none loaded; the unit that
-                              runs the box's scheduler is stopped for either and started
-                              again at the arm's end (arm)
-      --settle SECS           how long a loaded scheduler settles first, 2 unless given and
-                              a bench's own (load, bench, arm with --scheduler)
-      --no-lock               take no box lock and leave it to CMD, for a CMD that takes
-                              the lock itself (arm, with no --scheduler)
-      --scratch               a fresh directory handed to CMD as TMPDIR and removed with
-                              all it holds when the arm ends, however it ends (arm)
-      --background LOAD       a load up from before CMD starts until after it ends, one
-                              shell-quoted command: a workload of PRISM's by its name, as in
-                              'load storm --seconds 600', a path or a program on PATH, with
-                              {cpus} in it the width. One that ends before CMD fails the
-                              arm; repeatable (arm)
-      --trace                 run CMD once under a montauk recording, as a bench records
-                              a draw, under the scheduler the box runs now; --duration
-                              caps it (arm, with no --scheduler)
-      --attach NAME           record every process already running under a name that
-                              holds NAME for --duration seconds, and leave it running,
-                              in place of a CMD (arm, with no --scheduler)
-      --schedulers LIST       EEVDF against exactly these schedulers, each a program on
-                              PATH (bench)
-      --only LIST             exactly these schedulers, EEVDF only if named (bench)
-      --arm MODE=COMMAND      a scheduler by its command, filed under MODE, {cpus} in it
-                              the width; repeatable, and alone the whole field (bench)
-      --cells LIST            these cells of the bench and no other (bench)
-      --cores LIST            these widths, each from 2 to the box's count, which always
-                              runs (bench)
-      --iterations N          runs of each cell under each arm (bench)
-      --rounds N              an A/B in N rounds between two or more --arm flags alone:
-                              every arm once a round, the order turned by one a round,
-                              compared pooled and each round against itself (bench)
-      --cmd CMD               the shell command a cell runs as {cmd}: scale's compile
-                              cell and workload's command, refused when the shell finds
-                              no program for its first word (bench)
-      --clean-cmd CMD         the shell command a cell runs as {clean_cmd} before it
-                              (bench)
-      --duration SECS         the seconds a cell's phase holds for as {duration}: sys's
-                              session, the cap on workload's command and on --trace's,
-                              and how long --attach records (bench, and an arm that
-                              records)
-      --info KEY=VALUE        a label on the run's _info metric, such as the version and
-                              git_commit montauk compares runs by; repeatable (bench, and
-                              an arm that records)
-      --no-trace              no recorded draws: by default each cell its bench gives one
-                              runs once more under montauk, ahead of its timed runs (bench)
-      --bpf-lines             each recorded draw also samples where inside each BPF program
-                              the cycles go, line by line, which perturbs its timings
-                              (bench, and an arm that records)
-      --probes LIST           montauk's probe sets each recorded draw arms beside its cell's
-                              own: storm, resched, dsq and placed (bench, and an arm that
-                              records)
-      --maps LIST             fields of the loaded scheduler's BPF maps, each MAP or
-                              MAP.FIELD, read from outside it once a second over each
-                              timed run and each recorded draw, beside a cell's own
-                              (bench, and an arm that records)
-      --plan                  the run this command line would make, with nothing run and
-                              the box not taken: each cell's loads, probes and readings,
-                              and each arm's loads, draws and timed runs at each width
-                              with the seconds they add up to (bench)
-  -q, --quiet                 warnings and errors only
-  -v, --verbose               debug lines too
-  -h, --help                  this text
-      --version               PRISM's version, alone
+const USAGE_OPTIONS: &str = "
+options, each named with the commands that take it and refused by any other:";
+
+const USAGE_TAIL: &str = "      --version               PRISM's version, alone
 
 exit status: 0 when every part held, 1 when a scheduler, a command or a cell failed, 2 for a
 usage or setup error, and 77 for a run that never started, what it was to go after not having
 passed. An arm that records nothing ends with its command's own 77 or 78, a test's word that
 nothing ran and that it passed with a part it could not run, and 78 is a pass to --after.";
 
-#[derive(Clone)]
+/// The commands the options go ahead of or after: vm, suite, old and
+/// compare read their own lines.
+const COMMANDS: [&str; 6] = ["state", "queue", "load", "unload", "arm", "bench"];
+
+/// Which commands read an option, as its refusal names them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Takes {
+    /// Every command.
+    Any,
+    /// A run that waits for the box: load, arm and bench.
+    Line,
+    Arm,
+    /// load and arm, which file what a scheduler writes beneath a mode.
+    Loads,
+    /// What loads a scheduler to settle.
+    Settles,
+    Bench,
+    /// bench: Its field or its matrix.
+    Field,
+    /// bench, and an arm that records, whose one draw then refuses it.
+    Untraced,
+    /// A run that records: bench, and an arm under --trace or --attach.
+    Draw,
+}
+
+impl Takes {
+    /// Whether `command` reads it, `records` saying whether an arm does.
+    fn reads(self, command: &str, records: bool) -> bool {
+        match self {
+            Takes::Any => true,
+            Takes::Line | Takes::Settles => matches!(command, "load" | "arm" | "bench"),
+            Takes::Arm => command == "arm",
+            Takes::Loads => matches!(command, "load" | "arm"),
+            Takes::Bench | Takes::Field => command == "bench",
+            Takes::Untraced => command == "bench" || (command == "arm" && records),
+            Takes::Draw => matches!(command, "bench" | "arm"),
+        }
+    }
+
+    fn said(self) -> &'static str {
+        match self {
+            Takes::Any => "every command",
+            Takes::Line => "a run that waits for the box",
+            Takes::Arm => "arm",
+            Takes::Loads => "load and arm",
+            Takes::Settles => "load, bench and an arm that names a scheduler",
+            Takes::Bench | Takes::Field | Takes::Untraced => "bench",
+            Takes::Draw => "bench and with arm under --trace or --attach",
+        }
+    }
+}
+
+#[derive(Clone, Default)]
 struct Opts {
     command: String,
     target: Option<String>,
@@ -219,111 +194,137 @@ struct Opts {
 /// How long a loaded scheduler settles when no one says.
 const SETTLE: Duration = Duration::from_secs(2);
 
+/// Every option of the main command, in the usage text's order: What
+/// parse reads, what the usage text prints, whom a refusal names and which
+/// words an elevated run resolves a value after.
+const FLAGS: &[Flag<Opts, Takes>] = &[
+    Flag::valued(&["--after"], Takes::Line, |o, v| words::line(&mut o.line, "--after", v), "      --after LIST            go only once these have passed, wherever they stand in the line
+                              or as they run: a project, for all it has in the line, one job
+                              as PROJECT:JOB, or one step of a suite as PROJECT:STEP. One of
+                              this project's own is its name alone. Where one did not pass
+                              this run never starts, and ends 77"),
+    Flag::valued(&["--job"], Takes::Line, |o, v| words::line(&mut o.line, "--job", v), "      --job NAME              what another run's --after calls this one"),
+    Flag::alone(&["--later"], Takes::Line, |o| o.line.later = true, "      --later                 behind every run that does not say this too, as work for the
+                              night is"),
+    Flag::alone(&["--json"], Takes::Any, |o| o.json = true, "      --json                  one JSON document on stdout; the log goes to stderr"),
+    Flag::valued(&["--mode"], Takes::Loads, |o, v| words::set(&mut o.mode, v), "      --mode MODE             the arm's mode, filed beneath its scheduler (load, arm)"),
+    Flag::valued(&["--scheduler"], Takes::Arm, |o, v| words::set(&mut o.scheduler, v), "      --scheduler CMD         the scheduler an arm loads, one shell-quoted command, or
+                              eevdf for the kernel's own with none loaded; the unit that
+                              runs the box's scheduler is stopped for either and started
+                              again at the arm's end (arm)"),
+    Flag::valued(&["--settle"], Takes::Settles, settle, "      --settle SECS           how long a loaded scheduler settles first, 2 unless given and
+                              a bench's own (load, bench, arm with --scheduler)"),
+    Flag::alone(&["--no-lock"], Takes::Arm, |o| o.no_lock = true, "      --no-lock               take no box lock and leave it to CMD, for a CMD that takes
+                              the lock itself (arm, with no --scheduler)"),
+    Flag::alone(&["--scratch"], Takes::Arm, |o| o.scratch = true, "      --scratch               a fresh directory handed to CMD as TMPDIR and removed with
+                              all it holds when the arm ends, however it ends (arm)"),
+    Flag::valued(&["--background"], Takes::Arm, beside, "      --background LOAD       a load up from before CMD starts until after it ends, one
+                              shell-quoted command: a workload of PRISM's by its name, as in
+                              'load storm --seconds 600', a path or a program on PATH, with
+                              {cpus} in it the width. One that ends before CMD fails the
+                              arm; repeatable (arm)"),
+    Flag::alone(&["--trace"], Takes::Arm, |o| o.trace = true, "      --trace                 run CMD once under a montauk recording, as a bench records
+                              a draw, under the scheduler the box runs now; --duration
+                              caps it (arm, with no --scheduler)"),
+    Flag::valued(&["--attach"], Takes::Arm, |o, v| words::set(&mut o.attach, v), "      --attach NAME           record every process already running under a name that
+                              holds NAME for --duration seconds, and leave it running,
+                              in place of a CMD (arm, with no --scheduler)"),
+    Flag::valued(&["--schedulers"], Takes::Field, |o, v| words::set(&mut o.schedulers, v), "      --schedulers LIST       EEVDF against exactly these schedulers, each a program on
+                              PATH (bench)"),
+    Flag::valued(&["--only"], Takes::Field, |o, v| words::set(&mut o.only, v), "      --only LIST             exactly these schedulers, EEVDF only if named (bench)"),
+    Flag::valued(&["--arm"], Takes::Field, |o, v| words::add(&mut o.arms, v), "      --arm MODE=COMMAND      a scheduler by its command, filed under MODE, {cpus} in it
+                              the width; repeatable, and alone the whole field (bench)"),
+    Flag::valued(&["--cells"], Takes::Field, |o, v| words::set(&mut o.cells, v), "      --cells LIST            these cells of the bench and no other (bench)"),
+    Flag::valued(&["--cores"], Takes::Field, |o, v| words::set(&mut o.cores, v), "      --cores LIST            these widths, each from 2 to the box's count, which always
+                              runs; SxN is N CPUs of each of S sockets, where a count is
+                              the first CPUs the box has (bench)"),
+    Flag::valued(&["--iterations"], Takes::Field, |o, v| words::set(&mut o.iterations, count("--iterations", &v)?), "      --iterations N          runs of each cell under each arm (bench)"),
+    Flag::valued(&["--rounds"], Takes::Field, |o, v| words::set(&mut o.rounds, count("--rounds", &v)?), "      --rounds N              an A/B in N rounds between two or more --arm flags alone:
+                              every arm once a round, the order turned by one a round,
+                              compared pooled and each round against itself (bench)"),
+    Flag::valued(&["--cmd"], Takes::Field, |o, v| words::set(&mut o.cmd, v), "      --cmd CMD               the shell command a cell runs as {cmd}: scale's compile
+                              cell and workload's command, refused when the shell finds
+                              no program for its first word (bench)"),
+    Flag::valued(&["--clean-cmd"], Takes::Field, |o, v| words::set(&mut o.clean_cmd, v), "      --clean-cmd CMD         the shell command a cell runs as {clean_cmd} before it
+                              (bench)"),
+    Flag::valued(&["--duration"], Takes::Draw, duration, "      --duration SECS         the seconds a cell's phase holds for as {duration}: sys's
+                              session, the cap on workload's command and on --trace's,
+                              and how long --attach records (bench, and an arm that
+                              records)"),
+    Flag::valued(&["--info"], Takes::Draw, |o, v| prism_bench::info_label(&v, &o.info).and_then(|label| words::add(&mut o.info, label)), "      --info KEY=VALUE        a label on the run's _info metric, such as the version and
+                              git_commit montauk compares runs by; repeatable (bench, and
+                              an arm that records)"),
+    Flag::alone(&["--no-trace"], Takes::Untraced, |o| o.no_trace = true, "      --no-trace              no recorded draws: by default each cell its bench gives one
+                              runs once more under montauk, ahead of its timed runs (bench)"),
+    Flag::alone(&["--bpf-lines"], Takes::Draw, |o| o.bpf_lines = true, "      --bpf-lines             each recorded draw also samples where inside each BPF program
+                              the cycles go, line by line, which perturbs its timings
+                              (bench, and an arm that records)"),
+    Flag::valued(&["--probes"], Takes::Draw, |o, v| prism_capture::probe_sets(&v).map(|sets| o.probes = sets).map_err(|e| format!("--probes: {e}")), "      --probes LIST           montauk's probe sets each recorded draw arms beside its cell's
+                              own: storm, resched, dsq and placed (bench, and an arm that
+                              records)"),
+    Flag::valued(&["--maps"], Takes::Draw, |o, v| prism_bench::map_words(&v).map(|maps| o.maps = maps).map_err(|e| format!("--maps: {e}")), "      --maps LIST             fields of the loaded scheduler's BPF maps, each MAP or
+                              MAP.FIELD, read from outside it once a second over each
+                              timed run and each recorded draw, beside a cell's own
+                              (bench, and an arm that records)"),
+    Flag::alone(&["--plan"], Takes::Bench, |o| o.plan = true, "      --plan                  the run this command line would make, with nothing run and
+                              the box not taken: each cell's loads, probes and readings,
+                              and each arm's loads, draws and timed runs at each width
+                              with the seconds they add up to (bench)"),
+    Flag::alone(&["-q", "--quiet"], Takes::Any, |o| o.floor = Level::Warn, "  -q, --quiet                 warnings and errors only"),
+    Flag::alone(&["-v", "--verbose"], Takes::Any, |o| o.floor = Level::Debug, "  -v, --verbose               debug lines too"),
+    Flag::help(&["-h", "--help"], Takes::Any, "  -h, --help                  this text"),
+];
+
+fn settle(o: &mut Opts, v: String) -> Result<(), String> {
+    let secs: f64 = v.parse().map_err(|_| format!("--settle {v}: seconds, as in 2 or 0.5"))?;
+    if !(0.0..=600.0).contains(&secs) {
+        return Err(format!("--settle {v}: from 0 to 600 seconds"));
+    }
+    words::set(&mut o.settle, Duration::from_secs_f64(secs))
+}
+
+fn beside(o: &mut Opts, load: String) -> Result<(), String> {
+    background::words(&load)?;
+    words::add(&mut o.background, load)
+}
+
+fn count(flag: &str, v: &str) -> Result<usize, String> {
+    match v.parse::<usize>() {
+        Ok(n) if (1..=1000).contains(&n) => Ok(n),
+        _ => Err(format!("{flag} {v}: a count from 1 to 1000")),
+    }
+}
+
+fn duration(o: &mut Opts, v: String) -> Result<(), String> {
+    match v.parse::<f64>() {
+        Ok(secs) if secs.is_finite() && secs > 0.0 && secs <= 86400.0 => words::set(&mut o.duration, v),
+        _ => Err(format!("--duration {v}: seconds above 0 and at most 86400, as in 60")),
+    }
+}
+
+fn usage() -> String {
+    let (line, rest) = (FLAGS.iter().filter(|f| f.takes == Takes::Line), FLAGS.iter().filter(|f| f.takes != Takes::Line));
+    format!("{USAGE_HEAD}\n{}\n{USAGE_OPTIONS}\n{}\n{USAGE_TAIL}", words::lines(line), words::lines(rest))
+}
+
 fn parse(args: Vec<OsString>) -> Result<Option<Opts>, String> {
-    let mut opts = Opts {
-        command: String::new(),
-        target: None,
-        json: false,
-        mode: None,
-        scheduler: None,
-        settle: None,
-        schedulers: None,
-        only: None,
-        arms: Vec::new(),
-        cells: None,
-        cores: None,
-        iterations: None,
-        rounds: None,
-        cmd: None,
-        clean_cmd: None,
-        duration: None,
-        info: Vec::new(),
-        no_trace: false,
-        bpf_lines: false,
-        probes: Vec::new(),
-        maps: Vec::new(),
-        plan: false,
-        no_lock: false,
-        scratch: false,
-        background: Vec::new(),
-        trace: false,
-        attach: None,
-        line: Asks::default(),
-        floor: Level::Info,
-        rest: Vec::new(),
-    };
+    let mut opts = Opts::default();
+    let mut given: Vec<&Flag<Opts, Takes>> = Vec::new();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let Some(text) = arg.to_str() else {
             return Err(format!("{} is not UTF-8", arg.to_string_lossy()));
         };
-        let (flag, written) = words::option(text);
-        let mut value = |name: &str| words::value(name, written, &mut args);
-        if opts.line.option(flag, || value(flag))? {
-            continue;
+        match words::read(FLAGS, text, &mut args, &mut opts)? {
+            Some(flag) if flag.helps() => return Ok(None),
+            Some(flag) => {
+                given.push(flag);
+                continue;
+            }
+            None => {}
         }
-        match flag {
-            "-h" | "--help" => return Ok(None),
+        match words::option(text).0 {
             "--" => return Err("-- is not PRISM's: the program's name ends PRISM's options, as in prism arm make -j8".into()),
-            "--json" => opts.json = true,
-            "--no-trace" => opts.no_trace = true,
-            "--bpf-lines" => opts.bpf_lines = true,
-            "--plan" => opts.plan = true,
-            "--probes" => opts.probes = prism_capture::probe_sets(&value("--probes")?).map_err(|e| format!("--probes: {e}"))?,
-            "--maps" => opts.maps = prism_bench::map_words(&value("--maps")?).map_err(|e| format!("--maps: {e}"))?,
-            "--no-lock" => opts.no_lock = true,
-            "--scratch" => opts.scratch = true,
-            "--background" => {
-                let load = value("--background")?;
-                background::words(&load)?;
-                opts.background.push(load);
-            }
-            "--trace" => opts.trace = true,
-            "--attach" => opts.attach = Some(value("--attach")?),
-            "-q" | "--quiet" => opts.floor = Level::Warn,
-            "-v" | "--verbose" => opts.floor = Level::Debug,
-            "--mode" => opts.mode = Some(value("--mode")?),
-            "--scheduler" => opts.scheduler = Some(value("--scheduler")?),
-            "--settle" => {
-                let v = value("--settle")?;
-                let secs: f64 = v.parse().map_err(|_| format!("--settle {v}: seconds, as in 2 or 0.5"))?;
-                if !(0.0..=600.0).contains(&secs) {
-                    return Err(format!("--settle {v}: from 0 to 600 seconds"));
-                }
-                opts.settle = Some(Duration::from_secs_f64(secs));
-            }
-            "--schedulers" => opts.schedulers = Some(value("--schedulers")?),
-            "--only" => opts.only = Some(value("--only")?),
-            "--arm" => opts.arms.push(value("--arm")?),
-            "--cells" => opts.cells = Some(value("--cells")?),
-            "--cores" => opts.cores = Some(value("--cores")?),
-            "--iterations" => {
-                let v = value("--iterations")?;
-                match v.parse::<usize>() {
-                    Ok(n) if (1..=1000).contains(&n) => opts.iterations = Some(n),
-                    _ => return Err(format!("--iterations {v}: a count from 1 to 1000")),
-                }
-            }
-            "--rounds" => {
-                let v = value("--rounds")?;
-                match v.parse::<usize>() {
-                    Ok(n) if (1..=1000).contains(&n) => opts.rounds = Some(n),
-                    _ => return Err(format!("--rounds {v}: a count from 1 to 1000")),
-                }
-            }
-            "--cmd" => opts.cmd = Some(value("--cmd")?),
-            "--clean-cmd" => opts.clean_cmd = Some(value("--clean-cmd")?),
-            "--duration" => {
-                let v = value("--duration")?;
-                match v.parse::<f64>() {
-                    Ok(secs) if secs.is_finite() && secs > 0.0 && secs <= 86400.0 => opts.duration = Some(v),
-                    _ => return Err(format!("--duration {v}: seconds above 0 and at most 86400, as in 60")),
-                }
-            }
-            "--info" => {
-                let label = prism_bench::info_label(&value("--info")?, &opts.info)?;
-                opts.info.push(label);
-            }
             f if f.starts_with('-') => return Err(format!("unknown option {f}")),
             "vm" if opts.command.is_empty() => return Err("vm comes first and its options after it, as in prism vm show TICKET -v".into()),
             "compare" if opts.command.is_empty() => {
@@ -345,210 +346,154 @@ fn parse(args: Vec<OsString>) -> Result<Option<Opts>, String> {
     if opts.command.is_empty() {
         return Err("no command given".into());
     }
-    if opts.no_lock && opts.command != "arm" {
-        return Err(format!("--no-lock goes with arm, not {}", opts.command));
+    if !COMMANDS.contains(&opts.command.as_str()) {
+        return Err(format!("unknown command {}", opts.command));
     }
-    if opts.no_lock && opts.scheduler.is_some() {
-        return Err("--no-lock goes with an arm that names no scheduler: One that names a scheduler holds the box".into());
-    }
-    if let Some(flag) = opts.line.given() {
-        if !["load", "arm", "bench"].contains(&opts.command.as_str()) {
-            return Err(format!("{flag} goes with a run that waits for the box, not {}", opts.command));
-        }
-        if opts.no_lock {
-            return Err(format!("{flag} is a word on this run's place in the line, and --no-lock leaves the box to the command"));
-        }
-        if opts.plan {
-            return Err(format!("{flag} is a word on a run's place in the line, and --plan runs nothing"));
-        }
-    }
-    if opts.scratch && opts.command != "arm" {
-        return Err(format!("--scratch goes with arm, not {}", opts.command));
-    }
-    if !opts.background.is_empty() && opts.command != "arm" {
-        return Err(format!("--background goes with arm, not {}: A bench file names its cell's own", opts.command));
-    }
-    if !opts.background.is_empty() && opts.no_lock {
-        return Err("--background loads the box, so it goes with an arm that holds it, and --no-lock leaves the lock to the command".into());
-    }
-    let records = match (opts.trace, &opts.attach) {
-        (_, Some(_)) => Some("--attach"),
-        (true, None) => Some("--trace"),
-        (false, None) => None,
-    };
-    if let Some(flag) = records {
-        if opts.command != "arm" {
-            return Err(format!("{flag} goes with arm, not {}: A bench records its own draws", opts.command));
-        }
-        if opts.scheduler.is_some() {
-            return Err(format!(
-                "{flag} records under the scheduler the box runs now, and --scheduler loads one: prism bench workload --cmd records a command under each arm of a field"
-            ));
-        }
-        if opts.no_lock || opts.scratch {
-            return Err(format!("{flag} records its command as a bench records a draw, the box held, and takes no --no-lock or --scratch"));
-        }
-        if let Some((given, _)) = field_options(&opts).iter().find(|(_, given)| *given) {
-            return Err(format!("{flag} records one draw of the box as it stands, and {given} sets a bench's field or matrix"));
-        }
-    }
-    if let Some(name) = &opts.attach {
-        if !opts.rest.is_empty() {
-            return Err("--attach records a program already running, and takes no command beside it".into());
-        }
-        if opts.duration.is_none() {
-            return Err("--attach takes --duration, the seconds to record for".into());
-        }
-        if name.is_empty() || name.contains(|c: char| c == '/' || c == ',' || c.is_whitespace()) {
-            return Err(format!("--attach {name}: one process name as ps prints it, or a part of one, with no path, comma or blank"));
-        }
-    }
-    match unread(&opts) {
+    match refused(&opts, &given) {
         Some(refusal) => Err(refusal),
         None => Ok(Some(opts)),
     }
 }
 
-/// Each option that sets a bench's field or matrix, with whether it was
-/// given.
-fn field_options(o: &Opts) -> [(&'static str, bool); 9] {
-    [
-        ("--schedulers", o.schedulers.is_some()),
-        ("--only", o.only.is_some()),
-        ("--arm", !o.arms.is_empty()),
-        ("--cells", o.cells.is_some()),
-        ("--cores", o.cores.is_some()),
-        ("--iterations", o.iterations.is_some()),
-        ("--rounds", o.rounds.is_some()),
-        ("--cmd", o.cmd.is_some()),
-        ("--clean-cmd", o.clean_cmd.is_some()),
-    ]
+/// What a refusal adds where the command takes the option's work another
+/// way.
+fn instead(flag: &str, command: &str) -> &'static str {
+    match (flag, command) {
+        ("--background", _) => ": A bench file names its cell's own",
+        ("--trace" | "--attach", _) => ": A bench records its own draws",
+        ("--mode", "bench") => ": A bench's arm takes its mode from --arm MODE=COMMAND",
+        ("--scheduler", "bench") => ": A bench's field is --only, --schedulers or --arm",
+        ("--scheduler", "load") => ": load takes the scheduler as its CMD",
+        _ => "",
+    }
 }
 
-/// The refusal of the first option given that `o`'s command does not read,
-/// naming what takes it: An option no one reads changes nothing and says
-/// nothing, so a run it was meant to shape goes ahead as another. An arm
-/// that records is refused a bench's field in `parse`, and a command PRISM
-/// does not know by `main`.
-fn unread(o: &Opts) -> Option<String> {
+/// Why the command line is refused, `given` its options in the order they
+/// were written: The first of them its command does not read, naming what
+/// takes it, or two that do not go together. An option no one reads
+/// changes nothing and says nothing, so a run it was meant to shape goes
+/// ahead as another.
+fn refused(o: &Opts, given: &[&Flag<Opts, Takes>]) -> Option<String> {
     let command = o.command.as_str();
-    let (arm, bench) = (command == "arm", command == "bench");
-    if !arm && !bench && !["state", "queue", "load", "unload"].contains(&command) {
-        return None;
-    }
-    let records = o.trace || o.attach.is_some();
-    let recording = if o.attach.is_some() { "--attach" } else { "--trace" };
-    let unloaded = |given: &str| format!("{recording} records under the scheduler the box runs now, and {given} is for one PRISM loads");
-    if o.mode.is_some() {
-        match command {
-            "arm" if records => return Some(unloaded("--mode")),
-            "bench" => return Some("--mode goes with load and arm, not bench: A bench's arm takes its mode from --arm MODE=COMMAND".into()),
-            "state" | "queue" | "unload" => return Some(format!("--mode goes with load and arm, not {command}")),
-            _ => {}
+    let arm = command == "arm";
+    let recording = match (o.trace, &o.attach) {
+        (_, Some(_)) => Some("--attach"),
+        (true, None) => Some("--trace"),
+        (false, None) => None,
+    };
+    let first = |takes: Takes| given.iter().find(|f| f.takes == takes).map(|f| f.name());
+    // An arm that records is refused a bench's field by what it records.
+    if let Some(flag) = recording.filter(|_| arm) {
+        if o.scheduler.is_some() {
+            return Some(format!(
+                "{flag} records under the scheduler the box runs now, and --scheduler loads one: prism bench workload --cmd records a command under each arm of a field"
+            ));
+        }
+        if o.no_lock || o.scratch {
+            return Some(format!("{flag} records its command as a bench records a draw, the box held, and takes no --no-lock or --scratch"));
+        }
+        if let Some(given) = first(Takes::Field) {
+            return Some(format!("{flag} records one draw of the box as it stands, and {given} sets a bench's field or matrix"));
         }
     }
-    if o.scheduler.is_some() && !arm {
-        let takes = match command {
-            "bench" => ": A bench's field is --only, --schedulers or --arm",
-            "load" => ": load takes the scheduler as its CMD",
-            _ => "",
-        };
-        return Some(format!("--scheduler goes with arm, not {command}{takes}"));
+    if let Some(flag) = given.iter().find(|f| !f.takes.reads(command, recording.is_some())) {
+        return Some(format!("{} goes with {}, not {command}{}", flag.name(), flag.takes.said(), instead(flag.name(), command)));
     }
-    if o.settle.is_some() {
-        match command {
-            "arm" if records => return Some(unloaded("--settle")),
-            "arm" if o.scheduler.is_none() => {
-                return Some("--settle goes with an arm that names a scheduler: One that names none loads nothing to settle".into());
-            }
-            "state" | "queue" | "unload" => return Some(format!("--settle goes with load, bench and an arm that names a scheduler, not {command}")),
-            _ => {}
+    if o.no_lock && o.scheduler.is_some() {
+        return Some("--no-lock goes with an arm that names no scheduler: One that names a scheduler holds the box".into());
+    }
+    if let Some(flag) = o.line.given() {
+        if o.no_lock {
+            return Some(format!("{flag} is a word on this run's place in the line, and --no-lock leaves the box to the command"));
+        }
+        if o.plan {
+            return Some(format!("{flag} is a word on a run's place in the line, and --plan runs nothing"));
         }
     }
-    if o.plan && !bench {
-        return Some(format!("--plan goes with bench, not {command}"));
+    if !o.background.is_empty() && o.no_lock {
+        return Some("--background loads the box, so it goes with an arm that holds it, and --no-lock leaves the lock to the command".into());
     }
-    if bench || records {
+    if let Some(name) = &o.attach {
+        if !o.rest.is_empty() {
+            return Some("--attach records a program already running, and takes no command beside it".into());
+        }
+        if o.duration.is_none() {
+            return Some("--attach takes --duration, the seconds to record for".into());
+        }
+        if name.is_empty() || name.contains(|c: char| c == '/' || c == ',' || c.is_whitespace()) {
+            return Some(format!("--attach {name}: one process name as ps prints it, or a part of one, with no path, comma or blank"));
+        }
+    }
+    if !arm {
         return None;
     }
-    let matrix = field_options(o);
-    if let Some((given, _)) = matrix.iter().chain(&[("--no-trace", o.no_trace)]).find(|(_, given)| *given) {
-        return Some(format!("{given} goes with bench, not {command}"));
+    // An arm loads only the scheduler it names, and records only under
+    // --trace or --attach.
+    match recording {
+        Some(flag) => [("--mode", o.mode.is_some()), ("--settle", o.settle.is_some())]
+            .into_iter()
+            .find(|(_, given)| *given)
+            .map(|(given, _)| format!("{flag} records under the scheduler the box runs now, and {given} is for one PRISM loads")),
+        None if o.settle.is_some() && o.scheduler.is_none() => {
+            Some("--settle goes with an arm that names a scheduler: One that names none loads nothing to settle".into())
+        }
+        None => first(Takes::Draw).map(|given| format!("{given} goes with an arm that records, under --trace or --attach, and this one names neither")),
     }
-    let draws = [
-        ("--duration", o.duration.is_some()),
-        ("--info", !o.info.is_empty()),
-        ("--bpf-lines", o.bpf_lines),
-        ("--probes", !o.probes.is_empty()),
-        ("--maps", !o.maps.is_empty()),
-    ];
-    let (given, _) = draws.iter().find(|(_, given)| *given)?;
-    Some(match arm {
-        true => format!("{given} goes with an arm that records, under --trace or --attach, and this one names neither"),
-        false => format!("{given} goes with bench and with arm under --trace or --attach, not {command}"),
-    })
+}
+
+/// What every command does ahead of its own work: stdout left to its answer
+/// where it prints one, the floor its line set, its place in the line asked
+/// for where it takes one, and the guard its children end under.
+fn open(answers: bool, floor: Option<Level>, asks: Option<&Asks>) -> guard::Guard {
+    if answers {
+        log::to_stderr();
+    }
+    if let Some(floor) = floor {
+        log::set_floor(floor);
+    }
+    if let Some(asks) = asks {
+        line::ask(asks.clone());
+    }
+    let guard = guard::install();
+    if let Err(e) = guard::stop_with_parent() {
+        log::warn(format!("PRISM will not stop with its launcher: {e}"));
+    }
+    guard
 }
 
 fn main() {
     journal::stand_watch();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     if args.first().is_some_and(|a| a == "vm") {
-        guard::exit(vm::run(&args[1..]))
+        end(vm::run(&args[1..]))
     }
     if args.first().is_some_and(|a| a == "suite") {
-        guard::exit(suite::run(&args[1..]))
+        end(suite::run(&args[1..]))
     }
     if args.first().is_some_and(|a| a == "old") {
-        guard::exit(old::run(&args[1..]))
+        end(old::run(&args[1..]))
     }
     if args.first().is_some_and(|a| a == "compare") {
-        let asked = compare::parsed(&args[1..]).unwrap_or_else(|code| std::process::exit(code));
-        // stdout carries the answer alone.
-        log::to_stderr();
-        let _guard = guard::install();
-        if let Err(e) = guard::stop_with_parent() {
-            log::warn(format!("PRISM will not stop with its launcher: {e}"));
-        }
-        guard::exit(compare::run(&asked))
+        let asked = compare::parsed(&args[1..]).unwrap_or_else(|stop| end(Err(stop)));
+        let _guard = open(true, asked.floor, None);
+        end(compare::run(&asked))
     }
     if args == ["--version"] {
         println!("{VERSION}");
         return;
     }
-    let opts = match parse(args) {
-        Ok(Some(opts)) => opts,
-        Ok(None) => {
-            println!("{USAGE}");
-            return;
-        }
-        Err(e) => {
-            let _ = writeln!(io::stderr(), "prism: {e}\n\n{USAGE}");
-            std::process::exit(2);
-        }
-    };
-    if opts.json || opts.plan {
-        log::to_stderr();
-    }
-    log::set_floor(opts.floor);
-    line::ask(opts.line.clone());
-    let _guard = guard::install();
-    if let Err(e) = guard::stop_with_parent() {
-        log::warn(format!("PRISM will not stop with its launcher: {e}"));
-    }
+    let opts = words::asked("prism", &usage(), parse(args)).unwrap_or_else(|stop| end(Err(stop)));
+    let _guard = open(opts.json || opts.plan, Some(opts.floor), Some(&opts.line));
     carry::take();
-    let code = match opts.command.as_str() {
-        "state" => state(&opts),
+    end(match opts.command.as_str() {
+        "state" => Ok(state(&opts)),
         "queue" => queue::run(&opts),
         "load" => load(&opts),
         "unload" => unload(&opts),
         "arm" => arm(&opts),
-        "bench" => bench::run(&opts),
-        other => {
-            let _ = writeln!(io::stderr(), "prism: unknown command {other}\n\n{USAGE}");
-            2
-        }
-    };
-    guard::exit(code)
+        // parse lets no other command by.
+        _ => bench::run(&opts),
+    })
 }
 
 /// Run PRISM again under sudo, from the start, when a command needs root.
@@ -566,28 +511,6 @@ fn elevate(o: &Opts) -> ! {
     let err = guard::exec(Command::new("sudo").arg(exe).args(&args));
     log::die(format!("sudo did not run: {err}"))
 }
-
-/// The options parse reads a value for, given as the next word.
-const VALUED: [&str; 18] = [
-    "--after",
-    "--job",
-    "--background",
-    "--mode",
-    "--scheduler",
-    "--settle",
-    "--schedulers",
-    "--only",
-    "--arm",
-    "--cells",
-    "--cores",
-    "--iterations",
-    "--rounds",
-    "--cmd",
-    "--clean-cmd",
-    "--duration",
-    "--info",
-    "--attach",
-];
 
 /// `word` as the file PATH finds for it, when it is a bare program name
 /// PATH holds.
@@ -623,9 +546,7 @@ fn plain(word: &str) -> bool {
 
 /// Whether `word` sets a variable for the command after it, as NAME=VALUE.
 fn assigns(word: &str) -> bool {
-    word.split_once('=').is_some_and(|(name, _)| {
-        name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    })
+    word.split_once('=').is_some_and(|(name, _)| tools::identifier(name))
 }
 
 /// What a shell, run as `user` where one is given, finds for `program`: The
@@ -687,7 +608,7 @@ fn resolved(args: &[String], command: &str) -> Vec<String> {
             continue;
         }
         let (flag, written) = words::option(arg);
-        if !VALUED.contains(&flag) {
+        if !words::flag(FLAGS, flag).is_some_and(Flag::reads_value) {
             out.push(arg.clone());
             continue;
         }
@@ -721,13 +642,9 @@ fn intro(command: &str, mode: Option<&str>) {
     log::intro(format!("prism {command} v{VERSION}{mode}"));
 }
 
-/// The invoking user, the run's layout and its log file, or the exit code of
-/// a setup error.
-fn setup(command: &str, o: &Opts) -> Result<(User, Layout), i32> {
-    let me = match User::invoking() {
-        Ok(me) => me,
-        Err(e) => return Err(setup_error(format!("the invoking user: {e}"))),
-    };
+/// The invoking user, the run's layout and its log file.
+fn setup(command: &str, o: &Opts) -> Result<(User, Layout), Stop> {
+    let me = invoking()?;
     let layout = Layout::for_user(&me);
     if let Some(why) = user::refused(&layout.tmp, Some(&me)) {
         return Err(setup_error(why));
@@ -738,25 +655,48 @@ fn setup(command: &str, o: &Opts) -> Result<(User, Layout), i32> {
     Ok((me, layout))
 }
 
-fn setup_error(msg: impl std::fmt::Display) -> i32 {
+/// A command's end short of its work: The exit code, its reason said where
+/// it arose, ahead of what the command undoes on its way out.
+struct Stop(i32);
+
+/// What a command ends with: Its exit code, or the stop that cut it short.
+type Ends = Result<i32, Stop>;
+
+/// Leave with what a command ended with, once every undo has run.
+fn end(ends: Ends) -> ! {
+    guard::exit(ends.unwrap_or_else(|Stop(code)| code))
+}
+
+/// A setup error, said.
+fn setup_error(msg: impl std::fmt::Display) -> Stop {
     log::error(msg);
-    2
+    Stop(2)
+}
+
+/// A failure of the work itself, said.
+fn failed(msg: impl std::fmt::Display) -> Stop {
+    log::error(msg);
+    Stop(1)
+}
+
+fn invoking() -> Result<User, Stop> {
+    User::invoking().map_err(|e| setup_error(format!("the invoking user: {e}")))
 }
 
 /// The scheduler a PRISM load left running, when one runs: It holds the box
 /// lock until it unloads.
 fn live_load() -> Option<Record> {
-    Record::read(Path::new(RECORD)).ok().flatten().filter(Record::alive)
+    Record::read(&paths::loaded()).ok().flatten().filter(Record::alive)
 }
 
 /// The box lock, waited for while a guest or another run holds it and refused
 /// while a scheduler PRISM loaded does: None where the run goes under the
 /// hold of the process that started it.
-fn take_box(me: &User) -> Result<Option<BoxLock>, i32> {
+fn take_box(me: &User) -> Result<Option<BoxLock>, Stop> {
     if let Some(r) = live_load() {
         return Err(setup_error(format!("PRISM holds {} from a load (pid {}); unload it first", r.ops, r.pid)));
     }
-    let path = me.home.join(BOX_LOCK);
+    let path = paths::box_lock(&me.home);
     match BoxLock::take(&path, Some(me)) {
         Ok(Hold::Never(name)) => Err(never(&name)),
         Ok(hold) => Ok(hold.own()),
@@ -765,9 +705,9 @@ fn take_box(me: &User) -> Result<Option<BoxLock>, i32> {
     }
 }
 
-fn never(name: &str) -> i32 {
+fn never(name: &str) -> Stop {
     log::warn(format!("{name} did not pass, so this run does not start"));
-    line::NEVER
+    Stop(line::NEVER)
 }
 
 /// What a run ends with whose command `ended` so: 0 for its 0, its own 77 or
@@ -837,7 +777,7 @@ fn say_events(u: &Unloaded) {
 /// scheduler and PRISM's record names that one. Whether a scheduler is the
 /// load's is said beside it.
 fn box_holder() -> io::Result<(PathBuf, Option<(Holder, bool)>)> {
-    let path = User::invoking()?.home.join(BOX_LOCK);
+    let path = paths::box_lock(&User::invoking()?.home);
     let held = boxlock::holder(&path).map(|by| match live_load() {
         Some(r) if by.name.is_empty() || by.pid == r.pid => (Holder::of(r.pid), true),
         _ => (by, false),
@@ -860,7 +800,7 @@ fn holder_json(path: &Path, by: &Holder, loaded: bool) -> Json {
 
 fn state(o: &Opts) -> i32 {
     let sx = SchedExt::system();
-    let record = Record::read(Path::new(RECORD));
+    let record = Record::read(&paths::loaded());
     let held_box = box_holder();
     if o.json {
         let held = match &record {
@@ -907,7 +847,7 @@ fn load_spec(argv: Vec<OsString>, mode: Option<String>, settle: Duration, me: &U
     let name = Path::new(&argv[0]).file_name().map(|n| file_safe(&n.to_string_lossy())).unwrap_or_default();
     let stdout = layout.cache.join("sched-stdout").join(format!("sched-{name}-{stamp}.stdout"));
     let stderr = layout.cache.join(format!("sched-{name}-{stamp}.stderr"));
-    LoadSpec { mode, owner: Some(me.clone()), settle, one: Some(PathBuf::from(SCHEDULER_LOCK)), ..LoadSpec::new(argv, stdout, stderr) }
+    LoadSpec { mode, owner: Some(me.clone()), settle, one: Some(paths::scheduler_lock()), ..LoadSpec::new(argv, stdout, stderr) }
 }
 
 /// File a loaded scheduler's stdout beneath its scheduler's folder, now that
@@ -922,9 +862,9 @@ fn file_stdout(loaded: &mut Loaded, me: &User, layout: &Layout) {
     }
 }
 
-fn load_failed(e: &LoadError) -> i32 {
+fn load_failed(e: &LoadError) -> Stop {
     log::error(e);
-    match e {
+    Stop(match e {
         LoadError::Failed { tail, .. } => {
             if !tail.is_empty() {
                 log::blank();
@@ -937,34 +877,25 @@ fn load_failed(e: &LoadError) -> i32 {
         }
         LoadError::Interrupted => 1,
         LoadError::Busy(_) | LoadError::Taken(_) | LoadError::Unit(_) | LoadError::Spawn(_) => 2,
-    }
+    })
 }
 
-fn load(o: &Opts) -> i32 {
+fn load(o: &Opts) -> Ends {
     if o.rest.is_empty() {
         let _ = writeln!(io::stderr(), "prism: load takes the scheduler's command: prism load [OPTIONS] CMD...");
-        return 2;
+        return Ok(2);
     }
     if !user::is_root() {
         elevate(o);
     }
     intro("load", o.mode.as_deref());
-    let (me, layout) = match setup("load", o) {
-        Ok(found) => found,
-        Err(code) => return code,
+    let (me, layout) = setup("load", o)?;
+    let record_path = paths::loaded();
+    let ended = match Record::read(&record_path).map_err(setup_error)? {
+        Some(r) if r.alive() => return Err(setup_error(format!("PRISM already holds {} (pid {}); unload it first", r.ops, r.pid))),
+        found => found,
     };
-    let record_path = Path::new(RECORD);
-    let ended = match Record::read(record_path) {
-        Ok(Some(r)) if r.alive() => {
-            return setup_error(format!("PRISM already holds {} (pid {}); unload it first", r.ops, r.pid));
-        }
-        Ok(found) => found,
-        Err(e) => return setup_error(e),
-    };
-    let lock = match take_box(&me) {
-        Ok(lock) => lock,
-        Err(code) => return code,
-    };
+    let lock = take_box(&me)?;
     let sx = SchedExt::system();
     // A scheduler an earlier load left has ended by itself, and the unit
     // that load set aside is still stopped: It starts first, under the box
@@ -972,29 +903,23 @@ fn load(o: &Opts) -> i32 {
     if let Some(r) = ended {
         if let Some(unit) = &r.unit {
             log::info(format!("{} from an earlier load has ended: starting {unit}, which that load set aside", r.ops));
-            unit::start(&sx, unit, false);
+            unit::put_back(&sx, unit, false);
         }
-        let _ = fs::remove_file(record_path);
+        let _ = fs::remove_file(&record_path);
     }
     let mut spec = load_spec(o.rest.clone(), o.mode.clone(), o.settle.unwrap_or(SETTLE), &me, &layout);
     spec.aside = Some(unit::For::Load);
     // Under the hold of the process that started this load there is no lock
     // to hand on: The scheduler holds the box for as long as that hold does.
     if let Some(lock) = &lock {
-        match lock.share() {
-            Ok(fd) => spec.keep = Some(fd),
-            Err(e) => return setup_error(format!("the box lock {}: {e}", lock.path().display())),
-        }
+        spec.keep = Some(lock.share().map_err(|e| setup_error(format!("the box lock {}: {e}", lock.path().display())))?);
     }
-    let mut loaded = match prism_sched::load(&sx, spec) {
-        Ok(loaded) => loaded,
-        Err(e) => return load_failed(&e),
-    };
+    let mut loaded = prism_sched::load(&sx, spec).map_err(|e| load_failed(&e))?;
     file_stdout(&mut loaded, &me, &layout);
-    if let Err(e) = loaded.record().write(record_path) {
-        log::error(format!("{RECORD}: {e}; taking {} down", loaded.ops()));
+    if let Err(e) = loaded.record().write(&record_path) {
+        log::error(format!("{}: {e}; taking {} down", record_path.display(), loaded.ops()));
         say_events(&loaded.stop(&sx, UNLOAD));
-        return 2;
+        return Ok(2);
     }
     let record = loaded.detach();
     log::info(format!("LOADED: {}{}, pid {}", record.ops, mode_tag(record.mode.as_deref()), record.pid));
@@ -1010,7 +935,7 @@ fn load(o: &Opts) -> i32 {
         print_json(record_json(&record));
     }
     log::finish();
-    0
+    Ok(0)
 }
 
 /// The box lock an unload holds while it starts `unit`, which its load set
@@ -1020,8 +945,8 @@ fn load(o: &Opts) -> i32 {
 /// One that has ended let the lock go, and the box is waited for like any
 /// run's. None where the run goes under the hold of the process that
 /// started it.
-fn box_for_unit(unit: &str, record: &Record, me: &User) -> Result<Option<BoxLock>, i32> {
-    let path = me.home.join(BOX_LOCK);
+fn box_for_unit(unit: &str, record: &Record, me: &User) -> Result<Option<BoxLock>, Stop> {
+    let path = paths::box_lock(&me.home);
     if record.alive() {
         match BoxLock::beside(&path, record.pid) {
             Ok(Some(lock)) => return Ok(Some(lock)),
@@ -1041,39 +966,29 @@ fn box_for_unit(unit: &str, record: &Record, me: &User) -> Result<Option<BoxLock
     }
 }
 
-fn unload(o: &Opts) -> i32 {
-    let record_path = Path::new(RECORD);
-    let record = match Record::read(record_path) {
-        Ok(Some(record)) => record,
-        Ok(None) => {
-            intro("unload", None);
-            log::info("UNLOADED: nothing; PRISM holds no scheduler");
-            if o.json {
-                print_json(Json::obj([("unloaded", Json::Null)]));
-            }
-            return 0;
+fn unload(o: &Opts) -> Ends {
+    let record_path = paths::loaded();
+    let Some(record) = Record::read(&record_path).map_err(setup_error)? else {
+        intro("unload", None);
+        log::info("UNLOADED: nothing; PRISM holds no scheduler");
+        if o.json {
+            print_json(Json::obj([("unloaded", Json::Null)]));
         }
-        Err(e) => return setup_error(e),
+        return Ok(0);
     };
     if !user::is_root() {
         elevate(o);
     }
     intro("unload", None);
-    let me = match setup("unload", o) {
-        Ok((me, _)) => me,
-        Err(code) => return code,
-    };
+    let (me, _) = setup("unload", o)?;
     let sx = SchedExt::system();
     let gone = !record.alive();
     let _box = match &record.unit {
-        Some(unit) => match box_for_unit(unit, &record, &me) {
-            Ok(lock) => lock,
-            Err(code) => return code,
-        },
+        Some(unit) => box_for_unit(unit, &record, &me)?,
         None => None,
     };
     let out = prism_sched::unload(&sx, &record, STOP_BOUND, UNLOAD);
-    let _ = fs::remove_file(record_path);
+    let _ = fs::remove_file(&record_path);
     let _ = fs::remove_file(&record.stderr);
     say_events(&out);
     let code = if out.unregistered {
@@ -1088,7 +1003,7 @@ fn unload(o: &Opts) -> i32 {
         print_json(Json::obj([("unloaded", unloaded_json(&out))]));
     }
     log::finish();
-    code
+    Ok(code)
 }
 
 /// A fresh directory of the invoking user's for an arm's command, removed
@@ -1118,7 +1033,7 @@ fn scratch_dir(me: &User, layout: &Layout) -> Result<(PathBuf, Cleanup), String>
     }
     // Handed over as a link is, never followed: The name stands under /tmp.
     if let Err(e) = user::give_tree(&dir, Some(me)) {
-        guard::run(cleanup);
+        guard::undo_now(cleanup);
         return Err(format!("--scratch: {}: {e}", dir.display()));
     }
     Ok((dir, cleanup))
@@ -1200,14 +1115,14 @@ fn run_watched(argv: &[OsString], me: &User, watch: Option<&mut Watch>, within: 
 /// An arm that records: Its command, or the running program --attach names,
 /// as the one draw of PRISM's arm bench, under the scheduler the box runs
 /// now.
-fn recorded(o: &Opts) -> i32 {
+fn recorded(o: &Opts) -> Ends {
     let (cmd, cell) = match &o.attach {
         Some(name) => (name.clone(), "running"),
         None => {
             let words: Option<Vec<String>> = o.rest.iter().map(|w| w.to_str().map(tools::single_quoted)).collect();
             let Some(words) = words else {
                 let _ = writeln!(io::stderr(), "prism: --trace runs its command through sh, and a word of it is not UTF-8");
-                return 2;
+                return Ok(2);
             };
             (words.join(" "), "command")
         }
@@ -1215,14 +1130,14 @@ fn recorded(o: &Opts) -> i32 {
     bench::run(&Opts { cmd: Some(cmd), cells: Some(cell.into()), ..o.clone() })
 }
 
-fn arm(o: &Opts) -> i32 {
+fn arm(o: &Opts) -> Ends {
     if o.rest.is_empty() && o.attach.is_none() {
         let _ = writeln!(io::stderr(), "prism: arm takes the command to run: prism arm [OPTIONS] CMD...");
-        return 2;
+        return Ok(2);
     }
     if let Some(lack) = background::lacks(&o.background) {
         let _ = writeln!(io::stderr(), "prism: {lack}");
-        return 2;
+        return Ok(2);
     }
     if o.trace || o.attach.is_some() {
         return recorded(o);
@@ -1233,11 +1148,11 @@ fn arm(o: &Opts) -> i32 {
             Ok(words) if !words.is_empty() => Some(words.into_iter().map(OsString::from).collect()),
             Ok(_) => {
                 let _ = writeln!(io::stderr(), "prism: --scheduler is empty");
-                return 2;
+                return Ok(2);
             }
             Err(e) => {
                 let _ = writeln!(io::stderr(), "prism: --scheduler: {e}");
-                return 2;
+                return Ok(2);
             }
         },
     };
@@ -1247,16 +1162,13 @@ fn arm(o: &Opts) -> i32 {
         elevate(o);
     }
     intro("arm", o.mode.as_deref());
-    let (me, layout) = match setup("arm", o) {
-        Ok(found) => found,
-        Err(code) => return code,
-    };
+    let (me, layout) = setup("arm", o)?;
     let lock = match live_load() {
         Some(r) if o.no_lock => {
-            return setup_error(format!(
+            return Err(setup_error(format!(
                 "{} from PRISM's load (pid {}) keeps the box lock until an unload, so a command that takes the lock itself would wait for one: unload it first",
                 r.ops, r.pid
-            ));
+            )));
         }
         Some(r) if scheduler.is_none() => {
             log::info(format!("{} from PRISM's load (pid {}) holds the box: the run goes under it", r.ops, r.pid));
@@ -1266,10 +1178,7 @@ fn arm(o: &Opts) -> i32 {
             log::info("the box lock is left to the command (--no-lock)");
             None
         }
-        _ => match take_box(&me) {
-            Ok(lock) => lock,
-            Err(code) => return code,
-        },
+        _ => take_box(&me)?,
     };
     let sx = SchedExt::system();
     let mut watch = if user::is_root() {
@@ -1284,42 +1193,28 @@ fn arm(o: &Opts) -> i32 {
         None
     };
     let on_eevdf = match eevdf {
-        true => match prism_sched::eevdf(&sx, Some(Path::new(SCHEDULER_LOCK))) {
-            Ok(held) => Some(held),
-            Err(e) => return setup_error(e),
-        },
+        true => Some(prism_sched::eevdf(&sx, Some(&paths::scheduler_lock())).map_err(setup_error)?),
         false => None,
     };
     let mut loaded = match scheduler {
         Some(argv) if !eevdf => {
             let mut spec = load_spec(argv, o.mode.clone(), o.settle.unwrap_or(SETTLE), &me, &layout);
             spec.aside = Some(unit::For::Arm);
-            match prism_sched::load(&sx, spec) {
-                Ok(mut loaded) => {
-                    file_stdout(&mut loaded, &me, &layout);
-                    Some(loaded)
-                }
-                Err(e) => return load_failed(&e),
-            }
+            let mut loaded = prism_sched::load(&sx, spec).map_err(|e| load_failed(&e))?;
+            file_stdout(&mut loaded, &me, &layout);
+            Some(loaded)
         }
         _ => None,
     };
     let set_aside = loaded.as_ref().and_then(Loaded::unit).or(on_eevdf.as_ref().and_then(Eevdf::unit)).map(String::from);
-    let scratch = match o.scratch.then(|| scratch_dir(&me, &layout)) {
-        Some(Ok(made)) => Some(made),
-        Some(Err(e)) => return setup_error(e),
-        None => None,
-    };
+    let scratch = o.scratch.then(|| scratch_dir(&me, &layout)).transpose().map_err(setup_error)?;
     if let Some((dir, _)) = &scratch {
         log::info(format!("SCRATCH: {}, the command's TMPDIR, removed when the arm ends", dir.display()));
     }
     let arm = loaded.as_ref().map_or_else(|| sx.arm(), |l| l.ops().to_string());
     log::section(&arm, "run");
     log::info(format!("CMD: {}", o.rest.iter().map(|word| tools::quote(&word.to_string_lossy())).collect::<Vec<_>>().join(" ")));
-    let loads = match background::start(&o.background, &me) {
-        Ok(loads) => loads,
-        Err(e) => return setup_error(e),
-    };
+    let loads = background::start(&o.background, &me).map_err(setup_error)?;
     let within = Within {
         json: o.json,
         held: lock.as_ref(),
@@ -1327,11 +1222,15 @@ fn arm(o: &Opts) -> i32 {
         scratch: scratch.as_ref().map(|(dir, _)| dir.as_path()),
         loads: &loads,
     };
+    let stood = Stood::now();
+    let edge = Edge::now();
     let ran = run_watched(&o.rest, &me, watch.as_mut(), &within);
+    let beside = edge.until_now(&arm);
     let loads = background::end(loads);
+    let left = stood.until_now(&paths::box_lock(&me.home));
     // The command and what it left are gone, and its directory goes now.
     if let Some((_, cleanup)) = scratch {
-        guard::run(cleanup);
+        guard::undo_now(cleanup);
     }
     let ejected = match loaded.as_mut() {
         Some(l) => l.ejected(&sx),
@@ -1355,6 +1254,12 @@ fn arm(o: &Opts) -> i32 {
         Ok(ended) => log::info(format!("COMMAND: {ended}")),
         Err(e) => log::error(format!("COMMAND: {e}")),
     }
+    if let Some(beside) = &beside {
+        log::info(format!("OTHER WORK: {}", beside.said()));
+    }
+    if let Some(left) = &left {
+        left::say(left);
+    }
     for load in loads.iter().filter(|load| !load.held) {
         log::error(format!("BACKGROUND: {} {} before the command did, which ran on without it", load.said, load.ended));
     }
@@ -1374,7 +1279,7 @@ fn arm(o: &Opts) -> i32 {
         Err(_) => 2,
     };
     if o.json {
-        print_json(Json::obj([
+        let doc = [
             ("arm", Json::str(&arm)),
             ("mode", Json::opt_str(o.mode.clone())),
             ("command", Json::Arr(o.rest.iter().map(|a| Json::str(a.to_string_lossy())).collect())),
@@ -1392,8 +1297,9 @@ fn arm(o: &Opts) -> i32 {
             ("unloaded", unloaded.as_ref().map_or(Json::Null, unloaded_json)),
             ("set_aside", Json::opt_str(set_aside)),
             ("kernel_crash", Json::opt_str(watch.as_ref().and_then(|w| w.crash().map(String::from)))),
-        ]));
+        ];
+        print_json(Json::obj(doc.into_iter().chain(beside::fields(beside.as_ref())).chain(left::fields(left.as_deref()))));
     }
     log::finish();
-    code
+    Ok(code)
 }

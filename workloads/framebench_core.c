@@ -1,12 +1,14 @@
 // framebench's core: a synthetic game for scheduler comparison, the part
 // every side builds.
 //
-// The task graph follows what Igalia measured on Proton games running under
-// sched_ext (LPC 2024, LPC 2025): tasks of a few hundred microseconds, chained
-// through waits on a word and, where a side builds one, a wineserver-style hub
-// at the centre. Every unit of work is a fixed instruction count calibrated
-// once, never a timed spin, so a scheduler that delays or splits a thread
-// makes the frame take longer and the frame rate is the scheduler's result.
+// It is based off and adapted from work done by the developers at Igalia for
+// scx_lavd. The task graph follows what they measured on Proton games running
+// under sched_ext (LPC 2024, LPC 2025): tasks of a few hundred microseconds,
+// chained through waits on a word and, where a side builds one, a
+// wineserver-style hub at the centre. Every unit of work is a fixed instruction
+// count calibrated once, never a timed spin, so a scheduler that delays or
+// splits a thread makes the frame take longer and the frame rate is the
+// scheduler's result.
 //
 //   main     simulation, job fan-out/fan-in, hub round trips, input drain
 //   job-N    worker pool woken on a word, jobs claimed by atomic index

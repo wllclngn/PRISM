@@ -7,5 +7,5 @@
 mod cpus;
 mod governor;
 
-pub use cpus::{Cpus, ROOT as CPU_ROOT, Shape, Width, core_counts, parse_list};
+pub use cpus::{CPU_ROOT, Cpus, Shape, Width, core_counts, model as cpu_model, parse_list};
 pub use governor::{GovernorChange, Governors};

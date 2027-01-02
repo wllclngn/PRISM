@@ -2,15 +2,14 @@
 //! machine, with a stand-in for montauk where a draw records. What sched_ext
 //! runs is the case's own word, a folder in the kernel's place that the pass
 //! alone sees, so a case holds whatever scheduler the box runs.
-#[path = "../../core/tests/common/mod.rs"]
 mod common;
 
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use common::{fixture, program};
-use prism_bench::{KeptMap, PASS, Unread, Value, parse, take};
+use common::{PRISM, TRACER, fixture, on_its_own, program, text};
+use prism_bench::{KeptMap, PASS, Unread, Value, parse, take_readings};
 use prism_core::user::User;
 
 /// What puts the folder it is given in sched_ext's place, in a mount
@@ -36,13 +35,8 @@ fn inside(dir: &Path, ops: Option<&str>, words: &[&str]) -> Output {
     let path = format!("{}:{}", dir.join("bin").display(), std::env::var("PATH").unwrap_or_default());
     let mut cmd = Command::new("unshare");
     cmd.args(["-Urm", "sh", "-c", UNDER, "sh"]).arg(&sched_ext).arg(me.uid.to_string()).arg(me.gid.to_string());
-    cmd.arg(env!("CARGO_BIN_EXE_prism")).arg("vm").arg("inside").args(words).env("PATH", path).env("XDG_RUNTIME_DIR", dir);
-    cmd.env_remove("PRISM_CHILD").env_remove("PRISM_FLOOR").env_remove("PRISM_LOG");
-    cmd.output().expect("unshare, of util-linux")
-}
-
-fn text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
+    cmd.arg(PRISM).arg("vm").arg("inside").args(words).env("PATH", path).env("XDG_RUNTIME_DIR", dir);
+    on_its_own(&mut cmd).output().expect("unshare, of util-linux")
 }
 
 fn number(readings: &[(String, Value)], name: &str) -> f64 {
@@ -97,23 +91,6 @@ name = "p"
 proc = [{ run = ["sh", "-c", "{cmd}"], span = "wall_s" }]
 "#;
 
-/// montauk --trace as it runs: Writes down what it was given, attaches and
-/// ends on SIGINT.
-const TRACER: &str = r#"#!/bin/sh
-prev= log= out= stream=
-for a in "$@"; do
-  case "$prev" in --log) log=$a ;; --trace-out) out=$a ;; --stream-out) stream=$a ;; esac
-  prev=$a
-done
-for a in "$@"; do printf '%s\n' "$a"; done > "$log/argv"
-printf 'dsq=%s storm=%s placed=%s\n' "${MONTAUK_SCX_DSQ-}" "${MONTAUK_SCX_STORM-}" "${MONTAUK_SCX_PLACED-}" > "$log/env"
-trap 'exit 0' INT
-[ -n "$out" ] && printf events > "$out"
-[ -n "$stream" ] && printf events > "$stream"
-: > "$log/montauk_2026-12-25_17.prom"
-while :; do sleep 0.05; done
-"#;
-
 #[test]
 fn a_pass_runs_each_cell_as_its_file_spells_it_and_keeps_what_it_left_unread() {
     let dir = fixture("inside");
@@ -145,7 +122,7 @@ fn a_pass_runs_each_cell_as_its_file_spells_it_and_keeps_what_it_left_unread() {
         let run = kept.run(&into).unwrap();
         assert!(run.failures.is_empty() && kept.gone.is_none(), "{:?}", run.failures);
         assert_eq!(run.statuses["st"], [3]);
-        assert_eq!(number(&take(&bench.cells[0], &run.series, &[]).unwrap().readings, "a_mean"), 6.0);
+        assert_eq!(number(&take_readings(&bench.cells[0], &run.series, &[]).unwrap().readings, "a_mean"), 6.0);
     }
     assert_eq!(pass.cells[1].iterations.len(), 2);
     assert!(!into.join("plain").join("primed").exists());
@@ -190,8 +167,8 @@ fn a_draw_records_under_its_cell_s_trace_table_and_its_events_leave_by_the_port_
 
     // The draw ran the cell's drawn words and the timed run its own.
     let bench = parse(BENCH).unwrap();
-    let drawn = take(&bench.cells[1], &draw.ran.run(&into).unwrap().series, &[]).unwrap();
-    let timed = take(&bench.cells[1], &cell.iterations[0].run(&into).unwrap().series, &[]).unwrap();
+    let drawn = take_readings(&bench.cells[1], &draw.ran.run(&into).unwrap().series, &[]).unwrap();
+    let timed = take_readings(&bench.cells[1], &cell.iterations[0].run(&into).unwrap().series, &[]).unwrap();
     assert_eq!((number(&drawn.readings, "a_mean"), number(&timed.readings, "a_mean")), (2.0, 7.0));
     assert!(fs::read_to_string(into.join(PASS)).unwrap().contains("\"traced/draw/p-a-0.txt\""));
 }

@@ -6,6 +6,7 @@ use std::net::ToSocketAddrs;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
+use prism_core::paths;
 use prism_core::tools;
 use prism_core::user::User;
 
@@ -14,7 +15,7 @@ use crate::file::{Need, Project, Step};
 /// What `step` of `project` needs and this box lacks for `me`, in the
 /// file's order. `guest` says what a guest's file or a ticket lacks, by the
 /// words prism vm check takes for it, which the vm lane reads.
-pub fn lacks(project: &Project, step: &Step, me: &User, guest: &dyn Fn(&[String]) -> Vec<String>) -> Vec<String> {
+pub fn unmet(project: &Project, step: &Step, me: &User, guest: &dyn Fn(&[String]) -> Vec<String>) -> Vec<String> {
     let path = path_of(project, step);
     step.needs
         .iter()
@@ -58,7 +59,7 @@ fn device(path: &Path, me: &User) -> Option<String> {
 /// The user's PipeWire session, asked by its socket: A session that is up
 /// takes the connection.
 fn pipewire(me: &User) -> Option<String> {
-    let run = std::env::var_os("XDG_RUNTIME_DIR").filter(|run| !run.is_empty()).map_or_else(|| PathBuf::from(format!("/run/user/{}", me.uid)), PathBuf::from);
+    let run = std::env::var_os("XDG_RUNTIME_DIR").filter(|run| !run.is_empty()).map_or_else(|| paths::user_run(me.uid), PathBuf::from);
     let socket = run.join("pipewire-0");
     UnixStream::connect(&socket).err().map(|_| format!("no PipeWire session answers at {}", socket.display()))
 }

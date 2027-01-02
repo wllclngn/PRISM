@@ -2,11 +2,32 @@
 mod common;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use common::fixture;
-use prism_core::guard;
-use prism_host::{Cpus, Governors, Shape, core_counts, parse_list};
+use common::{as_helper, fixture, role};
+use prism_core::{guard, journal};
+use prism_host::{Cpus, Governors, Shape, core_counts, cpu_model, parse_list};
+
+/// A run that takes a width of three CPUs in the tree under the case's
+/// directory and exits by the guard: With the width still its own, or with
+/// the width dropped and cpu4 taken by hand after it.
+#[test]
+fn helper() {
+    journal::stand_watch();
+    let Some(role) = role() else { return };
+    let dir = PathBuf::from(std::env::var_os("PRISM_TEST_DIR").expect("the helper's directory"));
+    let _guard = guard::install();
+    let width = Cpus::at(dir.join("cpu")).width(3).unwrap();
+    match role.as_str() {
+        "holds" => {}
+        "drops" => {
+            drop(width);
+            fs::write(dir.join("cpu/cpu4/online"), "0\n").unwrap();
+        }
+        other => panic!("unknown role {other}"),
+    }
+    guard::exit(0);
+}
 
 /// A CPU tree as the kernel lays it out: cpu0 has no online file, the rest
 /// start online.
@@ -35,6 +56,17 @@ fn kernel_lists_parse_in_order() {
 }
 
 #[test]
+fn a_cpu_s_model_is_the_first_its_kernel_names() {
+    let x86 = "processor\t: 0\nvendor_id\t: AuthenticAMD\nmodel\t\t: 33\nmodel name\t: AMD Ryzen 5 5600X 6-Core Processor\nstepping\t: 2\n\nprocessor\t: 1\nmodel name\t: Another One\n";
+    assert_eq!(cpu_model(x86).as_deref(), Some("AMD Ryzen 5 5600X 6-Core Processor"));
+    // A kernel that names each CPU by its parts names no model.
+    let parts = "processor\t: 0\nBogoMIPS\t: 48.00\nCPU implementer\t: 0x41\nCPU part\t: 0xd0b\n";
+    assert_eq!(cpu_model(parts), None);
+    assert_eq!(cpu_model("model name\t:\n"), None);
+    assert_eq!(cpu_model(""), None);
+}
+
+#[test]
 fn a_sweep_runs_at_each_power_of_two_and_the_whole_box() {
     assert_eq!(core_counts(12), vec![2, 4, 8, 12]);
     assert_eq!(core_counts(16), vec![2, 4, 8, 16]);
@@ -60,7 +92,6 @@ fn a_width_takes_the_cpus_past_it_and_puts_back_only_those() {
     let cpus = fake_cpus(&dir, 6);
     fs::write(dir.join("cpu3/online"), "0\n").unwrap();
     let width = cpus.width(2).unwrap();
-    assert_eq!(width.taken(), &[2, 4, 5], "a CPU already offline is not taken");
     assert_eq!(online_files(&dir, 6), vec!["1", "0", "0", "0", "0"]);
     width.restore();
     assert_eq!(online_files(&dir, 6), vec!["1", "1", "0", "1", "1"], "cpu3 stays as it was found");
@@ -71,12 +102,23 @@ fn a_dropped_width_puts_its_cpus_back_and_leaves_the_guard() {
     let dir = fixture("cpus-drop");
     let cpus = fake_cpus(&dir, 5);
     {
-        let width = cpus.width(3).unwrap();
-        assert_eq!(width.taken(), &[3, 4]);
-        assert!(guard::pending().iter().any(|(_, label)| label == "width of 3 CPUs"));
+        let _width = cpus.width(3).unwrap();
+        assert_eq!(online_files(&dir, 5), vec!["1", "1", "0", "0"]);
     }
     assert_eq!(online_files(&dir, 5), vec!["1", "1", "1", "1"]);
-    assert!(!guard::pending().iter().any(|(_, label)| label == "width of 3 CPUs"));
+
+    // The guard has a width for as long as the run does: A run that exits
+    // with one leaves every CPU online, and one that dropped its own leaves
+    // a CPU taken since as it stands.
+    let top = fixture("cpus-exit");
+    let tree = top.join("cpu");
+    fs::create_dir_all(&tree).unwrap();
+    fake_cpus(&tree, 5);
+    let run = |role: &str| as_helper(role).env("PRISM_TEST_DIR", &top).env("XDG_RUNTIME_DIR", &top).output().unwrap();
+    assert!(run("holds").status.success());
+    assert_eq!(online_files(&tree, 5), vec!["1", "1", "1", "1"]);
+    assert!(run("drops").status.success());
+    assert_eq!(online_files(&tree, 5), vec!["1", "1", "1", "0"]);
 }
 
 #[test]
@@ -92,7 +134,54 @@ fn a_width_that_fails_part_way_puts_back_what_it_took() {
     assert_eq!(fs::read_to_string(dir.join("cpu5/online")).unwrap().trim(), "1", "nothing past it is touched");
 }
 
-/// cpufreq under each of `count` CPUs, each with its own governor.
+/// A box of two sockets of four CPUs. Half of it as a plain width is one
+/// socket's CPUs, and as a width across the two it is two CPUs of each,
+/// whichever way the kernel numbers them.
+#[test]
+fn a_width_across_sockets_keeps_cpus_of_each_and_puts_every_cpu_back() {
+    let socketed = |name: &str, socket_of: fn(u32) -> u32| {
+        let dir = fixture(name);
+        let cpus = fake_cpus(&dir, 8);
+        for cpu in 0..8u32 {
+            let at = dir.join(format!("cpu{cpu}/topology"));
+            fs::create_dir_all(&at).unwrap();
+            fs::write(at.join("physical_package_id"), format!("{}\n", socket_of(cpu))).unwrap();
+        }
+        (dir, cpus)
+    };
+    let (dir, cpus) = socketed("cpus-across", |cpu| cpu / 4);
+    assert_eq!(cpus.sockets().unwrap(), vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]]);
+    let packed = cpus.width(4).unwrap();
+    assert_eq!(online_files(&dir, 8), vec!["1", "1", "1", "0", "0", "0", "0"], "the first four are one socket's");
+    packed.restore();
+    assert_eq!(cpus.across(2, 2).unwrap(), vec![0, 1, 4, 5]);
+    let width = cpus.width_across(2, 2).unwrap();
+    assert_eq!(online_files(&dir, 8), vec!["1", "0", "0", "1", "1", "0", "0"], "two of each socket");
+    width.restore();
+    assert_eq!(online_files(&dir, 8), vec!["1"; 7], "every CPU is back online");
+
+    // What the box lacks is said, with nothing taken.
+    for (sockets, each, lacks) in [(3, 1, "this box shows 2 sockets"), (2, 5, "socket 0 has 4 CPUs online")] {
+        let err = cpus.width_across(sockets, each).err().expect("more than the box has");
+        assert_eq!(err.to_string(), lacks);
+    }
+    assert_eq!(online_files(&dir, 8), vec!["1"; 7]);
+
+    // A kernel that numbers the sockets' CPUs in turn: One socket's CPUs
+    // are every other one, and a plain width holds both sockets.
+    let (dir, cpus) = socketed("cpus-across-turns", |cpu| cpu % 2);
+    assert_eq!(cpus.sockets().unwrap(), vec![vec![0, 2, 4, 6], vec![1, 3, 5, 7]]);
+    let width = cpus.width_across(1, 2).unwrap();
+    assert_eq!(online_files(&dir, 8), vec!["0", "1", "0", "0", "0", "0", "0"], "CPUs 0 and 2, the first socket's");
+    drop(width);
+    assert_eq!(online_files(&dir, 8), vec!["1"; 7]);
+
+    // A kernel that shows no socket shows one.
+    let bare = fixture("cpus-across-bare");
+    assert_eq!(fake_cpus(&bare, 4).sockets().unwrap(), vec![vec![0, 1, 2, 3]]);
+    assert_eq!(fake_cpus(&bare, 4).across(2, 1).unwrap_err().to_string(), "this box shows 1 socket");
+}
+
 /// This box's own lay as its kernel shows it: Twelve CPUs, six cores of two
 /// threads, two L3s of six CPUs under the L2 a core has to itself, and one
 /// node.
@@ -132,6 +221,7 @@ fn a_machine_s_shape_is_its_threads_a_core_its_last_caches_and_its_nodes() {
     assert!(Cpus::at(bare.join("none")).shape().is_err());
 }
 
+/// cpufreq under one CPU for each of `govs`, each with its own governor.
 fn fake_governors(dir: &Path, govs: &[&str]) -> Governors {
     for (cpu, gov) in govs.iter().enumerate() {
         let freq = dir.join(format!("cpu{cpu}/cpufreq"));
@@ -144,8 +234,9 @@ fn fake_governors(dir: &Path, govs: &[&str]) -> Governors {
     Governors::at(dir)
 }
 
-fn governors_now(g: &Governors) -> Vec<String> {
-    g.current().into_iter().map(|(_, gov)| gov).collect()
+/// Each CPU's governor, as its file in the tree `g` was made over reads.
+fn governors_now(dir: &Path) -> Vec<String> {
+    (0..).map_while(|cpu| fs::read_to_string(dir.join(format!("cpu{cpu}/cpufreq/scaling_governor"))).ok()).map(|gov| gov.trim().to_string()).collect()
 }
 
 #[test]
@@ -154,10 +245,9 @@ fn a_governor_change_puts_back_each_cpus_own() {
     let g = fake_governors(&dir, &["schedutil", "schedutil", "powersave", "schedutil"]);
     assert_eq!(g.available(), vec!["performance", "powersave", "schedutil"]);
     let change = g.set_all("performance").unwrap().expect("offered");
-    assert_eq!(change.cpus(), 4);
-    assert_eq!(governors_now(&g), vec!["performance"; 4]);
-    change.restore();
-    assert_eq!(governors_now(&g), vec!["schedutil", "schedutil", "powersave", "schedutil"]);
+    assert_eq!(governors_now(&dir), vec!["performance"; 4]);
+    drop(change);
+    assert_eq!(governors_now(&dir), vec!["schedutil", "schedutil", "powersave", "schedutil"]);
 }
 
 #[test]
@@ -165,7 +255,7 @@ fn a_governor_not_offered_or_no_cpufreq_changes_nothing() {
     let dir = fixture("gov-none");
     let g = fake_governors(&dir, &["schedutil", "schedutil"]);
     assert!(g.set_all("ondemand").unwrap().is_none());
-    assert_eq!(governors_now(&g), vec!["schedutil", "schedutil"]);
+    assert_eq!(governors_now(&dir), vec!["schedutil", "schedutil"]);
     let bare = Governors::at(fixture("gov-bare"));
     assert!(bare.set_all("performance").unwrap().is_none());
 }
@@ -179,5 +269,5 @@ fn a_governor_change_that_fails_part_way_puts_back_what_it_set() {
     fs::create_dir(&broken).unwrap();
     let err = g.set_all("performance").err().expect("cpu2 cannot be read");
     assert!(err.to_string().starts_with("cpu2 did not take governor performance"), "{err}");
-    assert_eq!(governors_now(&g), vec!["schedutil", "powersave"]);
+    assert_eq!(governors_now(&dir), vec!["schedutil", "powersave"]);
 }

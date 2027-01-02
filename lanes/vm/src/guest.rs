@@ -14,11 +14,13 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use prism_core::tools::quote;
+use prism_core::log::listed;
+use prism_core::tools::{identifier, quote};
 use toml::{Table, Value};
 
 use crate::sha256::Sha256;
-use crate::{env_name, expand, mem_size, reason, tables, vfio};
+use crate::section::Section;
+use crate::{expand, mem_size, reason, tables, vfio};
 
 /// The one image a guest boots: Arch's cloud image, as its mirror publishes
 /// it with its checksum beside it.
@@ -27,9 +29,8 @@ pub const IMAGE_FILE: &str = "Arch-Linux-x86_64-cloudimg.qcow2";
 /// The image's own user, with sudo and no password: Who a provision's steps
 /// run as, and a run's command where the file does not say root.
 pub const ADMIN: &str = "arch";
-/// The virtio port a guest says it is up on, and what it says there.
+/// The virtio port a guest says it is up on.
 pub const READY_PORT: &str = "prism.ready";
-pub const READY_WORD: &str = "up";
 /// The file a boot's first serial port, the guest's console, is on the host.
 pub const CONSOLE: &str = "console.log";
 /// The file QEMU's own output goes to.
@@ -258,66 +259,6 @@ pub struct Run {
     pub given: Vec<String>,
 }
 
-/// One table of the file, each key one a guest has.
-struct Section<'a> {
-    table: &'a Table,
-    at: &'a str,
-}
-
-impl<'a> Section<'a> {
-    fn of(table: &'a Table, at: &'a str, known: &[&str]) -> Result<Section<'a>, String> {
-        let mut extra: Vec<&str> = table.keys().map(String::as_str).filter(|k| !known.contains(k)).collect();
-        extra.sort_unstable();
-        if extra.is_empty() {
-            return Ok(Section { table, at });
-        }
-        let keys = if extra.len() == 1 { "a key" } else { "keys" };
-        Err(format!("{at} holds {keys} no guest has, {}: Its keys are {}", extra.join(", "), known.join(", ")))
-    }
-
-    fn wrong(&self, key: &str, v: &Value, kind: &str) -> String {
-        format!("{} {key} = {v}: write it as {kind}", self.at)
-    }
-
-    fn text(&self, key: &str) -> Result<Option<String>, String> {
-        match self.table.get(key) {
-            None => Ok(None),
-            Some(Value::String(s)) => Ok(Some(s.clone())),
-            Some(v) => Err(self.wrong(key, v, "a string")),
-        }
-    }
-
-    fn list(&self, key: &str) -> Result<Vec<String>, String> {
-        match self.table.get(key) {
-            None => Ok(Vec::new()),
-            Some(Value::Array(items)) => items
-                .iter()
-                .map(|v| match v {
-                    Value::String(s) => Ok(s.clone()),
-                    _ => Err(self.wrong(key, v, "a string")),
-                })
-                .collect(),
-            Some(v) => Err(self.wrong(key, v, "a list of strings")),
-        }
-    }
-
-    fn int(&self, key: &str) -> Result<Option<i64>, String> {
-        match self.table.get(key) {
-            None => Ok(None),
-            Some(Value::Integer(n)) => Ok(Some(*n)),
-            Some(v) => Err(self.wrong(key, v, "a whole number")),
-        }
-    }
-
-    fn flag(&self, key: &str) -> Result<Option<bool>, String> {
-        match self.table.get(key) {
-            None => Ok(None),
-            Some(Value::Boolean(b)) => Ok(Some(*b)),
-            Some(v) => Err(self.wrong(key, v, "true or false")),
-        }
-    }
-}
-
 /// The table `name` of `raw`, where it has one.
 fn table<'a>(raw: &'a Table, name: &str) -> Result<Option<&'a Table>, String> {
     match raw.get(name) {
@@ -361,12 +302,12 @@ pub fn memory_bytes(memory: &str) -> u64 {
 /// The guest file at `path`, held to every rule a guest keeps, each path in
 /// it that opens with ~ under `home` and each that is relative under the
 /// file's own folder.
-pub fn load(path: &Path, home: &Path) -> Result<Guest, String> {
+pub fn guest_at(path: &Path, home: &Path) -> Result<Guest, String> {
     let at = path.display();
     let bytes = fs::read(path).map_err(|e| format!("guest {at}: {}", reason(&e)))?;
     let text = String::from_utf8(bytes).map_err(|e| format!("guest {at} is not valid TOML: {e}"))?;
     let file = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    parse(&text, &file, home).map_err(|e| format!("guest {at}: {e}"))
+    guest_of(&text, &file, home).map_err(|e| format!("guest {at}: {e}"))
 }
 
 /// Whether the file at `path` names a kernel to boot: Not so for one that
@@ -377,13 +318,13 @@ pub fn boots_kernel(path: &Path) -> bool {
 }
 
 /// The guest `text` writes, as the file at `file` would.
-pub fn parse(text: &str, file: &Path, home: &Path) -> Result<Guest, String> {
+pub fn guest_of(text: &str, file: &Path, home: &Path) -> Result<Guest, String> {
     let raw: Table = toml::from_str(text).map_err(|e| format!("It is not valid TOML: {}", e.to_string().trim_end()))?;
     // A ticket's kernels are a list of tables, and a guest's is one.
     if ["ticket", "scheduler", "expect"].iter().any(|key| raw.contains_key(*key)) || matches!(raw.get("kernel"), Some(Value::Array(_))) {
         return Err("It is a ticket, and this form boots a guest file".into());
     }
-    let top = Section::of(&raw, "The file", &TOP_KEYS)?;
+    let top = Section::of(&raw, "The file", &TOP_KEYS, "guest")?;
     let name = top.text("name")?.ok_or("No name is given: name = \"...\" is what its images are kept under and its hostname")?;
     if !plain(&name) {
         return Err(format!("name = \"{name}\": A name is letters, digits and dashes, 63 at most, with no dash at either end"));
@@ -413,7 +354,7 @@ pub fn parse(text: &str, file: &Path, home: &Path) -> Result<Guest, String> {
 }
 
 fn kernel_of(raw: &Table, dir: &Path, home: &Path) -> Result<Kernel, String> {
-    let s = Section::of(raw, "[kernel]", &KERNEL_KEYS)?;
+    let s = Section::of(raw, "[kernel]", &KERNEL_KEYS, "guest")?;
     let path = |key: &str| match s.text(key)?.map(|text| expand(&text, home)) {
         Some(path) if path.is_empty() => Err(format!("[kernel] {key} is an empty path")),
         Some(path) => Ok(Some(dir.join(path))),
@@ -424,15 +365,8 @@ fn kernel_of(raw: &Table, dir: &Path, home: &Path) -> Result<Kernel, String> {
 }
 
 /// Names as a sentence lists them: a, b and c.
-fn listed(names: &[&str]) -> String {
-    match names.split_last() {
-        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
-        _ => names.concat(),
-    }
-}
-
 fn image_of(raw: &Table) -> Result<Image, String> {
-    let s = Section::of(raw, "[image]", &IMAGE_KEYS)?;
+    let s = Section::of(raw, "[image]", &IMAGE_KEYS, "guest")?;
     let image = Image {
         disk: s.text("disk")?.unwrap_or_default(),
         packages: s.list("packages")?,
@@ -453,7 +387,7 @@ fn image_of(raw: &Table) -> Result<Image, String> {
 
 /// The machine `raw` writes, of a guest that boots a `kernel` or an image.
 fn machine_of(raw: &Table, kernel: bool) -> Result<Machine, String> {
-    let s = Section::of(raw, "[machine]", &MACHINE_KEYS)?;
+    let s = Section::of(raw, "[machine]", &MACHINE_KEYS, "guest")?;
     let m = Machine {
         memory: s.text("memory")?.ok_or("[machine] gives no memory: Write it as qemu's -m takes it, such as memory = \"8G\"")?,
         cpus: s.int("cpus")?.ok_or("[machine] gives no cpus")?,
@@ -521,7 +455,7 @@ fn machine_of(raw: &Table, kernel: bool) -> Result<Machine, String> {
 /// The disk `raw` writes: One that outlives its runs, or a `kernel` guest's,
 /// made for the run.
 fn disk_of(raw: &Table, kernel: bool) -> Result<Disk, String> {
-    let s = Section::of(raw, "[[disk]]", &DISK_KEYS)?;
+    let s = Section::of(raw, "[[disk]]", &DISK_KEYS, "guest")?;
     let name = s.text("name")?.ok_or("[[disk]] gives no name")?;
     if !plain(&name) || ["provisioned", "run"].contains(&name.as_str()) {
         return Err(format!("[[disk]] name = \"{name}\": A name is letters, digits and dashes, and provisioned and run are the guest's own disks"));
@@ -556,7 +490,7 @@ fn disk_of(raw: &Table, kernel: bool) -> Result<Disk, String> {
 /// The run `raw` writes: A command's in an image's guest, or the boot of a
 /// `kernel`, which nothing reaches into.
 fn run_of(raw: &Table, dir: &Path, home: &Path, kernel: bool) -> Result<Run, String> {
-    let s = Section::of(raw, "[run]", &RUN_KEYS)?;
+    let s = Section::of(raw, "[run]", &RUN_KEYS, "guest")?;
     let reaching: Vec<&str> = REACHES.iter().copied().filter(|key| kernel && raw.contains_key(*key)).collect();
     if !reaching.is_empty() {
         return Err(format!("[run] names {}: Nothing reaches into a guest that boots a kernel, and its [run] names bound and stall alone", listed(&reaching)));
@@ -584,7 +518,7 @@ fn run_of(raw: &Table, dir: &Path, home: &Path, kernel: bool) -> Result<Run, Str
                 let Value::String(value) = value else {
                     return Err(s.wrong(&format!("env.{key}"), value, "a string"));
                 };
-                if !env_name(key) || OWN_ENV.contains(&key.as_str()) {
+                if !identifier(key) || OWN_ENV.contains(&key.as_str()) {
                     return Err(format!("[run] env names {key}: A variable's name is letters, digits and _, and PRISM sets {} itself", OWN_ENV.join(", ")));
                 }
                 env.push((key.clone(), value.clone()));

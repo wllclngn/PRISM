@@ -3,7 +3,7 @@
 //! came back over its ports turned into a run's folder.
 //!
 //!   tickets/<ticket>/runs/<kernel>__<scheduler>/<stamp>-rep<N>/
-//!     spec.toml      the effective ticket
+//!     ticket.toml    the effective ticket
 //!     cell.json      identities, the run's parameters, the kernel's words,
 //!                    QEMU's command line, how the boot ended
 //!     console.log    ttyS0
@@ -27,8 +27,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use prism_core::child::{Output, Spawn};
+use prism_core::child::Output;
 use prism_core::guard::{self, Cleanup, Replay, Stage};
+use prism_core::montauk::Words;
 use prism_core::user::{self, User};
 use prism_core::{log, tools};
 use serde_json::{Map, Value, json};
@@ -41,7 +42,7 @@ use crate::{Ticket, cpio, kernel, kernels, reason, schedulers, slug, to_toml};
 
 /// What every workload's process in the guest is named by, which the
 /// guest's montauk traces.
-pub const TRACE: &str = "pand-";
+pub const TRACED: &str = "pand-";
 /// The kernel's words ahead of the guest's own. log_buf_len: The first
 /// process drains the kernel's log after every phase, and a lockdep or a
 /// verifier splat inside one can outrun a defconfig's 256 KiB ring.
@@ -49,6 +50,9 @@ const WORDS: &str = "loglevel=6 panic=5 printk.devkmsg=on log_buf_len=16M";
 /// The scratch disk each cell is given, the guest's /dev/vda, with the
 /// ticket's file system on it.
 const SCRATCH: &str = "2G";
+/// The analysis of a run's capture in its folder: montauk's envelope as
+/// this box's montauk printed it.
+pub const ANALYSIS: &str = "analyze.json";
 /// How long montauk gets to analyze one capture.
 const ANALYZE: Duration = Duration::from_secs(900);
 /// The records, whichever port carried them.
@@ -147,7 +151,7 @@ pub fn words(t: &Ticket, id: &str) -> String {
     let r = &t.run;
     let scratch = if r.scratch_fs == "ext4" { String::new() } else { format!(" vmm.scratch={}", r.scratch_fs) };
     let hold = if r.attach_hold_s > 0 { format!(" vmm.attach_hold={}", r.attach_hold_s) } else { String::new() };
-    format!("vmm.cell={} vmm.duration={} vmm.phases={} vmm.trace={TRACE}{scratch}{hold}", slug(id), r.duration, r.phases.join(","))
+    format!("vmm.cell={} vmm.duration={} vmm.phases={} vmm.trace={TRACED}{scratch}{hold}", slug(id), r.duration, r.phases.join(","))
 }
 
 /// Where the guest montauk's capture of the cell `id` is written while its
@@ -165,9 +169,6 @@ pub fn capture_file(t: &Ticket, rig: &Rig, id: &str) -> PathBuf {
 /// ticket's bound and stall.
 pub fn guest(t: &Ticket, kernel: &Path, initramfs: &Path, id: &str, capture: &Path) -> Result<Guest, Fault> {
     let r = &t.run;
-    if !r.kvm {
-        return Err(Fault::Setup(format!("{}: [run] kvm = false asks for TCG, and PRISM boots every guest under KVM", t.id)));
-    }
     let mib = guest::memory_bytes(&r.mem) >> 20;
     let nodes = u64::try_from(r.numa).unwrap_or(1).max(1);
     if mib < nodes {
@@ -244,7 +245,7 @@ fn new_dir(root: &Path, rep: i64, me: &User) -> Result<PathBuf, Fault> {
     user::make_dirs(root, Some(me)).map_err(|e| unmade(root, &e))?;
     loop {
         let now = SystemTime::now();
-        let stamp = rig::stamp(now);
+        let stamp = log::stamp_utc(now);
         let dir = root.join(format!("{stamp}-rep{rep}"));
         let of_this_second = |held: &PathBuf| held.file_name().is_some_and(|name| name.to_string_lossy().starts_with(&stamp));
         let behind = fs::read_dir(root).into_iter().flatten().flatten().map(|entry| entry.path()).any(|held| held >= dir && of_this_second(&held));
@@ -276,14 +277,14 @@ fn settled(dir: &Path) -> &'static str {
 /// montauk's analysis of `capture`, written at `out` as montauk printed
 /// it and never read here: What ran, and why it did not hold.
 fn analyzed(montauk: &Path, capture: &Path, out: &Path, me: &User) -> (Value, String) {
-    let argv = [montauk.as_os_str(), "--analyze".as_ref(), capture.as_os_str(), "--json".as_ref()];
-    let words: Vec<String> = argv.iter().map(|word| word.to_string_lossy().into_owned()).collect();
+    let asked = Words::analyze(montauk.as_os_str(), [capture]).json();
+    let words: Vec<String> = asked.argv().iter().map(|word| word.to_string_lossy().into_owned()).collect();
     let (printed, said) = (out.with_extension("json.part"), out.with_extension("err"));
     for file in [&printed, &said] {
         let _ = fs::remove_file(file);
     }
     let start = Instant::now();
-    let spawn = Spawn::new(argv).as_user(me).stdout(Output::Path(printed.clone())).stderr(Output::Path(said.clone()));
+    let spawn = asked.spawn().as_user(me).stdout(Output::Path(printed.clone())).stderr(Output::Path(said.clone()));
     let mut child = match spawn.start() {
         Ok(child) => child,
         Err(e) => return (json!({ "argv": words }), format!("montauk did not start: {}", reason(&e))),
@@ -395,11 +396,14 @@ fn analysis(cell: &mut Map<String, Value>, capture: &Path, dir: &Path, id: &str,
     if bytes == 0 {
         return;
     }
-    let Some(montauk) = tools::on_path("montauk") else {
-        cell.insert("analyze_error".into(), "montauk is not on PATH".into());
-        return;
+    let montauk = match tools::montauk("The box's own reads a guest's capture") {
+        Ok(montauk) => montauk,
+        Err(why) => {
+            cell.insert("analyze_error".into(), why.into());
+            return;
+        }
     };
-    let (mut ran, err) = analyzed(&montauk, capture, &dir.join("analyze.json"), me);
+    let (mut ran, err) = analyzed(&montauk, capture, &dir.join(ANALYSIS), me);
     ran["capture_bytes"] = bytes.into();
     log::info(format!("{id}: a capture of {} MiB, read in {} s", bytes >> 20, ran["seconds"]));
     cell.insert("analyze".into(), ran);
@@ -425,7 +429,7 @@ pub fn run(t: &Ticket, c: &Cell, rig: &Rig, me: &User) -> Result<CellRun, Fault>
     g.machine.streams.extend(draws.iter().enumerate().map(|(n, file)| (format!("{DRAW}{n}"), file.clone())));
     let dir = new_dir(&root(t, &k.label, &b.label, rig), c.rep, me)?;
     let unwritten = |what: &str, e: &io::Error| Fault::Setup(format!("{}: {}", dir.join(what).display(), reason(e)));
-    rig::write_whole(&dir.join("spec.toml"), to_toml(t).as_bytes(), me).map_err(|e| unwritten("spec.toml", &e))?;
+    rig::write_whole(&dir.join("ticket.toml"), to_toml(t).as_bytes(), me).map_err(|e| unwritten("ticket.toml", &e))?;
     if let Some(inside) = c.inside {
         rig::write_whole(&dir.join("bench.toml"), inside.text.as_bytes(), me).map_err(|e| unwritten("bench.toml", &e))?;
     }
@@ -434,18 +438,18 @@ pub fn run(t: &Ticket, c: &Cell, rig: &Rig, me: &User) -> Result<CellRun, Fault>
     kernel_identity.extend(k.identity.clone());
     let mut scheduler_identity = rig::object(json!({ "kind": b.kind, "binary": b.binary, "objects": b.objects, "args": b.args, "ops": b.ops }));
     scheduler_identity.extend(b.identity.clone());
-    let montauk = tools::on_path("montauk");
+    let montauk = tools::on_path(tools::MONTAUK);
     let mut cell = rig::object(json!({
         "ticket": t.id,
         "cell": id,
         "kernel": k.label,
         "scheduler": b.label,
         "rep": c.rep,
-        "started": rig::stamp(SystemTime::now()),
+        "started": log::stamp_utc(SystemTime::now()),
         "cmdline": words(t, &id),
         "run": {
             "smp": r.smp, "threads": r.threads, "sockets": r.socket_count(), "numa": r.numa, "mem": r.mem, "duration": r.duration, "reps": r.reps, "phases": r.phases,
-            "attach_hold_s": r.attach_hold_s, "timeout": r.timeout, "stall_s": r.stall_s, "pin_vcpus": r.pin_vcpus, "kvm": r.kvm,
+            "attach_hold_s": r.attach_hold_s, "timeout": r.timeout, "stall_s": r.stall_s, "pin_vcpus": r.pin_vcpus,
             "append": r.append, "scratch": {"fs": r.scratch_fs, "iops": r.scratch_iops},
         },
         "kernel_identity": kernel_identity,
@@ -477,7 +481,7 @@ pub fn run(t: &Ticket, c: &Cell, rig: &Rig, me: &User) -> Result<CellRun, Fault>
     if let (Some(inside), Some(image)) = (c.inside, &image)
         && let Err(fault) = with_bench(c.initrd, inside, image, me)
     {
-        guard::run(held);
+        guard::undo_now(held);
         return Err(unstarted(&mut cell, fault, wall()));
     }
     let booted = kernel::run(&g, &places, me, Some(&dir));
@@ -487,13 +491,13 @@ pub fn run(t: &Ticket, c: &Cell, rig: &Rig, me: &User) -> Result<CellRun, Fault>
     let reaped = match booted {
         Ok(reaped) => reaped,
         Err(fault) => {
-            guard::run(held);
+            guard::undo_now(held);
             return Err(unstarted(&mut cell, fault, wall));
         }
     };
     cell.insert("qemu".into(), json!({ "argv": reaped.qemu, "results_channel": channel }));
 
-    let rec = records::parse(&fs::read(dir.join(RESULTS)).unwrap_or_default());
+    let rec = records::records_of(&fs::read(dir.join(RESULTS)).unwrap_or_default());
     if let Err(e) = records::extract(&rec, &dir).and_then(|()| user::give_tree(&dir.join("files"), Some(me))) {
         log::warn(format!("{id}: the guest's files are not all written: {}", reason(&e)));
     }
@@ -514,7 +518,7 @@ pub fn run(t: &Ticket, c: &Cell, rig: &Rig, me: &User) -> Result<CellRun, Fault>
     if let Some(inside) = c.inside {
         cell.insert("bench".into(), json!({ "words": inside.words, "laid": laid(inside, &rec, &draws, &id, me) }));
     }
-    guard::run(held);
+    guard::undo_now(held);
     let seconds = (reaped.seconds * 10.0).round() / 10.0;
     let files: Map<String, Value> = rec.files.iter().map(|f| (f.name.clone(), json!({ "bytes": f.body.len(), "flag": if f.tail { "tail" } else { "full" } }))).collect();
     cell.insert("reason".into(), reaped.reason.clone().into());
@@ -527,9 +531,9 @@ pub fn run(t: &Ticket, c: &Cell, rig: &Rig, me: &User) -> Result<CellRun, Fault>
 
 /// A run that finished, or was left, read again from its folder. Its
 /// records are read again from the stream, which is the ground truth.
-pub fn load(dir: &Path) -> CellRun {
+pub fn read_run(dir: &Path) -> CellRun {
     let cell = rig::read_json(&dir.join("cell.json"));
-    let records = records::parse(&fs::read(dir.join(RESULTS)).unwrap_or_default());
+    let records = records::records_of(&fs::read(dir.join(RESULTS)).unwrap_or_default());
     let text = |key: &str| cell.get(key).and_then(Value::as_str).map(String::from);
     let name = |path: Option<&Path>| path.and_then(Path::file_name).map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     let mut reason = text("reason").unwrap_or_default();

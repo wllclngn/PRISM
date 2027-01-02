@@ -11,12 +11,3 @@ pub mod needs;
 pub mod report;
 pub mod run;
 pub mod trace;
-
-/// Names as a sentence lists them: a, b and c.
-fn listed<S: AsRef<str>>(names: &[S]) -> String {
-    let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
-    match names.split_last() {
-        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
-        _ => names.concat(),
-    }
-}

@@ -9,8 +9,9 @@ use prism_bench::{engine, spec};
 use prism_core::child::{Child, Ended, Output, Spawn};
 use prism_core::guard;
 use prism_core::log;
+use prism_core::paths;
 use prism_core::tools;
-use prism_core::user::{self, User};
+use prism_core::user::User;
 use prism_host::Cpus;
 use prism_work::{Staged, WORKLOADS};
 
@@ -64,7 +65,7 @@ pub struct Held {
 pub fn start(loads: &[String], me: &User) -> Result<Vec<Load>, String> {
     let words = loads.iter().map(|said| words(said)).collect::<Result<Vec<_>, _>>()?;
     let staged = match words.iter().any(|words| carried(&words[0])) {
-        true => Some(Staged::stage(&user::runtime().join("bin")).map_err(|e| format!("the workloads did not stage: {e}"))?),
+        true => Some(Staged::stage(&paths::workloads()).map_err(|e| format!("the workloads did not stage: {e}"))?),
         false => None,
     };
     let width = match loads.is_empty() {

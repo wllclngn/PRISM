@@ -12,9 +12,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use prism_bench::plan::{Ask, Plan, Span};
 use prism_bench::report::{Meta, head};
-use prism_bench::{self as pb, ArmResult, Bench, Build, Cell, CellResult, Draw, Iteration, Kept, Machine, Order, Tree, Unread, UnreadDraw};
+use prism_bench::{self as pb, ArmResult, Bench, Build, Cell, CellResult, Draw, Iteration, Kept, Machine, Order, Unread, UnreadDraw};
 use prism_capture as pc;
 use prism_core::log;
+use prism_core::table::{self, left, right};
 use prism_core::tools;
 use prism_core::user::{self, User};
 use prism_records::Layout;
@@ -22,11 +23,12 @@ use prism_vm::cells::{self, Inside};
 use prism_vm::rig::Rig;
 use prism_vm::{Ticket, kernels, matrix, schedulers, slug};
 
-use crate::bench;
+use crate::bench::{self, Files};
+use crate::draw::{self, Reader};
 use crate::json::Json;
 use crate::maps;
 use crate::plan::{self, Shown};
-use crate::{VERSION, print_json, print_out};
+use crate::{print_json, print_out};
 
 /// The most draws one boot records: A draw's capture leaves the guest by a
 /// port of its own, and QEMU gives the device they are ports of 31, the
@@ -77,8 +79,10 @@ pub(crate) struct Given {
     maps: Vec<String>,
     /// The CPUs a pass finds online.
     width: usize,
-    /// The run's name, which each kernel's report takes its own after.
+    /// The run's name, which each kernel's report takes its own after, and
+    /// when it began, which the name's stamp says with no zone.
     run: String,
+    began: SystemTime,
     inside: Inside,
 }
 
@@ -119,29 +123,6 @@ fn lay(t: &Ticket) -> String {
     format!("{sockets}x{}x{threads}", t.run.smp / (sockets * threads))
 }
 
-/// The build a ticket's scheduler is, as its program reads on the box: None
-/// for the kernel's own, for a program that does not read, and for one that
-/// no longer reads as the image took it.
-fn build_of(s: &schedulers::Built, me: &User) -> Option<Build> {
-    let path = s.binary.as_deref()?;
-    let (binary, tree) = match prism_arms::old::build_of(path, me) {
-        Ok(read) => read,
-        Err(e) => {
-            log::warn(format!("{}: its rows name no build: {e}", path.display()));
-            return None;
-        }
-    };
-    if s.identity.get("binary_sha256").and_then(|taken| taken.as_str()).is_some_and(|taken| taken != binary) {
-        log::warn(format!("{}: its rows name no build: It reads otherwise now than as its image took it", path.display()));
-        return None;
-    }
-    let tree = tree.unwrap_or_else(|why| {
-        log::warn(format!("{}: its rows name no tree: {why}", path.display()));
-        None
-    });
-    Some(Build { binary, tree: tree.map(|made| Tree { digest: made.tree, commit: made.commit, dirty: made.dirty }) })
-}
-
 impl Given {
     /// The bench `t` names, held to what a pass in a guest takes: None for
     /// a ticket that names none.
@@ -177,9 +158,10 @@ impl Given {
             words.push("--no-trace".into());
         }
         let suffix: String = if subset { cells.iter().map(|c| format!("-{c}")).collect() } else { String::new() };
-        let run = format!("prism-{}{suffix}-{}", bench.name, log::stamp());
+        let began = SystemTime::now();
+        let run = format!("prism-{}{suffix}-{}", bench.name, log::stamp_at(began));
         let inside = Inside { text, words, draws: 0, passes: rig.logs.join("passes").join(&run) };
-        let mut given = Given { bench, cells, subset, iterations, trace: b.trace, probes: b.probes.clone(), maps, width: width(t), run, inside };
+        let mut given = Given { bench, cells, subset, iterations, trace: b.trace, probes: b.probes.clone(), maps, width: width(t), run, began, inside };
         let plan = given.plan();
         let (here, row) = (&plan.widths[0].1, &plan.rows[0]);
         if let Some(why) = here.iter().find_map(|at| at.sits_out.as_ref()).filter(|_| here.iter().all(|at| at.sits_out.is_some())) {
@@ -278,38 +260,18 @@ impl Given {
             plan::cell_text(&mut out, &shown, cell, &[self.width], plan);
         }
         out.push_str("\nBOOTS\n");
-        let wide = |labels: &mut dyn Iterator<Item = &str>, least: usize| labels.map(str::len).max().unwrap_or(0).max(least);
-        let (kw, sw) = (wide(&mut t.kernels.iter().map(|k| k.label.as_str()), 6), wide(&mut t.schedulers.iter().map(|s| s.label.as_str()), 9));
         let most = |span: Span| span.most.map_or_else(|| "no bound".to_string(), plan::length);
-        let _ = writeln!(out, "{:<kw$}  {:<sw$}  {:>6}  {:>5}  {:>5}  {:>12}  {:>12}  {:>12}", "KERNEL", "SCHEDULER", "PRIMED", "DRAWS", "TIMED", "AT LEAST", "AT MOST", "BOUND");
         let boots = t.cells();
-        for (k, s) in &boots {
-            let _ = writeln!(
-                out,
-                "{:<kw$}  {:<sw$}  {:>6}  {:>5}  {:>5}  {:>12}  {:>12}  {:>12}",
-                k.label,
-                s.label,
-                row.primed,
-                row.draws,
-                row.timed,
-                plan::length(row.span.least),
-                most(row.span),
-                plan::length(r.timeout as f64)
-            );
+        let boot = |kernel: &str, scheduler: &str, times: usize, span: Span| {
+            let [primed, draws, timed] = [row.primed, row.draws, row.timed].map(|n| (n * times).to_string());
+            [kernel.to_string(), scheduler.to_string(), primed, draws, timed, plan::length(span.least), most(span), plan::length(r.timeout as f64 * times as f64)]
+        };
+        let mut rows: Vec<[String; 8]> = boots.iter().map(|(k, s)| boot(&k.label, &s.label, 1, row.span)).collect();
+        rows.push(boot("ALL", "", boots.len(), row.span.times(boots.len())));
+        let columns = [left(0, 0), left(2, 0), right(2, 0), right(2, 0), right(2, 0), right(2, 12), right(2, 12), right(2, 12)];
+        for said in table::laid(&columns, &["KERNEL", "SCHEDULER", "PRIMED", "DRAWS", "TIMED", "AT LEAST", "AT MOST", "BOUND"], &rows) {
+            let _ = writeln!(out, "{said}");
         }
-        let all = row.span.times(boots.len());
-        let _ = writeln!(
-            out,
-            "{:<kw$}  {:<sw$}  {:>6}  {:>5}  {:>5}  {:>12}  {:>12}  {:>12}",
-            "ALL",
-            "",
-            row.primed * boots.len(),
-            row.draws * boots.len(),
-            row.timed * boots.len(),
-            plan::length(all.least),
-            most(all),
-            plan::length(r.timeout as f64 * boots.len() as f64)
-        );
         // A pass still running at a cell's bound is stopped, and nothing of
         // it reaches the box.
         let bound = r.timeout as f64;
@@ -395,13 +357,21 @@ impl Given {
     /// iteration of its own.
     pub(crate) fn read(&self, t: &Ticket, built: &matrix::Built, layout: &Layout, me: &User) -> Written {
         let mut written = Written { held: true, runs: Vec::new() };
-        let Some(montauk) = tools::on_path("montauk") else {
-            log::error("the guests' passes are read by montauk, and no montauk is on PATH");
-            written.held = false;
-            return written;
+        let montauk = match tools::montauk("The guests' passes are read by it") {
+            Ok(montauk) => montauk,
+            Err(why) => {
+                log::error(why);
+                written.held = false;
+                return written;
+            }
         };
+        // Each scheduler's build is read once for every kernel's run, and
+        // its program asked its version once, on the box.
+        let taken = |s: &schedulers::Built| s.identity.get("binary_sha256").and_then(|taken| taken.as_str().map(String::from));
+        let build = |s: &schedulers::Built| s.binary.as_deref().and_then(|path| bench::build_at(path, taken(s).as_deref(), me));
+        let schedulers: Vec<(&schedulers::Built, Option<Build>)> = built.schedulers.iter().map(|s| (s, build(s))).collect();
         for k in &built.kernels {
-            written.held &= self.kernel(t, k, &built.schedulers, &montauk, layout, me, &mut written.runs);
+            written.held &= self.kernel(t, k, &schedulers, &montauk, layout, me, &mut written.runs);
         }
         // Each pass has left for its arm's own folder.
         let _ = fs::remove_dir(&self.inside.passes);
@@ -411,16 +381,16 @@ impl Given {
     /// One kernel's passes, each of its schedulers an arm of one run:
     /// Whether its report and metrics were written and every arm held.
     #[allow(clippy::too_many_arguments)]
-    fn kernel(&self, t: &Ticket, k: &kernels::Built, schedulers: &[schedulers::Built], montauk: &Path, layout: &Layout, me: &User, runs: &mut Vec<(String, PathBuf, Vec<PathBuf>)>) -> bool {
+    fn kernel(&self, t: &Ticket, k: &kernels::Built, schedulers: &[(&schedulers::Built, Option<Build>)], montauk: &Path, layout: &Layout, me: &User, runs: &mut Vec<(String, PathBuf, Vec<PathBuf>)>) -> bool {
         let cells = self.cells();
         let run = format!("{}-guest-{}", self.run, slug(&k.label));
         log::section(&format!("{} on {}", self.bench.title, k.label), "the guests' passes");
         // The kernel's own scheduler is one arm, named for itself, unless
         // the ticket has it under several labels.
-        let unloaded = schedulers.iter().filter(|s| s.kind == "none").count();
+        let unloaded = schedulers.iter().filter(|(s, _)| s.kind == "none").count();
         let mut arms: Vec<ArmResult> = Vec::new();
         let mut machines: Vec<(String, Machine)> = Vec::new();
-        for s in schedulers {
+        for (s, build) in schedulers {
             let mode = (s.kind != "none" || unloaded > 1).then(|| s.label.clone());
             let staged = self.inside.pass(&cells::cell_id(&k.label, &s.label, 0));
             let pass = match Unread::read(&staged) {
@@ -434,7 +404,7 @@ impl Given {
                     continue;
                 }
             };
-            let mut arm = ArmResult { scheduler: pass.scheduler.clone(), mode, cores: pass.machine.cpus, build: build_of(s, me), ejected: pass.ejected.clone(), ..ArmResult::default() };
+            let mut arm = ArmResult { scheduler: pass.scheduler.clone(), mode, cores: pass.machine.cpus, build: build.clone(), ejected: pass.ejected.clone(), ..ArmResult::default() };
             let label = arm.label();
             // The pass leaves where it was laid for the arm's own folder,
             // as a pass of the box's lies.
@@ -467,22 +437,7 @@ impl Given {
                 }
                 arm.cells.push(cr);
             }
-            for cr in arm.cells.iter_mut().filter(|c| c.skipped.is_none() && !c.draw_only) {
-                let Some(cell) = self.bench.cell(&cr.cell) else { continue };
-                cr.mapped = pb::pool_mapped(&cr.iterations);
-                match pb::pool(cell, &cr.iterations, &self.bench.hist_edges, &root.join(&cell.name), Some(me)) {
-                    Ok((readings, spread)) => {
-                        cr.pooled = Some(readings);
-                        cr.spread = spread;
-                    }
-                    Err(failures) => {
-                        for f in &failures {
-                            log::error(format!("{} [{label}] {}C, pooled: {f}", cell.title, arm.cores));
-                        }
-                        cr.unpooled = failures;
-                    }
-                }
-            }
+            bench::pool_cells(&self.bench, &root, me, &mut arm);
             if let Some(why) = &arm.ejected {
                 log::error(format!("EJECTED: {label} {why}"));
             }
@@ -493,9 +448,13 @@ impl Given {
             arms.push(arm);
         }
 
-        // The machine each guest's kernel showed: One line where they agree.
+        // The head and each row name the kernel as the ticket does, and the
+        // run's _info by the release its guest showed.
         let lay = lay(t);
-        let mut info = vec![("ticket".to_string(), t.id.clone()), ("kernel".to_string(), k.label.clone()), ("topology".to_string(), lay.clone())];
+        let head = [("DATE".to_string(), log::date_zone(self.began)), ("KERNEL".to_string(), k.label.clone())];
+        let kernel = machines.first().map_or("", |(_, first)| first.release.as_str());
+        // The machine each guest's kernel showed: One line where they agree.
+        let mut info = vec![("ticket".to_string(), t.id.clone()), ("topology".to_string(), lay.clone())];
         let mut notes: Vec<(String, String)> = Vec::new();
         if let Some((_, first)) = machines.first() {
             info.push(("guest".to_string(), first.said()));
@@ -505,47 +464,12 @@ impl Given {
             }
         }
         let rows = vec![("kernel".to_string(), k.label.clone()), ("topology".to_string(), lay)];
-        let meta = Meta {
-            version: VERSION,
-            iterations: self.iterations,
-            max_cpus: arms.iter().map(|a| a.cores).max().unwrap_or(0),
-            cells: &cells,
-            subset: self.subset,
-            vars: &[],
-            notes: &notes,
-            info: &info,
-            rows: &rows,
-            not_run: &[],
-            like: &pc::like_completeness,
-            like_within: pc::LIKE_COMPLETENESS,
-        };
-        let report = pb::text(&self.bench, &meta, &arms);
-        let report = if self.bench.redact { me.tilde(&report) } else { report };
-        log::report(&report);
-        let report_path = layout.cache.join(format!("{run}.log"));
-        let mut written = match bench::wrote(&report_path, &report, me) {
-            Ok(()) => true,
-            Err(e) => {
-                log::error(format!("{}: {e}", report_path.display()));
-                false
-            }
-        };
-        log::info(format!("REPORT: {}", report_path.display()));
+        let meta = Meta { head: &head, kernel, notes: &notes, info: &info, rows: &rows, ..bench::meta(self.iterations, arms.iter().map(|a| a.cores).max().unwrap_or(0), &cells, self.subset) };
+        let files = Files { bench: &self.bench, meta: &meta, arms: &arms, stem: layout.cache.join(&run), me };
+        let (report_path, reported) = files.report();
         let unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
-        let mut metrics = Vec::new();
-        for n in 0..self.iterations {
-            let path = layout.cache.join(format!("{run}-{}.prom", n + 1));
-            match bench::wrote(&path, &pb::prom(&self.bench, &meta, &arms, n, unix), me) {
-                Ok(()) => {
-                    log::info(format!("METRICS: {}", path.display()));
-                    metrics.push(path);
-                }
-                Err(e) => {
-                    log::error(format!("{}: {e}", path.display()));
-                    written = false;
-                }
-            }
-        }
+        let metrics: Vec<PathBuf> = (0..self.iterations).filter_map(|n| files.prom(n, unix)).collect();
+        let written = reported && metrics.len() == self.iterations;
         runs.push((k.label.clone(), report_path, metrics));
         written && !arms.is_empty() && arms.iter().all(ArmResult::held)
     }
@@ -553,42 +477,8 @@ impl Given {
     /// One timed run a guest kept, read as the box reads its own.
     fn iteration(&self, cell: &Cell, kept: &Kept, root: &Path, title: &str, label: &str) -> Iteration {
         let run = kept.run(root).unwrap_or_else(|e| pb::Run { failures: vec![e], ..pb::Run::default() });
-        let mut iteration = Iteration {
-            readings: None,
-            failures: run.failures,
-            series: run.series,
-            statuses: run.statuses,
-            outputs: run.outputs,
-            other_work: None,
-            beside: Vec::new(),
-            counted: Vec::new(),
-            served: Vec::new(),
-            mapped: maps::said(kept.maps(root), title),
-            gone: kept.gone.is_some(),
-        };
-        if let Some(why) = &kept.gone {
-            let said = format!("{label} {why}");
-            if !iteration.failures.iter().any(|f| f.ends_with(&said)) {
-                iteration.failures.push(said);
-            }
-        }
-        if iteration.failures.is_empty() {
-            match pb::take(cell, &iteration.series, &self.bench.hist_edges) {
-                Ok(taken) => {
-                    match bench::said(cell, &taken.readings) {
-                        read if !read.is_empty() => log::info(format!("{title}: {read}")),
-                        _ if taken.past.is_empty() => log::info(format!("{title}: held")),
-                        _ => {}
-                    }
-                    iteration.readings = Some(taken.readings);
-                    iteration.failures = taken.past;
-                }
-                Err(failures) => iteration.failures = failures,
-            }
-        }
-        for f in &iteration.failures {
-            log::error(format!("{title}: {f}"));
-        }
+        let mut iteration = Iteration { failures: run.failures, series: run.series, statuses: run.statuses, outputs: run.outputs, mapped: maps::said(kept.maps(root), title), ..Iteration::default() };
+        bench::read_timed(&self.bench, cell, &mut iteration, kept.gone.as_deref(), label, title, "");
         iteration
     }
 
@@ -598,86 +488,35 @@ impl Given {
     #[allow(clippy::too_many_arguments)]
     fn draw(&self, cell: &Cell, ud: &UnreadDraw, root: &Path, montauk: &Path, title: &str, label: &str, loaded: bool, me: &User) -> Draw {
         let at = ud.ran.dir(root).unwrap_or_else(|_| root.to_path_buf());
-        let mut d = Draw { load: ud.load, drain: ud.drain, pinned: ud.pinned, dir: at.clone(), not_recorded: ud.not_recorded.clone(), gone: ud.ran.gone.is_some(), ..Draw::default() };
+        let mut d = Draw { load: ud.load, drain: ud.drain, pinned: ud.pinned, dir: at.clone(), not_recorded: ud.not_recorded.clone(), ..Draw::default() };
         d.mapped = maps::said(ud.ran.maps(root), title);
-        let gone = |d: &mut Draw| {
-            if let Some(why) = &ud.ran.gone {
-                let said = format!("{label} {why}");
-                if !d.failures.iter().any(|f| f.ends_with(&said)) {
-                    d.failures.push(said);
+        'read: {
+            let (Some(t), Ok(run)) = (&cell.trace, ud.ran.run(root)) else {
+                d.failures.push(format!("{} keeps no draw of the cell that reads", root.join(pb::PASS).display()));
+                break 'read;
+            };
+            // The capture left the guest by a port, and lies beside what the
+            // guest kept until it is put with its recording.
+            let events = at.join("events.bin");
+            if let Some(n) = ud.stream.filter(|_| d.not_recorded.is_none()) {
+                let streamed = cells::draw_capture(root, n);
+                if let Err(e) = fs::rename(&streamed, &events) {
+                    d.not_recorded = Some(format!("its capture did not reach the box: {}: {e}", streamed.display()));
                 }
             }
-            if let Some(why) = &d.not_recorded {
-                log::error(format!("{title}, draw: not recorded: {why}"));
+            if d.not_recorded.is_some() || !events.is_file() {
+                d.failures = run.failures;
+                d.not_recorded.get_or_insert_with(|| format!("{} is not there", events.display()));
+                break 'read;
             }
-            for f in &d.failures {
-                log::error(format!("{title}, draw: {f}"));
+            if let Some(ended) = &ud.montauk {
+                log::warn(format!("{title}: the guest's montauk {ended} on its stop ({})", at.join("montauk.log").display()));
             }
-        };
-        let (Some(t), Ok(run)) = (&cell.trace, ud.ran.run(root)) else {
-            d.failures.push(format!("{} keeps no draw of the cell that reads", root.join(pb::PASS).display()));
-            gone(&mut d);
-            return d;
-        };
-        // The capture left the guest by a port, and lies beside what the
-        // guest kept until it is put with its recording.
-        let events = at.join("events.bin");
-        if let Some(n) = ud.stream.filter(|_| d.not_recorded.is_none()) {
-            let streamed = cells::draw_capture(root, n);
-            if let Err(e) = fs::rename(&streamed, &events) {
-                d.not_recorded = Some(format!("its capture did not reach the box: {}: {e}", streamed.display()));
-            }
-        }
-        if d.not_recorded.is_some() || !events.is_file() {
-            d.failures = run.failures;
-            if d.not_recorded.is_none() {
-                d.not_recorded = Some(format!("{} is not there", events.display()));
-            }
-            gone(&mut d);
-            return d;
-        }
-        if let Some(ended) = &ud.montauk {
-            log::warn(format!("{title}: the guest's montauk {ended} on its stop ({})", at.join("montauk.log").display()));
-        }
-        let carries = |class: &str| t.classes.as_deref().is_none_or(|held| held.split(',').any(|c| c.trim() == class));
-        if carries("exec") && carries("exit") {
-            bench::say_ends(montauk.as_os_str(), &events, &run.left, title);
-        }
-        if let (Some(reason), true) = (&ud.ran.gone, loaded)
-            && let Err(e) = fs::write(at.join(bench::EJECTED), prism_sched::ejected_marker(label, reason, &cell.name, ud.load) + "\n")
-        {
-            log::warn(format!("{title}: the ejection's marker: {e}"));
-        }
-        if let Err(e) = user::give_tree(&at, Some(me)) {
-            log::warn(format!("{}: {e}", at.display()));
-        }
-        d.statuses = run.statuses;
-        d.outputs = run.outputs;
-        d.served = bench::served(montauk.as_os_str(), &at, self.bench.redact, title);
-        if !run.failures.is_empty() {
-            d.failures = run.failures;
-            bench::read_reports(&self.bench, montauk, &events, &mut d);
-            bench::analyses_to(&at, me);
-            gone(&mut d);
-            return d;
-        }
-        match pb::take(cell, &run.series, &self.bench.hist_edges) {
-            Ok(taken) => {
-                d.readings = Some(taken.readings);
-                d.failures.extend(taken.past);
-            }
-            Err(failures) => d.failures.extend(failures),
-        }
-        bench::read_capture(&self.bench, montauk, t, &run.pids, &events, &mut d);
-        if carries("sched") {
             let before: BTreeSet<u32> = ud.beside.iter().copied().collect();
-            d.outside = bench::outside(montauk.as_os_str(), &events, &before, self.bench.redact, title);
+            let ejected = ud.ran.gone.as_deref().filter(|_| loaded);
+            Reader { bench: &self.bench, montauk, me, label }.read(cell, t, run, &events, &before, ejected, title, &mut d);
         }
-        bench::read_reports(&self.bench, montauk, &events, &mut d);
-        bench::analyses_to(&at, me);
-        let said = d.readings.as_ref().map(|r| bench::said(cell, r)).filter(|read| !read.is_empty()).map_or_else(String::new, |read| format!("{read}, "));
-        log::info(format!("{title}: recorded {said}{}", at.display()));
-        gone(&mut d);
+        draw::close(&mut d, ud.ran.gone.as_deref(), label, title);
         d
     }
 }

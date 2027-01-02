@@ -48,7 +48,7 @@ fn a_project_is_called_by_its_folders_name_in_lowercase() {
     let folder = project(&dir);
     assert_eq!(old::project(&folder), Ok("project".into()));
     assert_eq!(old::place(Path::new("/tmp"), "project"), Path::new("/tmp/project-old"));
-    assert_eq!(old::kept_at(Path::new("/home/tester"), "project"), Path::new("/home/tester/.cache/prism/old/project"));
+    assert_eq!(old::kept_under(Path::new("/home/tester"), "project"), Path::new("/home/tester/.cache/prism/old/project"));
     let spaced = dir.join("Two Words");
     fs::create_dir_all(&spaced).unwrap();
     assert!(old::project(&spaced).unwrap_err().ends_with("a project's folder is named in letters, digits, '-', '_' and '.'"));
@@ -79,9 +79,9 @@ fn an_old_tree_is_the_folder_as_git_sees_it_with_its_work_not_committed() {
     assert_eq!(made.made.from, fs::canonicalize(&folder).unwrap());
     assert_eq!(made.made.commit, git(&folder, &["rev-parse", "HEAD"]));
     assert!(made.made.dirty && !made.kept);
-    assert_eq!(made.made.tree, old::digest(&made.files));
+    assert_eq!(made.made.tree, old::tree_digest(&made.files));
     assert_eq!(made.made.tree.len(), 64);
-    assert_eq!(old::read(&at).unwrap(), made);
+    assert_eq!(old::read_record(&at).unwrap(), made);
     assert!(made.changed().is_empty());
 }
 
@@ -360,7 +360,7 @@ fn a_program_is_kept_past_its_tree_under_the_trees_digest() {
     assert!(!kept.exists(), "a refused keep leaves nothing");
     let to = made.keep(&["target/release/sched".into(), "run.py".into()], &kept, &me()).unwrap();
     assert_eq!(to, kept.join(&made.made.tree));
-    let build = old::read(&to).unwrap();
+    let build = old::read_record(&to).unwrap();
     assert!(build.kept);
     assert_eq!(build.made, made.made, "a kept build says the tree it came from");
     assert_eq!(paths(&build), ["sched", "run.py"]);
@@ -417,13 +417,13 @@ fn a_program_says_the_tree_it_stands_in() {
 #[test]
 fn a_record_that_is_not_one_reads_as_none() {
     let dir = fixture("old-record");
-    assert!(old::read(&dir).unwrap_err().starts_with(&format!("{}: ", dir.join(RECORD).display())));
+    assert!(old::read_record(&dir).unwrap_err().starts_with(&format!("{}: ", dir.join(RECORD).display())));
     for text in ["", "prism-old 2\n", "prism-old 1\nkind tree\n", "prism-old 1\nkind other\nfrom /x\nwhen 1\ncommit \ndirty 0\ntree t\n", "prism-old 1\nkind tree\nfrom /x\nwhen soon\ncommit \ndirty 0\ntree t\n", "prism-old 1\nkind tree\nfrom /x\nwhen 1\ncommit \ndirty 0\ntree t\nnot-a-file-line\n"] {
         fs::write(dir.join(RECORD), text).unwrap();
-        assert_eq!(old::read(&dir), Err(format!("{} is no record of an old tree", dir.join(RECORD).display())), "{text:?}");
+        assert_eq!(old::read_record(&dir), Err(format!("{} is no record of an old tree", dir.join(RECORD).display())), "{text:?}");
     }
     fs::write(dir.join(RECORD), "prism-old 1\nkind tree\nfrom /x y\nwhen 7\ncommit \ndirty 0\ntree t\nd 644 a b c\n").unwrap();
-    let read = old::read(&dir).unwrap();
+    let read = old::read_record(&dir).unwrap();
     assert_eq!(read.made.from, Path::new("/x y"));
     assert_eq!((read.made.when, read.made.commit.as_str(), read.made.dirty), (7, "", false));
     assert_eq!(read.files[0].path, "a b c");

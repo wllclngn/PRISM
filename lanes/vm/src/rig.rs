@@ -5,10 +5,11 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use prism_core::child::{Captured, Output, Spawn};
 use prism_core::guard;
+use prism_core::paths;
 pub(crate) use prism_core::tools::git;
 use prism_core::user::{self, User};
 use serde_json::{Map, Value};
@@ -42,7 +43,7 @@ pub struct Rig {
 impl Rig {
     /// The rig of the user whose home is `home`.
     pub fn of(home: &Path) -> Rig {
-        Rig { cache: home.join(".cache/prism/vm-matrix"), build: "/tmp/PRISM-build/vm-matrix".into(), logs: "/tmp/prism/vm-matrix".into(), programs: Vec::new() }
+        Rig { cache: paths::vm_kept(home), build: paths::vm_tmp().join("build"), logs: paths::vm_tmp(), programs: Vec::new() }
     }
 
     pub fn kernels(&self) -> PathBuf {
@@ -88,24 +89,6 @@ pub fn digest(parts: &[(&str, &str)]) -> String {
     parts.sort_unstable();
     let blob: Vec<String> = parts.iter().map(|(name, value)| format!("{name}={value}")).collect();
     sha256::hex(blob.join("\n").as_bytes())[..16].to_string()
-}
-
-/// `YYYYMMDD-HHMMSSZ` at UTC: A run's folder sorts by its name, and a local
-/// time repeats an hour a year.
-pub fn stamp(at: SystemTime) -> String {
-    let secs = at.duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
-    let (days, rest) = (secs / 86_400, secs % 86_400);
-    // The civil date of a count of days, by the calendar's 400-year turn
-    // counted from a 1 March.
-    let z = days + 719_468;
-    let (era, day_of_era) = (z / 146_097, z % 146_097);
-    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let turned = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * turned + 2) / 5 + 1;
-    let month = if turned < 10 { turned + 3 } else { turned - 9 };
-    let year = year_of_era + era * 400 + u64::from(month <= 2);
-    format!("{year:04}{month:02}{day:02}-{:02}{:02}{:02}Z", rest / 3600, rest % 3600 / 60, rest % 60)
 }
 
 /// The object a kept thing's record holds: Empty where there is none to

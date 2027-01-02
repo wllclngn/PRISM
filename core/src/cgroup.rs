@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 use crate::child::{self, Patience};
 use crate::guard::Stage;
 use crate::log;
+use crate::paths;
 use crate::sys;
 use crate::user::{self, User};
 
@@ -115,7 +116,7 @@ fn take_scope(own: &Path) -> io::Error {
     if own.file_name().is_some_and(|name| name == unit.as_str()) {
         return refused("it is the scope systemd made for it".to_string());
     }
-    let run = PathBuf::from(format!("/run/user/{}", user::euid()));
+    let run = paths::user_run(user::euid());
     let manager = run.join("systemd/private");
     if !manager.exists() {
         return refused(format!("its user has no systemd to ask for a scope ({} is not there)", manager.display()));
@@ -280,14 +281,14 @@ impl Processes {
         Processes { at, own, stats }
     }
 
-    /// What each process took from `self` to `later`, the most first: Those
-    /// alive at `later` that took any and were PRISM's own at neither
-    /// moment. One that began in between took all it has between them. One
+    /// What each process took from `self` to `later`, in the order of their
+    /// PIDs: Those alive at `later` that took any and were PRISM's own at
+    /// neither moment. One that began in between took all it has between them. One
     /// that ended in between is in no read after its end, so what it took
     /// is among the others' time and under no name here.
     pub fn until(&self, later: &Processes) -> Vec<Took> {
         let wall = later.at.saturating_duration_since(self.at).as_secs_f64();
-        let mut took: Vec<Took> = later
+        later
             .stats
             .iter()
             .filter(|(pid, _)| !self.own.contains(pid) && !later.own.contains(pid))
@@ -297,9 +298,7 @@ impl Processes {
                 let pct = if wall > 0.0 { 100.0 * cpu.as_secs_f64() / wall } else { 0.0 };
                 (!cpu.is_zero()).then(|| Took { pid: *pid, name: now.name.clone(), cpu, pct })
             })
-            .collect();
-        took.sort_by(|a, b| b.cpu.cmp(&a.cpu).then(a.pid.cmp(&b.pid)));
-        took
+            .collect()
     }
 }
 

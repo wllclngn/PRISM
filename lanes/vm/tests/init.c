@@ -110,7 +110,23 @@ static int reason(const char *file) {
     return 0;
 }
 
+// montauk's command line as the first process reads the image's words for
+// it, one word a line, and what it waits for montauk to log.
+static int words(const char *file, char *pat, char *cap, int streams) {
+    char *conf = slurp(file, 65536, NULL);
+    char *argv[MAX_ARGS], *attached = NULL;
+    int n = conf ? montauk_conf(conf, pat, cap, streams, argv, MAX_ARGS, &attached) : 0;
+    dprintf(1, "WORDS %d\n", n);
+    for (int i = 0; i < n; i++)
+        dprintf(1, "%s\n", argv[i]);
+    dprintf(1, "ATTACHED %s\n", attached ? attached : "");
+    free(conf);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 6 && !strcmp(argv[1], "words"))
+        return words(argv[2], argv[3], argv[4], atoi(argv[5]));
     if (argc == 4 && !strcmp(argv[1], "program"))
         return program(argv[2], strtol(argv[3], NULL, 10));
     if (argc == 5 && !strcmp(argv[1], "hold"))

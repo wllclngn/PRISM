@@ -24,12 +24,13 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::OnceLock;
 
 use crate::boxlock;
 use crate::child;
 use crate::log;
+use crate::paths;
 use crate::sys;
 use crate::user::User;
 
@@ -37,13 +38,6 @@ use crate::user::User;
 const MOST: u64 = 4 << 20;
 
 static CARRIED: OnceLock<BTreeMap<OsString, OsString>> = OnceLock::new();
-
-/// Where the user with `uid` leaves an environment: Under the runtime
-/// directory systemd makes for that user, which a PRISM under sudo names
-/// with nothing of its caller's to go by.
-fn dir(uid: u32) -> PathBuf {
-    PathBuf::from(format!("/run/user/{uid}/prism/env"))
-}
 
 /// The file of the process `pid`: Its pid and its start, which no later
 /// process shares.
@@ -56,7 +50,7 @@ fn named(pid: u32) -> Option<String> {
 /// not cross: The commands of that PRISM then start from what the passwd
 /// database gives their user.
 pub fn leave() -> io::Result<()> {
-    let dir = dir(sys::uid());
+    let dir = paths::carried(sys::uid());
     DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
     sweep(&dir);
     let name = named(std::process::id()).ok_or_else(|| io::Error::other("this process's start is not read"))?;
@@ -99,7 +93,7 @@ pub fn take() {
     let Ok(me) = User::invoking() else {
         return;
     };
-    let dir = dir(me.uid);
+    let dir = paths::carried(me.uid);
     let mut pid = std::process::id();
     loop {
         if let Some(path) = named(pid).map(|name| dir.join(name)) {

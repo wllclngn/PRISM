@@ -10,9 +10,9 @@
 # box with no stress.
 #
 # Past CI, the scheduler's output (its stdout and stderr in the one file) is
-# scanned as the Python's functional leg scanned it, its head and tail are
-# kept in the report, and the kernel's log fails a load on a crash through
-# the hold and its stop. EEVDF loads nothing, so it is no arm here. Each
+# scanned for the words [arm.scan] names, its head and tail are kept in the
+# report, and the kernel's log fails a load on a crash through the hold and
+# its stop. EEVDF loads nothing, so it is no arm here. Each
 # iteration is one CI run on a fresh load, and the bench runs no cell.
 name = "scx"
 title = "SCX CI"

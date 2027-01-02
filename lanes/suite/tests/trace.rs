@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use common::parsed;
 use prism_suite::graph::{self, Suite};
-use prism_suite::trace::{Finding, Shared, found};
+use prism_suite::trace::{Finding, Shared, findings};
 
 /// Projects under /work, each a name and its steps, each step a name and the
 /// rest of its words.
@@ -39,7 +39,7 @@ fn files(names: &[&str]) -> Vec<String> {
 fn seen(suite: &Suite, read: &[&[&str]], reads: &[Shared], writes: &[Shared]) -> Vec<Finding> {
     let read: Vec<BTreeSet<String>> = read.iter().map(|names| files(names).into_iter().collect()).collect();
     let traced: BTreeMap<usize, &BTreeSet<String>> = read.iter().enumerate().collect();
-    found(suite, &traced, reads, writes)
+    findings(suite, &traced, reads, writes)
 }
 
 /// The case this is for: A step reads what another project's step builds and
@@ -117,7 +117,7 @@ fn an_order_no_file_shows_is_a_note() {
     assert!(Finding::Unsaid { step: 0, wrote: 1, files: vec![] }.missing());
     // One that was not seen has no word on it.
     let read = BTreeSet::new();
-    assert_eq!(prism_suite::trace::found(&chain, &BTreeMap::from([(2, &read)]), &[], &[]), []);
+    assert_eq!(prism_suite::trace::findings(&chain, &BTreeMap::from([(2, &read)]), &[], &[]), []);
 }
 
 #[test]

@@ -1,8 +1,7 @@
-//! montauk for a box without it, as PANDEMONIUM's README promises the
-//! end-user profile: A clone of montauk's repo, built and installed by
-//! montauk's own installer, with each supported distro's command for what
-//! the build needs. An install for one run places montauk's two binaries
-//! alone, so its removal takes away one set.
+//! montauk for a box without it: A clone of montauk's repo, built and
+//! installed by montauk's own installer, with each supported distro's
+//! command for what the build needs. An install for one run places
+//! montauk's two binaries alone, so its removal takes away one set.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -11,23 +10,22 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+use prism_core::tools;
 use serde::Deserialize;
+
+use crate::compare::version_cmp;
 
 pub const MONTAUK_REPO: &str = "https://github.com/wllclngn/montauk.git";
 /// The repo's CMakeLists on its default branch, which names montauk's
 /// version: Read without a clone.
 pub const MONTAUK_REPO_CMAKE: &str = "https://raw.githubusercontent.com/wllclngn/montauk/HEAD/CMakeLists.txt";
-/// Where the repo is cloned, afresh for each install: A folder of PRISM's
-/// own, since the one before it is removed whole, and /tmp/montauk is where
-/// montauk keeps its own.
-pub const MONTAUK_CLONE: &str = "/tmp/prism/montauk-clone";
 /// Where montauk's installer puts its binaries, and an install for one run
 /// puts them.
 pub const MONTAUK_BIN: &str = "/usr/local/bin";
 /// What an install for one run places in MONTAUK_BIN and its removal takes
 /// away, one set for both: An install without sublimation reads no run, and a
 /// removal that misses it leaves the box dirtier than it found it.
-pub const MONTAUK_BINARIES: [&str; 2] = ["montauk", "sublimation"];
+pub const MONTAUK_BINARIES: [&str; 2] = [tools::MONTAUK, tools::SUBLIMATION];
 /// What montauk's build needs beside git.
 pub const MONTAUK_BUILD_TOOLS: [&str; 4] = ["cmake", "clang", "bpftool", "make"];
 
@@ -54,52 +52,21 @@ pub const MONTAUK_BUILD_HINTS: [(&str, &str); 6] = [
     ("nixos", "nix-shell -p cmake clang llvm libbpf bpftool gnumake"),
 ];
 
-/// A montauk version as its parts, 9.1.0 as [9, 1, 0]. A part a version
-/// leaves out is 0, so 9.1 and 9.1.0 are one version.
-#[derive(Clone, Debug)]
-pub struct MontaukVersion(Vec<u64>);
+/// A montauk version as it is said, which `version_cmp` orders.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MontaukVersion(String);
 
 impl MontaukVersion {
-    /// `text`'s dotted parts, each the digits in it, junk read as 0: None
-    /// for text with no digit at all.
+    /// `text` where it holds a digit: None for text that names no version.
     pub fn parse(text: &str) -> Option<MontaukVersion> {
         let text = text.trim();
-        if !text.chars().any(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        let part = |p: &str| p.chars().filter(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0);
-        Some(MontaukVersion(text.split('.').map(part).collect()))
+        text.chars().any(|c| c.is_ascii_digit()).then(|| MontaukVersion(text.to_string()))
     }
 }
-
-impl Ord for MontaukVersion {
-    fn cmp(&self, other: &MontaukVersion) -> Ordering {
-        let at = |v: &MontaukVersion, i: usize| v.0.get(i).copied().unwrap_or(0);
-        (0..self.0.len().max(other.0.len()))
-            .map(|i| at(self, i).cmp(&at(other, i)))
-            .find(|o| o.is_ne())
-            .unwrap_or(Ordering::Equal)
-    }
-}
-
-impl PartialOrd for MontaukVersion {
-    fn partial_cmp(&self, other: &MontaukVersion) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for MontaukVersion {
-    fn eq(&self, other: &MontaukVersion) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-
-impl Eq for MontaukVersion {}
 
 impl fmt::Display for MontaukVersion {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let parts: Vec<String> = self.0.iter().map(u64::to_string).collect();
-        f.write_str(&parts.join("."))
+        f.write_str(&self.0)
     }
 }
 
@@ -139,7 +106,7 @@ pub enum MontaukPlan {
 pub fn montauk_plan(installed: bool, version: Option<MontaukVersion>, latest: Option<MontaukVersion>) -> MontaukPlan {
     match (installed, version, latest) {
         (false, ..) => MontaukPlan::Missing,
-        (true, Some(installed), Some(latest)) if installed < latest => MontaukPlan::Behind { installed, latest },
+        (true, Some(installed), Some(latest)) if version_cmp(&installed.0, &latest.0) == Ordering::Less => MontaukPlan::Behind { installed, latest },
         _ => MontaukPlan::Keep,
     }
 }

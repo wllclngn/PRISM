@@ -270,21 +270,7 @@ help = "last-level cache misses over the run, montauk's system-wide PMU"
 [[cell]]
 name = "room_256k_50us"
 title = "ROOM 256K 50US"
-
-[cell.trace]
-pattern = "prism-carry"
-classes = "sched,fork,exec,exit,comm"
-sched_detail = true
-probes = ["dsq"]
-drain = true
-
-[[cell.counter]]
-series = "migrations"
-family = "montauk_pmu_cpu_migrations_total"
-
-[[cell.counter]]
-series = "cache_misses"
-family = "montauk_pmu_cache_misses_total"
+like = "room_16k_50us"
 
 [[cell.phase]]
 name = "run"
@@ -294,80 +280,10 @@ proc = [
   { run = ["load", "carry", "--mem", "262144", "--gap-us", "2000", "--seconds", "10"], copies = { per_cpu = 0.5, at_least = 1 }, timeout = 30, series = "carry" },
 ]
 
-[[cell.reading]]
-name = "carry_median_us"
-label = "MEDIAN"
-of = "carry"
-stat = "quantile"
-q = 0.5
-unit = "us"
-digits = 1
-better = "lower"
-help = "median time from a deadline to the end of that pass's walk (us)"
-
-[[cell.reading]]
-name = "carry_p99_us"
-label = "P99"
-of = "carry"
-stat = "quantile"
-q = 0.99
-unit = "us"
-digits = 1
-better = "lower"
-help = "p99 time from a deadline to the end of that pass's walk (us)"
-
-[[cell.reading]]
-name = "carry_passes"
-label = "PASSES"
-of = "carry"
-stat = "count"
-pool = "mean"
-better = "higher"
-help = "passes the carry tasks got done together"
-
-[[cell.reading]]
-name = "neighbour_work"
-label = "NEIGHBOUR WORK"
-of = "neighbour"
-stat = "sum"
-pool = "mean"
-better = "higher"
-help = "turns of their busy loops the neighbours got done together"
-
-[[cell.reading]]
-name = "cpu_migrations"
-label = "CPU MIGRATIONS"
-of = "migrations"
-stat = "quantile"
-q = 0.5
-help = "CPU migrations over the run, montauk's system-wide PMU"
-
-[[cell.reading]]
-name = "cache_misses"
-label = "CACHE MISSES"
-of = "cache_misses"
-stat = "quantile"
-q = 0.5
-help = "last-level cache misses over the run, montauk's system-wide PMU"
-
 [[cell]]
 name = "room_4m_50us"
 title = "ROOM 4M 50US"
-
-[cell.trace]
-pattern = "prism-carry"
-classes = "sched,fork,exec,exit,comm"
-sched_detail = true
-probes = ["dsq"]
-drain = true
-
-[[cell.counter]]
-series = "migrations"
-family = "montauk_pmu_cpu_migrations_total"
-
-[[cell.counter]]
-series = "cache_misses"
-family = "montauk_pmu_cache_misses_total"
+like = "room_16k_50us"
 
 [[cell.phase]]
 name = "run"
@@ -377,80 +293,10 @@ proc = [
   { run = ["load", "carry", "--mem", "4194304", "--gap-us", "2000", "--seconds", "10"], copies = { per_cpu = 0.5, at_least = 1 }, timeout = 30, series = "carry" },
 ]
 
-[[cell.reading]]
-name = "carry_median_us"
-label = "MEDIAN"
-of = "carry"
-stat = "quantile"
-q = 0.5
-unit = "us"
-digits = 1
-better = "lower"
-help = "median time from a deadline to the end of that pass's walk (us)"
-
-[[cell.reading]]
-name = "carry_p99_us"
-label = "P99"
-of = "carry"
-stat = "quantile"
-q = 0.99
-unit = "us"
-digits = 1
-better = "lower"
-help = "p99 time from a deadline to the end of that pass's walk (us)"
-
-[[cell.reading]]
-name = "carry_passes"
-label = "PASSES"
-of = "carry"
-stat = "count"
-pool = "mean"
-better = "higher"
-help = "passes the carry tasks got done together"
-
-[[cell.reading]]
-name = "neighbour_work"
-label = "NEIGHBOUR WORK"
-of = "neighbour"
-stat = "sum"
-pool = "mean"
-better = "higher"
-help = "turns of their busy loops the neighbours got done together"
-
-[[cell.reading]]
-name = "cpu_migrations"
-label = "CPU MIGRATIONS"
-of = "migrations"
-stat = "quantile"
-q = 0.5
-help = "CPU migrations over the run, montauk's system-wide PMU"
-
-[[cell.reading]]
-name = "cache_misses"
-label = "CACHE MISSES"
-of = "cache_misses"
-stat = "quantile"
-q = 0.5
-help = "last-level cache misses over the run, montauk's system-wide PMU"
-
 [[cell]]
 name = "room_16k_2ms"
 title = "ROOM 16K 2MS"
-
-[cell.trace]
-pattern = "prism-carry"
-classes = "sched,fork,exec,exit,comm"
-sched_detail = true
-probes = ["dsq"]
-drain = true
-
-[[cell.counter]]
-series = "migrations"
-family = "montauk_pmu_cpu_migrations_total"
-
-[[cell.counter]]
-series = "cache_misses"
-family = "montauk_pmu_cache_misses_total"
+like = "room_16k_50us"
 
 [[cell.phase]]
 name = "run"
@@ -460,80 +306,10 @@ proc = [
   { run = ["load", "carry", "--mem", "16384", "--gap-us", "2000", "--seconds", "10"], copies = { per_cpu = 0.5, at_least = 1 }, timeout = 30, series = "carry" },
 ]
 
-[[cell.reading]]
-name = "carry_median_us"
-label = "MEDIAN"
-of = "carry"
-stat = "quantile"
-q = 0.5
-unit = "us"
-digits = 1
-better = "lower"
-help = "median time from a deadline to the end of that pass's walk (us)"
-
-[[cell.reading]]
-name = "carry_p99_us"
-label = "P99"
-of = "carry"
-stat = "quantile"
-q = 0.99
-unit = "us"
-digits = 1
-better = "lower"
-help = "p99 time from a deadline to the end of that pass's walk (us)"
-
-[[cell.reading]]
-name = "carry_passes"
-label = "PASSES"
-of = "carry"
-stat = "count"
-pool = "mean"
-better = "higher"
-help = "passes the carry tasks got done together"
-
-[[cell.reading]]
-name = "neighbour_work"
-label = "NEIGHBOUR WORK"
-of = "neighbour"
-stat = "sum"
-pool = "mean"
-better = "higher"
-help = "turns of their busy loops the neighbours got done together"
-
-[[cell.reading]]
-name = "cpu_migrations"
-label = "CPU MIGRATIONS"
-of = "migrations"
-stat = "quantile"
-q = 0.5
-help = "CPU migrations over the run, montauk's system-wide PMU"
-
-[[cell.reading]]
-name = "cache_misses"
-label = "CACHE MISSES"
-of = "cache_misses"
-stat = "quantile"
-q = 0.5
-help = "last-level cache misses over the run, montauk's system-wide PMU"
-
 [[cell]]
 name = "room_256k_2ms"
 title = "ROOM 256K 2MS"
-
-[cell.trace]
-pattern = "prism-carry"
-classes = "sched,fork,exec,exit,comm"
-sched_detail = true
-probes = ["dsq"]
-drain = true
-
-[[cell.counter]]
-series = "migrations"
-family = "montauk_pmu_cpu_migrations_total"
-
-[[cell.counter]]
-series = "cache_misses"
-family = "montauk_pmu_cache_misses_total"
+like = "room_16k_50us"
 
 [[cell.phase]]
 name = "run"
@@ -543,80 +319,10 @@ proc = [
   { run = ["load", "carry", "--mem", "262144", "--gap-us", "2000", "--seconds", "10"], copies = { per_cpu = 0.5, at_least = 1 }, timeout = 30, series = "carry" },
 ]
 
-[[cell.reading]]
-name = "carry_median_us"
-label = "MEDIAN"
-of = "carry"
-stat = "quantile"
-q = 0.5
-unit = "us"
-digits = 1
-better = "lower"
-help = "median time from a deadline to the end of that pass's walk (us)"
-
-[[cell.reading]]
-name = "carry_p99_us"
-label = "P99"
-of = "carry"
-stat = "quantile"
-q = 0.99
-unit = "us"
-digits = 1
-better = "lower"
-help = "p99 time from a deadline to the end of that pass's walk (us)"
-
-[[cell.reading]]
-name = "carry_passes"
-label = "PASSES"
-of = "carry"
-stat = "count"
-pool = "mean"
-better = "higher"
-help = "passes the carry tasks got done together"
-
-[[cell.reading]]
-name = "neighbour_work"
-label = "NEIGHBOUR WORK"
-of = "neighbour"
-stat = "sum"
-pool = "mean"
-better = "higher"
-help = "turns of their busy loops the neighbours got done together"
-
-[[cell.reading]]
-name = "cpu_migrations"
-label = "CPU MIGRATIONS"
-of = "migrations"
-stat = "quantile"
-q = 0.5
-help = "CPU migrations over the run, montauk's system-wide PMU"
-
-[[cell.reading]]
-name = "cache_misses"
-label = "CACHE MISSES"
-of = "cache_misses"
-stat = "quantile"
-q = 0.5
-help = "last-level cache misses over the run, montauk's system-wide PMU"
-
 [[cell]]
 name = "room_4m_2ms"
 title = "ROOM 4M 2MS"
-
-[cell.trace]
-pattern = "prism-carry"
-classes = "sched,fork,exec,exit,comm"
-sched_detail = true
-probes = ["dsq"]
-drain = true
-
-[[cell.counter]]
-series = "migrations"
-family = "montauk_pmu_cpu_migrations_total"
-
-[[cell.counter]]
-series = "cache_misses"
-family = "montauk_pmu_cache_misses_total"
+like = "room_16k_50us"
 
 [[cell.phase]]
 name = "run"
@@ -625,62 +331,6 @@ proc = [
   { run = ["load", "pulse", "--core", "{cpu}", "--on-us", "2000", "--off-us", "2000", "--seconds", "10"], each_cpu = true, timeout = 30, series = "neighbour" },
   { run = ["load", "carry", "--mem", "4194304", "--gap-us", "2000", "--seconds", "10"], copies = { per_cpu = 0.5, at_least = 1 }, timeout = 30, series = "carry" },
 ]
-
-[[cell.reading]]
-name = "carry_median_us"
-label = "MEDIAN"
-of = "carry"
-stat = "quantile"
-q = 0.5
-unit = "us"
-digits = 1
-better = "lower"
-help = "median time from a deadline to the end of that pass's walk (us)"
-
-[[cell.reading]]
-name = "carry_p99_us"
-label = "P99"
-of = "carry"
-stat = "quantile"
-q = 0.99
-unit = "us"
-digits = 1
-better = "lower"
-help = "p99 time from a deadline to the end of that pass's walk (us)"
-
-[[cell.reading]]
-name = "carry_passes"
-label = "PASSES"
-of = "carry"
-stat = "count"
-pool = "mean"
-better = "higher"
-help = "passes the carry tasks got done together"
-
-[[cell.reading]]
-name = "neighbour_work"
-label = "NEIGHBOUR WORK"
-of = "neighbour"
-stat = "sum"
-pool = "mean"
-better = "higher"
-help = "turns of their busy loops the neighbours got done together"
-
-[[cell.reading]]
-name = "cpu_migrations"
-label = "CPU MIGRATIONS"
-of = "migrations"
-stat = "quantile"
-q = 0.5
-help = "CPU migrations over the run, montauk's system-wide PMU"
-
-[[cell.reading]]
-name = "cache_misses"
-label = "CACHE MISSES"
-of = "cache_misses"
-stat = "quantile"
-q = 0.5
-help = "last-level cache misses over the run, montauk's system-wide PMU"
 
 # FULL: The same carry beside one neighbour a CPU that never sleeps, so no CPU
 # idles and a pass runs only where a neighbour gives way.
@@ -688,21 +338,7 @@ help = "last-level cache misses over the run, montauk's system-wide PMU"
 [[cell]]
 name = "full_16k"
 title = "FULL 16K"
-
-[cell.trace]
-pattern = "prism-carry"
-classes = "sched,fork,exec,exit,comm"
-sched_detail = true
-probes = ["dsq"]
-drain = true
-
-[[cell.counter]]
-series = "migrations"
-family = "montauk_pmu_cpu_migrations_total"
-
-[[cell.counter]]
-series = "cache_misses"
-family = "montauk_pmu_cache_misses_total"
+like = "room_16k_50us"
 
 [[cell.phase]]
 name = "run"
@@ -712,80 +348,10 @@ proc = [
   { run = ["load", "carry", "--mem", "16384", "--gap-us", "2000", "--seconds", "10"], copies = { per_cpu = 0.5, at_least = 1 }, timeout = 30, series = "carry" },
 ]
 
-[[cell.reading]]
-name = "carry_median_us"
-label = "MEDIAN"
-of = "carry"
-stat = "quantile"
-q = 0.5
-unit = "us"
-digits = 1
-better = "lower"
-help = "median time from a deadline to the end of that pass's walk (us)"
-
-[[cell.reading]]
-name = "carry_p99_us"
-label = "P99"
-of = "carry"
-stat = "quantile"
-q = 0.99
-unit = "us"
-digits = 1
-better = "lower"
-help = "p99 time from a deadline to the end of that pass's walk (us)"
-
-[[cell.reading]]
-name = "carry_passes"
-label = "PASSES"
-of = "carry"
-stat = "count"
-pool = "mean"
-better = "higher"
-help = "passes the carry tasks got done together"
-
-[[cell.reading]]
-name = "neighbour_work"
-label = "NEIGHBOUR WORK"
-of = "neighbour"
-stat = "sum"
-pool = "mean"
-better = "higher"
-help = "turns of their busy loops the neighbours got done together"
-
-[[cell.reading]]
-name = "cpu_migrations"
-label = "CPU MIGRATIONS"
-of = "migrations"
-stat = "quantile"
-q = 0.5
-help = "CPU migrations over the run, montauk's system-wide PMU"
-
-[[cell.reading]]
-name = "cache_misses"
-label = "CACHE MISSES"
-of = "cache_misses"
-stat = "quantile"
-q = 0.5
-help = "last-level cache misses over the run, montauk's system-wide PMU"
-
 [[cell]]
 name = "full_256k"
 title = "FULL 256K"
-
-[cell.trace]
-pattern = "prism-carry"
-classes = "sched,fork,exec,exit,comm"
-sched_detail = true
-probes = ["dsq"]
-drain = true
-
-[[cell.counter]]
-series = "migrations"
-family = "montauk_pmu_cpu_migrations_total"
-
-[[cell.counter]]
-series = "cache_misses"
-family = "montauk_pmu_cache_misses_total"
+like = "room_16k_50us"
 
 [[cell.phase]]
 name = "run"
@@ -795,80 +361,10 @@ proc = [
   { run = ["load", "carry", "--mem", "262144", "--gap-us", "2000", "--seconds", "10"], copies = { per_cpu = 0.5, at_least = 1 }, timeout = 30, series = "carry" },
 ]
 
-[[cell.reading]]
-name = "carry_median_us"
-label = "MEDIAN"
-of = "carry"
-stat = "quantile"
-q = 0.5
-unit = "us"
-digits = 1
-better = "lower"
-help = "median time from a deadline to the end of that pass's walk (us)"
-
-[[cell.reading]]
-name = "carry_p99_us"
-label = "P99"
-of = "carry"
-stat = "quantile"
-q = 0.99
-unit = "us"
-digits = 1
-better = "lower"
-help = "p99 time from a deadline to the end of that pass's walk (us)"
-
-[[cell.reading]]
-name = "carry_passes"
-label = "PASSES"
-of = "carry"
-stat = "count"
-pool = "mean"
-better = "higher"
-help = "passes the carry tasks got done together"
-
-[[cell.reading]]
-name = "neighbour_work"
-label = "NEIGHBOUR WORK"
-of = "neighbour"
-stat = "sum"
-pool = "mean"
-better = "higher"
-help = "turns of their busy loops the neighbours got done together"
-
-[[cell.reading]]
-name = "cpu_migrations"
-label = "CPU MIGRATIONS"
-of = "migrations"
-stat = "quantile"
-q = 0.5
-help = "CPU migrations over the run, montauk's system-wide PMU"
-
-[[cell.reading]]
-name = "cache_misses"
-label = "CACHE MISSES"
-of = "cache_misses"
-stat = "quantile"
-q = 0.5
-help = "last-level cache misses over the run, montauk's system-wide PMU"
-
 [[cell]]
 name = "full_4m"
 title = "FULL 4M"
-
-[cell.trace]
-pattern = "prism-carry"
-classes = "sched,fork,exec,exit,comm"
-sched_detail = true
-probes = ["dsq"]
-drain = true
-
-[[cell.counter]]
-series = "migrations"
-family = "montauk_pmu_cpu_migrations_total"
-
-[[cell.counter]]
-series = "cache_misses"
-family = "montauk_pmu_cache_misses_total"
+like = "room_16k_50us"
 
 [[cell.phase]]
 name = "run"
@@ -877,62 +373,6 @@ proc = [
   { run = ["load", "pulse", "--core", "{cpu}", "--on-us", "2000", "--off-us", "0", "--seconds", "10"], each_cpu = true, timeout = 30, series = "neighbour" },
   { run = ["load", "carry", "--mem", "4194304", "--gap-us", "2000", "--seconds", "10"], copies = { per_cpu = 0.5, at_least = 1 }, timeout = 30, series = "carry" },
 ]
-
-[[cell.reading]]
-name = "carry_median_us"
-label = "MEDIAN"
-of = "carry"
-stat = "quantile"
-q = 0.5
-unit = "us"
-digits = 1
-better = "lower"
-help = "median time from a deadline to the end of that pass's walk (us)"
-
-[[cell.reading]]
-name = "carry_p99_us"
-label = "P99"
-of = "carry"
-stat = "quantile"
-q = 0.99
-unit = "us"
-digits = 1
-better = "lower"
-help = "p99 time from a deadline to the end of that pass's walk (us)"
-
-[[cell.reading]]
-name = "carry_passes"
-label = "PASSES"
-of = "carry"
-stat = "count"
-pool = "mean"
-better = "higher"
-help = "passes the carry tasks got done together"
-
-[[cell.reading]]
-name = "neighbour_work"
-label = "NEIGHBOUR WORK"
-of = "neighbour"
-stat = "sum"
-pool = "mean"
-better = "higher"
-help = "turns of their busy loops the neighbours got done together"
-
-[[cell.reading]]
-name = "cpu_migrations"
-label = "CPU MIGRATIONS"
-of = "migrations"
-stat = "quantile"
-q = 0.5
-help = "CPU migrations over the run, montauk's system-wide PMU"
-
-[[cell.reading]]
-name = "cache_misses"
-label = "CACHE MISSES"
-of = "cache_misses"
-stat = "quantile"
-q = 0.5
-help = "last-level cache misses over the run, montauk's system-wide PMU"
 
 # TURN: 16 KiB, then 4 MiB, then 16 KiB again, ten seconds each, beside the
 # 2ms neighbours and under the one load of the scheduler. The three are
@@ -943,21 +383,7 @@ help = "last-level cache misses over the run, montauk's system-wide PMU"
 [[cell]]
 name = "turn"
 title = "TURN"
-
-[cell.trace]
-pattern = "prism-carry"
-classes = "sched,fork,exec,exit,comm"
-sched_detail = true
-probes = ["dsq"]
-drain = true
-
-[[cell.counter]]
-series = "migrations"
-family = "montauk_pmu_cpu_migrations_total"
-
-[[cell.counter]]
-series = "cache_misses"
-family = "montauk_pmu_cache_misses_total"
+like = "room_16k_50us"
 
 [[cell.phase]]
 name = "run"

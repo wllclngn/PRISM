@@ -4,18 +4,21 @@
 //! An install for the run alone goes once the run's report is written, and
 //! stays, with a warning, on any other way out.
 
-use std::ffi::OsStr;
 use std::fs::{self, DirBuilder};
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 
-use prism_capture::install::{self as mi, MONTAUK_BIN, MONTAUK_CLONE, MONTAUK_REPO, MontaukPlan, MontaukVersion};
+use prism_capture::install::{self as mi, MONTAUK_BIN, MONTAUK_REPO, MontaukPlan, MontaukVersion};
 use prism_core::child::Spawn;
 use prism_core::guard::{self, Cleanup, Stage};
 use prism_core::log;
-use prism_core::tools;
+use prism_core::montauk::Words;
+use prism_core::paths;
+use prism_core::tools::{self, MONTAUK};
 use prism_core::user::{self, User};
+
+use crate::Stop;
 
 /// An install made for the run alone.
 pub struct ForTheRun {
@@ -23,10 +26,9 @@ pub struct ForTheRun {
 }
 
 /// montauk on the box for the run, `me` the invoking user and PRISM root:
-/// The install made for the run alone when one was, or the exit code of a
-/// setup error once it is logged.
-pub fn ensure(me: &User) -> Result<Option<ForTheRun>, i32> {
-    let plan = match tools::on_path("montauk") {
+/// The install made for the run alone when one was.
+pub fn ensure(me: &User) -> Result<Option<ForTheRun>, Stop> {
+    let plan = match tools::on_path(MONTAUK) {
         Some(montauk) => mi::montauk_plan(true, installed_version(&montauk, me), repo_version(me)),
         None => MontaukPlan::Missing,
     };
@@ -51,7 +53,7 @@ pub fn ensure(me: &User) -> Result<Option<ForTheRun>, i32> {
     let for_the_run = upgrade.is_none() && log::ask("Uninstall montauk afterward");
     prerequisites()?;
     clone(me)?;
-    let clone = Path::new(MONTAUK_CLONE);
+    let clone = paths::montauk_clone();
     let script = clone.join("install.py");
     if !script.is_file() {
         return Err(crate::setup_error(format!("montauk's installer is not at {}", script.display())));
@@ -73,13 +75,13 @@ pub fn ensure(me: &User) -> Result<Option<ForTheRun>, i32> {
     if let Err(e) = installed {
         return Err(crate::setup_error(format!("{e}: The clone stays in {}, its build's logs in it", clone.display())));
     }
-    if let Err(e) = fs::remove_dir_all(clone) {
+    if let Err(e) = fs::remove_dir_all(&clone) {
         log::warn(format!("{}: {e}", clone.display()));
     }
-    if !Path::new(MONTAUK_BIN).join("montauk").is_file() {
+    if !Path::new(MONTAUK_BIN).join(MONTAUK).is_file() {
         return Err(crate::setup_error(format!("montauk's install left no montauk in {MONTAUK_BIN}")));
     }
-    if tools::on_path("montauk").is_none() {
+    if tools::on_path(MONTAUK).is_none() {
         return Err(crate::setup_error(format!("montauk is in {MONTAUK_BIN}, which is not on PATH")));
     }
     log::info(format!("montauk installed in {MONTAUK_BIN}"));
@@ -99,7 +101,7 @@ pub fn ensure(me: &User) -> Result<Option<ForTheRun>, i32> {
 /// was written, and its warning says why it stays when none was.
 pub fn after(run: ForTheRun, reported: bool) {
     if !reported {
-        guard::run(run.kept);
+        guard::undo_now(run.kept);
         return;
     }
     guard::take(run.kept);
@@ -116,8 +118,7 @@ pub fn after(run: ForTheRun, reported: bool) {
 /// The installed montauk's version, as `me` reads it: None when it does not
 /// answer.
 fn installed_version(montauk: &Path, me: &User) -> Option<MontaukVersion> {
-    let argv = [montauk.as_os_str(), OsStr::new("--analyze"), OsStr::new("--version"), OsStr::new("--json")];
-    let out = Spawn::new(argv).as_user(me).output().ok()?;
+    let out = Words::version(montauk.as_os_str()).json().spawn().as_user(me).output().ok()?;
     if out.ended.code != Some(0) {
         return None;
     }
@@ -142,7 +143,7 @@ fn repo_version(me: &User) -> Option<MontaukVersion> {
 
 /// git, then what montauk's build needs, each on PATH: What is missing is
 /// named with each distro's command for it.
-fn prerequisites() -> Result<(), i32> {
+fn prerequisites() -> Result<(), Stop> {
     if tools::on_path("git").is_none() {
         return Err(missing("git", &mi::GIT_HINTS));
     }
@@ -154,34 +155,33 @@ fn prerequisites() -> Result<(), i32> {
     Ok(())
 }
 
-/// Each distro's command for `what`, the box's own first: The exit code of a
-/// setup error.
-fn missing(what: &str, hints: &[(&str, &str)]) -> i32 {
+/// Each distro's command for `what`, the box's own first.
+fn missing(what: &str, hints: &[(&str, &str)]) -> Stop {
     log::error(format!("{what} is required but not installed"));
     log::info("install it with:");
     let distro = fs::read_to_string("/etc/os-release").ok().and_then(|text| mi::montauk_distro(&text));
     for line in mi::montauk_hint_lines(hints, distro) {
         log::info(line);
     }
-    2
+    Stop(2)
 }
 
 /// A fresh shallow clone of montauk's repo, cloned as `me` into a folder made
 /// here first and `me`'s alone, so nothing another user put in /tmp is built
 /// or installed as root. The folder is one of PRISM's own under its own in
 /// /tmp, so the clone before it is all that is removed.
-fn clone(me: &User) -> Result<(), i32> {
-    let dir = Path::new(MONTAUK_CLONE);
+fn clone(me: &User) -> Result<(), Stop> {
+    let dir = paths::montauk_clone();
     let above = dir.parent().map_or(Ok(()), |above| user::make_dirs(above, Some(me)));
-    let made = above.and_then(|()| match fs::remove_dir_all(dir) {
+    let made = above.and_then(|()| match fs::remove_dir_all(&dir) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => DirBuilder::new().mode(0o700).create(dir).and_then(|()| user::give(dir, Some(me))),
+        _ => DirBuilder::new().mode(0o700).create(&dir).and_then(|()| user::give(&dir, Some(me))),
     });
     if let Err(e) = made {
         return Err(crate::setup_error(format!("{}: {e}", dir.display())));
     }
     log::info(format!("cloning montauk into {}", dir.display()));
-    match tools::git(dir, &["clone", "--depth", "1", MONTAUK_REPO, MONTAUK_CLONE], me).run() {
+    match tools::git(&dir, &["clone".as_ref(), "--depth".as_ref(), "1".as_ref(), MONTAUK_REPO.as_ref(), dir.as_os_str()], me).run() {
         Ok(ended) if ended.code == Some(0) => Ok(()),
         Ok(ended) => Err(crate::setup_error(format!("git clone of {MONTAUK_REPO} {ended}"))),
         Err(e) => Err(crate::setup_error(format!("git did not run: {e}"))),
@@ -192,7 +192,7 @@ fn clone(me: &User) -> Result<(), i32> {
 /// it asks for sudo where it needs it.
 fn installer(me: &User, args: &[&str]) -> Result<(), String> {
     let argv: Vec<&str> = ["python3", "install.py"].into_iter().chain(args.iter().copied()).collect();
-    match Spawn::new(argv).as_user(me).cwd(MONTAUK_CLONE).terminal().run() {
+    match Spawn::new(argv).as_user(me).cwd(paths::montauk_clone()).terminal().run() {
         Ok(ended) if ended.code == Some(0) => Ok(()),
         Ok(ended) => Err(format!("montauk's installer {} {ended}", args.join(" "))),
         Err(e) => Err(format!("montauk's installer did not run: {e}")),

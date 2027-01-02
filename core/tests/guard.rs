@@ -7,7 +7,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{as_helper, fixture, logged, message, role, signal, through, until_ready};
+use common::{HELPER, as_helper, fixture, logged, message, role, signal, through, until_ready};
 use prism_core::child::{self, Spawn};
 use prism_core::guard::{self, Stage};
 use prism_core::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
@@ -34,8 +34,6 @@ fn helper() {
             guard::register(Stage::Children, "worker", mark(&file, "worker")).unwrap();
             guard::register(Stage::Host, "governor", mark(&file, "governor")).unwrap();
             guard::register(Stage::Children, "probe", mark(&file, "probe")).unwrap();
-            let pending: Vec<String> = guard::pending().into_iter().map(|(_, label)| label).collect();
-            println!("PENDING {}", pending.join(","));
             guard::exit(0);
         }
         "signal" => {
@@ -52,7 +50,7 @@ fn helper() {
             let taken = guard::register(Stage::Host, "taken", mark(&file, "taken")).unwrap();
             let now = guard::register(Stage::Host, "now", mark(&file, "now")).unwrap();
             assert!(guard::take(taken).is_some());
-            guard::run(now);
+            guard::undo_now(now);
             guard::exit(0);
         }
         "exiting" => {
@@ -173,7 +171,6 @@ fn an_exit_runs_children_then_the_scheduler_then_host_then_final_each_newest_fir
     let out = as_helper("order").env("PRISM_TEST_FILE", &file).output().unwrap();
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(ran(&file), "probe\nworker\nscheduler\ngovernor\nwidth\nservice\n");
-    assert!(String::from_utf8_lossy(&out.stdout).contains("PENDING probe,worker,scheduler,governor,width,service"));
 }
 
 fn interrupted_by(sig: i32, name: &str) {
@@ -309,7 +306,7 @@ fn prism_stops_when_its_launcher_does() {
     let exe = std::env::current_exe().unwrap();
     let mut launcher = Command::new("sh")
         .arg("-c")
-        .arg("\"$0\" --exact helper --nocapture --test-threads=1 --quiet & wait")
+        .arg(format!("\"$0\" {} & wait", HELPER.join(" ")))
         .arg(&exe)
         .env("PRISM_TEST_ROLE", "orphan")
         .env("PRISM_TEST_FILE", &file)

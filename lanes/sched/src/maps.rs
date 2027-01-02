@@ -71,7 +71,7 @@ fn kind_said(kind: u32) -> String {
 /// field of one that is a struct, each further dotted name a field of the
 /// one before. MAP is the map's name in the scheduler's source, matched by
 /// as much of it as the kernel keeps.
-pub fn found(word: &str, maps: &[Shape], btf: &Btf) -> Result<(usize, Field), String> {
+pub fn field_named(word: &str, maps: &[Shape], btf: &Btf) -> Result<(usize, Field), String> {
     let (name, path) = word.split_once('.').unwrap_or((word, ""));
     let mut named = maps.iter().enumerate().filter(|(_, map)| map.name == kept(name));
     let Some((at, map)) = named.next() else {
@@ -183,7 +183,7 @@ pub fn open(words: &[String], possible: &[u32]) -> Result<(Reader, Vec<(usize, S
     let mut unread = Vec::new();
     let mut read: BTreeMap<usize, Vec<(usize, Field)>> = BTreeMap::new();
     for (of, word) in words.iter().enumerate() {
-        match found(word, &shapes, &btf) {
+        match field_named(word, &shapes, &btf) {
             Ok((at, _)) if maps[at].kind() == bpf::PERCPU_ARRAY && maps[at].values() != Some(possible.len()) => {
                 unread.push((of, format!("{} keeps a value for each of {} CPUs, and the run counts {} possible", maps[at].name(), maps[at].values().unwrap_or(0), possible.len())));
             }

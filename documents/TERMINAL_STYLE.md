@@ -2,8 +2,8 @@
 
 The one reference for what PRISM prints to a terminal: One logger and one
 shape for each kind of output, the same under every command. The logger is
-`core/src/log.rs`, `core/tests/log.rs` holds its line, and the bench lane's
-report writer (`lanes/bench/src/report.rs`) lays out every table.
+`core/src/log.rs`, `core/tests/log.rs` holds its line, and the core's table
+writer (`core/src/table.rs`) lays out every table.
 
 ## The line
 
@@ -40,7 +40,7 @@ A command's first line is `prism <command> v<version>`, with `[mode=<mode>]`
 after it where the command names one.
 
 ```
-[07:41:46] [INFO]   prism bench sys v0.1.0
+[07:41:46] [INFO]   prism bench sys v0.2.0
 ```
 
 ## What a bench will run
@@ -113,7 +113,10 @@ taken prints `--`.
 
 ```
 PRISM SYS
-PRISM:       0.1.0
+PRISM:       0.2.0
+DATE:        2027-01-01 11:20:46 -0800
+MACHINE:     Linux 7.3.11-arch1-2, 12 CPUs, 2 threads a core, 1 L3 (0-11), 1 NUMA node
+CPU:         AMD Ryzen 5 5600X 6-Core Processor
 ITERATIONS:  1
 MAX CPUS:    12
 DURATION:    10
@@ -149,7 +152,7 @@ reasons of what warned, was skipped or held come after.
 
 ```
 PRISM SUITE
-PRISM:       0.1.0
+PRISM:       0.2.0
 MADE:        2026-12-23 18:45:14
 PROJECTS:    prism
 STEPS:       4 passed
@@ -219,7 +222,8 @@ A command line PRISM cannot run is refused before the logger starts:
 
 ## Who computes what
 
-PRISM formats and computes nothing it prints. Every statistic of a reading
-is sublimation's, asked of its CLI with `--json`. Every reading of a
-recording is montauk's, from `montauk --analyze`: A number through `--json`,
-and a draw's report as montauk renders it.
+PRISM traces nothing and computes no statistic of its own: It lays out what
+it is answered. Every statistic of a reading is sublimation's, asked of its
+CLI with `--json`. Every reading of a recording is montauk's, from `montauk
+--analyze`: A number through `--json`, and a draw's report as montauk
+renders it.

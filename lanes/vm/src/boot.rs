@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use prism_core::child::{self, Child, Ended, NotReady, Output, Spawn};
 use prism_core::guard::{self, Cleanup, Replay, Stage};
 use prism_core::user::{self, User};
-use prism_core::{log, tools};
+use prism_core::{log, paths, tools};
 use toml::{Table, Value};
 
 use crate::guest::{self, ADMIN, Boot, Guest};
@@ -83,6 +83,11 @@ pub struct Places {
 }
 
 impl Places {
+    /// The places of the user whose home is `home`.
+    pub fn for_home(home: &Path) -> Places {
+        Places { cache: paths::vm_kept(home), tmp: paths::vm_tmp() }
+    }
+
     /// The key that opens every guest to PRISM.
     pub fn key(&self) -> PathBuf {
         self.cache.join("id_ed25519")
@@ -1025,7 +1030,7 @@ fn fresh<'a>(g: &Guest, places: &Places, me: &'a User, trees: &[PathBuf], out: O
     match up {
         Ok(up) => Ok((up, folder, cleanup)),
         Err(e) => {
-            guard::run(cleanup);
+            guard::undo_now(cleanup);
             Err(e)
         }
     }
@@ -1079,7 +1084,7 @@ pub fn run(g: &Guest, places: &Places, me: &User, ask: &Ask) -> Result<Outcome, 
         Ok(recorder) => recorder,
         Err(e) => {
             up.down();
-            guard::run(cleanup);
+            guard::undo_now(cleanup);
             return Err(e);
         }
     };
@@ -1111,7 +1116,7 @@ pub fn run(g: &Guest, places: &Places, me: &User, ask: &Ask) -> Result<Outcome, 
         }
     }
     up.down();
-    guard::run(cleanup);
+    guard::undo_now(cleanup);
     let ran = ran.map_err(|e| Fault::Failed(format!("the command did not start: {e}")))?;
     Ok(Outcome { ended: ran.ended, timed_out: ran.timed_out, guest_down, folder, pulled, recording, journal })
 }
@@ -1124,12 +1129,12 @@ pub fn shell(g: &Guest, places: &Places, me: &User, push: &[PathBuf]) -> Result<
     let (mut up, folder, cleanup) = fresh(g, places, me, push, None)?;
     if let Err(e) = readied(&mut up, g, &trees, &folder) {
         up.down();
-        guard::run(cleanup);
+        guard::undo_now(cleanup);
         return Err(e);
     }
     let session = Spawn::new(guest::ssh(&up.key, up.port, true)).as_user(me).terminal().run();
     guard::halt_if_exiting();
     up.down();
-    guard::run(cleanup);
+    guard::undo_now(cleanup);
     session.map(|_| ()).map_err(|e| Fault::Failed(format!("ssh did not start: {e}")))
 }

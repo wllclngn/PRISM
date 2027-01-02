@@ -1,6 +1,6 @@
 //! The programs PRISM runs by name: Where one is, how a word of a command
 //! line is written for a shell, git held to the one repository it is asked
-//! of, and what sublimation answers.
+//! of, where montauk is and what sublimation answers.
 
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -16,6 +16,9 @@ use crate::user::User;
 /// sublimation, as PATH finds it.
 pub const SUBLIMATION: &str = "sublimation";
 
+/// montauk, as PATH finds it.
+pub const MONTAUK: &str = "montauk";
+
 /// What would turn git to a repository other than the one it is run in: A
 /// hook of git's sets them for all it starts.
 pub const GIT_REDIRECT: [&str; 6] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_CEILING_DIRECTORIES"];
@@ -27,8 +30,9 @@ pub fn runs(path: &Path) -> bool {
 
 /// The file the program `name` is: Itself where it is a path, else the first
 /// of its name that runs in the directories of `path`, a PATH.
-pub fn found(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
-    match name.contains('/') {
+pub fn found(name: impl AsRef<OsStr>, path: Option<&OsStr>) -> Option<PathBuf> {
+    let name = name.as_ref();
+    match name.as_encoded_bytes().contains(&b'/') {
         true => Some(PathBuf::from(name)).filter(|file| runs(file)),
         false => env::split_paths(path?).map(|dir| dir.join(name)).find(|file| runs(file)),
     }
@@ -37,6 +41,12 @@ pub fn found(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
 /// The file the program `name` is on PRISM's own PATH.
 pub fn on_path(name: &str) -> Option<PathBuf> {
     found(name, env::var_os("PATH").as_deref())
+}
+
+/// Where montauk is on PRISM's own PATH, or the refusal every command gives
+/// a box without it: `what` says, as a sentence, what it was wanted for.
+pub fn montauk(what: &str) -> Result<PathBuf, String> {
+    on_path(MONTAUK).ok_or_else(|| format!("{MONTAUK} is not on PATH: {what}"))
 }
 
 /// `word` for a POSIX shell: As it is where a shell reads nothing in it,
@@ -51,6 +61,12 @@ pub fn quote(word: &str) -> String {
 /// assignment.
 pub fn single_quoted(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
+}
+
+/// Whether `s` is a name as a shell writes a variable's and Prometheus a
+/// label's: A letter or _ first, then letters, digits and _.
+pub fn identifier(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// git in the repository at `dir`, as `me`. It asks no one for a name or a

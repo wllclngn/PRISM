@@ -17,7 +17,8 @@ use std::time::Duration;
 
 use prism_vm::boot::Places;
 use prism_vm::rig::Rig;
-pub use shared::{fixture, git, git_in, gone, program, role, runs, signal, wait_for};
+use prism_vm::{Ticket, read_ticket, ticket_of};
+pub use shared::{as_a_user, fixture, git, git_in, gone, on_its_own, program, role, runs, signal, wait_for};
 
 /// This test binary run again as the process that boots: The stand-ins
 /// ahead of the box's own tools, its journal in the case's directory.
@@ -31,6 +32,18 @@ pub fn as_helper(role: &str, dir: &Path) -> Command {
         .env_remove("PRISM_TEST_CMD")
         .env_remove("PRISM_TEST_PUSH");
     cmd
+}
+
+/// montauk as every cell's image gives it to the first process: What it
+/// prints once its trace has attached, its command line a word a line, and
+/// the words it takes where its capture has a port to leave by.
+pub const MONTAUK_CONF: &str = "attached=eBPF trace attached\nword=/bin/montauk\nword=--headless\nword=--trace\nword={pattern}\nword=--sched-detail\n\
+                                word=--trace-ring-bytes\nword=64M\nword=--log\nword={log}\nword=--log-interval-ms\nword=1000\nstreamed=--stream-out\nstreamed={capture}\n";
+
+/// The ticket at `path`, read and then held to a ticket's rules: The two
+/// calls PRISM makes of it.
+pub fn load_ticket(path: &Path, home: &Path) -> Result<Ticket, String> {
+    ticket_of(&read_ticket(path)?, path, home)
 }
 
 /// What a helper printed, its run one that ended on its own.
@@ -83,15 +96,19 @@ pub fn stand_in(dir: &Path, tool: &str, body: &str) {
 
 /// What stands in for stat where PRISM asks what room a folder's file system
 /// has and what it is: The first line of the case's `rooms` the folder is
-/// under, its GiB and its kind. Every other question goes to the box's own.
-const STAT: &str = r#"#!/usr/bin/python3 -I
+/// under, its GiB and its kind, and more room than anything asks on a disk
+/// where the case names none. Every other question goes to the box's own.
+pub const STAT: &str = r#"#!/usr/bin/python3 -I
 import os, sys
 argv = sys.argv[1:]
 if argv[:1] != ["-f"]:
     os.execv("/usr/bin/stat", ["stat"] + argv)
-with open("@STATE@/rooms") as f:
-    rooms = [line.split() for line in f]
-gib, kind = next((gib, kind) for under, gib, kind in rooms if argv[-1].startswith(under))
+try:
+    with open("@STATE@/rooms") as f:
+        rooms = [line.split() for line in f]
+except OSError:
+    rooms = []
+gib, kind = next(((gib, kind) for under, gib, kind in rooms if argv[-1].startswith(under)), ("1024", "ext2/ext3"))
 print(kind if argv[2] == "%T" else f"{int(float(gib) * (1 << 30)) // 4096} 4096")
 "#;
 
@@ -279,8 +296,10 @@ state = "@STATE@"
 argv = sys.argv[1:]
 with open(os.path.join(state, "qemu-img.log"), "a") as f:
     f.write(" ".join(argv) + "\n")
-with open(argv[-2], "w") as f:
-    f.write("a stand-in's disk\n")
+if argv[0] == "create":
+    made = argv[-1] if argv[-1].endswith(".qcow2") else argv[-2]
+    with open(made, "w") as f:
+        f.write("a stand-in's disk\n")
 "#;
 
 pub const MKFS: &str = r#"#!/usr/bin/python3 -I

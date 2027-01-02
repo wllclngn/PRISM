@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use common::{Ends, FAILS, SEEN, STUB, STUBBORN, fake_sched_ext, fixture, program, set_ops, signal, spec, stub_argv};
+use common::{Ends, FAILS, SEEN, STUB, STUBBORN, fake_sched_ext, fixture, group_runs, program, set_ops, signal, spec, stub_argv};
 use prism_core::boxlock::BoxLock;
 use prism_core::child;
 use prism_core::{SIGINT, SIGKILL, SIGTERM};
@@ -95,7 +95,7 @@ fn a_load_waits_for_sched_ext_to_name_it_and_a_stop_lets_it_go() {
     let mut loaded = load(&sx, s).unwrap();
     assert_eq!(loaded.ops(), "stub_sched");
     assert_eq!(loaded.mode(), Some("bench"));
-    assert!(child::group_alive(loaded.pid()));
+    assert!(group_runs(loaded.pid()));
     assert_eq!(loaded.ejected(&sx), None);
 
     let moved = dir.join("filed/stub_sched/sched.stdout");
@@ -111,7 +111,7 @@ fn a_load_waits_for_sched_ext_to_name_it_and_a_stop_lets_it_go() {
     assert_eq!(out.exit.as_ref().and_then(|e| e.code), Some(0), "the stub unregisters and exits 0");
     assert!(out.unregistered);
     assert_eq!(out.events.len(), 3, "the counters are read before the stop");
-    assert!(!child::group_alive(pid));
+    assert!(!group_runs(pid));
     assert_eq!(fs::read_to_string(&moved).unwrap(), "stub: out\n", "the stdout follows its move and stays");
     assert!(!stderr.exists(), "its stderr goes with it at the stop");
 }
@@ -321,7 +321,7 @@ fn a_scheduler_that_ignores_sigint_is_killed_and_the_unregister_is_reported() {
     let out = loaded.stop(&sx, Duration::from_millis(300));
     assert_eq!(out.sent, Some(SIGKILL));
     assert!(!out.unregistered, "no kernel clears the fake ops file after a kill");
-    assert!(!child::group_alive(pid));
+    assert!(!group_runs(pid));
 }
 
 fn record(dir: &std::path::Path) -> Record {

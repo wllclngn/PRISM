@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{Ends, as_a_user, as_helper, fixture, gone, logged, message, role, runs, signal, stat_of, through, until_ready};
+use common::{Ends, HELPER, as_a_user, as_helper, fixture, gone, logged, message, role, runs, signal, stat_of, through, until_ready};
 use prism_core::boxlock::BoxLock;
 use prism_core::child::{self, Output, Spawn};
 use prism_core::guard::{self, Replay, Stage, Undo};
@@ -20,7 +20,7 @@ use prism_core::{Processes, SIGINT, SIGKILL, Spent};
 /// shell's group, writes the sleep's pid to the file it is named after, and
 /// goes on only once the sleep leads that session.
 const ESCAPES: &str =
-    "setsid sleep 300 & echo $! > \"$0\"; until read -r x x x x x sid x < /proc/$!/stat && [ \"$sid\" = \"$!\" ]; do :; done";
+    "setsid sleep 300 & echo $! > \"$0\"; until read -r x name x x x sid x < /proc/$!/stat && [ \"$name\" = '(sleep)' ] && [ \"$sid\" = \"$!\" ]; do :; done";
 
 /// The CPU time a burner takes before it ends.
 const BURNED: Duration = Duration::from_millis(300);
@@ -106,7 +106,7 @@ fn holds(dir: &Path) {
         fs::write(&undone, "changed").map(|()| ((), Box::new(move || fs::write(back, "put back").unwrap()) as Undo))
     })
     .unwrap();
-    guard::run(early);
+    guard::undo_now(early);
 }
 
 #[test]
@@ -264,7 +264,7 @@ fn helper() {
         "accounts" => {
             let burner = || {
                 let mut argv = vec![std::env::current_exe().unwrap().into_os_string()];
-                argv.extend(["--exact", "helper", "--nocapture", "--test-threads=1", "--quiet"].map(OsString::from));
+                argv.extend(HELPER.map(OsString::from));
                 argv
             };
             // A child of PRISM's, read while it runs and once it is gone.
@@ -312,7 +312,7 @@ fn helper() {
             let second = took_some(&mid);
             let now = Processes::now();
             let all = were.until(&now);
-            let ordered = all.windows(2).all(|pair| pair[0].cpu >= pair[1].cpu);
+            let ordered = all.windows(2).all(|pair| pair[0].pid < pair[1].pid);
             let whole = all.into_iter().find(|t| t.pid == pid);
             let since = mid.until(&now).into_iter().find(|t| t.pid == pid);
             let ms = |t: &Option<prism_core::Took>| t.as_ref().map_or(0, |t| t.cpu.as_millis());
@@ -883,7 +883,7 @@ fn what_prism_starts_takes_its_own_cpu_time_past_its_end_and_any_other_process_t
     assert!(since >= BURNED.as_millis() / 6 && whole >= since + BURNED.as_millis() / 6, "one that began between two reads took all it has, and less since a later read: {text}");
     let pct: f64 = spinner[5].parse().unwrap();
     assert!(pct > 0.0 && pct <= 105.0, "its share is its time over the wall's, in percent of one CPU: {text}");
-    assert_eq!(spinner[6], "true", "the one that took the most comes first: {text}");
+    assert_eq!(spinner[6], "true", "each process once, in the order of their PIDs: {text}");
 }
 
 #[test]

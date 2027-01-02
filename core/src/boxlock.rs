@@ -367,7 +367,7 @@ impl Queued {
         // One that is not next waits on its place alone, which the table of
         // locks does not know.
         let mut waiters = self.file.metadata().map(|meta| named(&table(), meta.dev(), meta.ino(), true)).unwrap_or_default();
-        waiters.extend(line::read(&self.path).iter().filter(|place| place.stands == Stands::Waits).map(|place| place.id.pid));
+        waiters.extend(line::places_of(&self.path).iter().filter(|place| place.stands == Stands::Waits).map(|place| place.id.pid));
         let inside = if waiters.is_empty() { Vec::new() } else { inside() };
         match (waiters.iter().any(|pid| inside.contains(pid)), self.since) {
             (true, None) => {

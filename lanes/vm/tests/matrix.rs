@@ -11,11 +11,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use common::{MKFS, QEMU, QEMU_IMG, all_said, as_helper, compile, fixture, image_needs, kept, printed, rig, role, rooms, said, stand_in};
+use common::{MKFS, QEMU, QEMU_IMG, all_said, as_helper, compile, fixture, image_needs, kept, load_ticket, printed, rig, role, rooms, said, stand_in};
 use prism_core::user::User;
 use prism_core::{guard, journal};
 use prism_vm::boot::Fault;
-use prism_vm::{cells, kernels, load_ticket, matrix, report};
+use prism_vm::{cells, kernels, matrix, report};
 use serde_json::{Value, json};
 
 const SHA: &str = "d346f59069676eda84b3313cbd2c2ab21045d3ee";
@@ -63,7 +63,7 @@ const KEPT: &str = "[ticket]\nid = \"t/m#3\"\n\
 /// an image kernel, a scheduler that is a file with its object, the guest
 /// the stand-in QEMU plays and the ticket.
 fn staged(name: &str, ticket: impl Fn(&Path) -> String) -> PathBuf {
-    let dir = fixture(&format!("vm-matrix-{name}"));
+    let dir = fixture(&format!("matrix-{name}"));
     image_needs(&dir);
     for (tool, body) in [("qemu-system-x86_64", QEMU), ("qemu-img", QEMU_IMG), ("mkfs.ext4", MKFS)] {
         stand_in(&dir, tool, body);
@@ -113,9 +113,12 @@ fn helper() {
             for (image, _) in &built.initrds {
                 println!("IMAGE {}", image.display());
             }
-            println!("UNRUN {}", matrix::run(&t, &built, &rig, &me, None));
+            // No stand-in of these cases analyzes a capture, so no run's
+            // folder holds an envelope to hand over.
+            let unanalyzed = |_: &Path| None;
+            println!("UNRUN {}", matrix::run(&t, &built, &rig, &me, None, &unanalyzed));
             let unread = |r: &report::Recorded| report::Across { kernel: r.kernel.clone(), ..report::Across::default() };
-            let written = report::build(&t, "", "", &rig, &me, &unread).expect("the report is written");
+            let written = report::build(&t, "", "", &rig, &me, &unanalyzed, &unread).expect("the report is written");
             for cell in &written.cells {
                 println!("CELL {} {} {} {} {}", cell.kernel, cell.scheduler, cell.verdict, report::reps(cell), report::cell_notes(cell));
             }
@@ -264,7 +267,7 @@ fn a_cell_s_runs_stand_in_the_order_they_were_made_whatever_second_that_was() {
     let earlier = runs(&dir, "file");
     let root = earlier[0].parent().expect("the cell's runs").to_path_buf();
     let now = SystemTime::now();
-    let stood = (0..3).filter(|&ahead| fs::create_dir(root.join(format!("{}-rep1", prism_vm::rig::stamp(now + Duration::from_secs(ahead))))).is_ok()).count();
+    let stood = (0..3).filter(|&ahead| fs::create_dir(root.join(format!("{}-rep1", prism_core::log::stamp_utc(now + Duration::from_secs(ahead))))).is_ok()).count();
     let again = printed(as_helper("run", &dir));
     let found = runs(&dir, "file");
     assert_eq!(found.len(), earlier.len() + stood + 2, "{found:?}");

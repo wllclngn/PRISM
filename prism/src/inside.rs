@@ -10,53 +10,37 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use prism_bench::spec::NARROW;
-use prism_bench::{self as pb, Cell, Context, Kept, Machine, Unread, UnreadCell, UnreadDraw};
-use prism_capture::{self as pc, Recorder, Recording};
-use prism_core::affinity::Pinned;
-use prism_core::guard;
+use prism_bench::{self as pb, Cell, Context, Kept, Unread, UnreadCell, UnreadDraw};
+use prism_capture as pc;
 use prism_core::log::{self, Level};
+use prism_core::paths;
 use prism_core::tools;
-use prism_core::user;
 use prism_host::{Cpus, Governors};
 use prism_sched::SchedExt;
 use prism_work::Staged;
 
 use crate::bench::{self, Up};
+use crate::draw::{Draws, Placed};
 use crate::maps;
-use crate::words;
+use crate::words::{self, Flag};
 
-const USAGE: &str = "usage: prism vm inside BENCH.toml --into DIR [OPTIONS]
+const USAGE_HEAD: &str = "usage: prism vm inside BENCH.toml --into DIR [OPTIONS]
 
   One arm's pass over a bench file's cells on the machine as it stands, under whatever
   scheduler it runs, read by nothing: PRISM's own word to itself inside a ticket's guest,
   where prism vm run TICKET --bench starts it. Each cell's recorded draw and its timed runs
   are kept under DIR beside pass.json, the pass as the box that booted the guest reads it.
 
-options:
-      --cells LIST            these of the bench's cells
-      --iterations N          timed runs of each cell, the bench's own unless given
-      --probes LIST           montauk's probe sets each recorded draw arms beside its cell's own
-      --maps LIST             fields of the scheduler's BPF maps each run reads once a second
-                              beside its cell's own, each MAP or MAP.FIELD
-      --no-trace              no recorded draw
-      --scheduler-pid PID     the scheduler's process, whose name a draw's {scheduler} traces;
-                              the pass is refused where sched_ext runs none
-      --label NAME            the arm, in each reason a run gives
-      --draw-port DEVICE      where a draw's events leave by as montauk writes them, in the
-                              place of events.bin in its folder; repeatable, the first draw's
-                              first
-  -q, --quiet                 warnings and errors only
-  -v, --verbose               debug lines too
-  -h, --help                  this text
+options:";
 
+const USAGE_TAIL: &str = "
 exit status: 0 where the pass ran and is kept, whatever held in it, and 2 where it could not
 start.";
 
+#[derive(Default)]
 struct Asked {
     bench: PathBuf,
     into: PathBuf,
@@ -71,90 +55,71 @@ struct Asked {
     floor: Level,
 }
 
+/// Every option, in the usage text's order, and after them the one the
+/// usage line itself names.
+const FLAGS: &[Flag<Asked>] = &[
+    Flag::valued(&["--cells"], (), |a, v| words::set(&mut a.cells, v), "      --cells LIST            these of the bench's cells"),
+    Flag::valued(&["--iterations"], (), |a, v| words::set(&mut a.iterations, v.parse().ok().filter(|n| *n > 0).ok_or_else(|| format!("--iterations {v}: a whole number, 1 or more"))?), "      --iterations N          timed runs of each cell, the bench's own unless given"),
+    Flag::valued(&["--probes"], (), |a, v| pc::probe_sets(&v).map(|sets| a.probes = sets).map_err(|e| format!("--probes: {e}")), "      --probes LIST           montauk's probe sets each recorded draw arms beside its cell's own"),
+    Flag::valued(&["--maps"], (), |a, v| pb::map_words(&v).map(|maps| a.maps = maps).map_err(|e| format!("--maps: {e}")), "      --maps LIST             fields of the scheduler's BPF maps each run reads once a second
+                              beside its cell's own, each MAP or MAP.FIELD"),
+    Flag::alone(&["--no-trace"], (), |a| a.no_trace = true, "      --no-trace              no recorded draw"),
+    Flag::valued(&["--scheduler-pid"], (), |a, v| words::set(&mut a.scheduler_pid, v.parse().map_err(|_| format!("--scheduler-pid {v}: a process's number"))?), "      --scheduler-pid PID     the scheduler's process, whose name a draw's {scheduler} traces;
+                              the pass is refused where sched_ext runs none"),
+    Flag::valued(&["--label"], (), |a, v| words::set(&mut a.label, v), "      --label NAME            the arm, in each reason a run gives"),
+    Flag::valued(&["--draw-port"], (), |a, v| words::add(&mut a.ports, PathBuf::from(v)), "      --draw-port DEVICE      where a draw's events leave by as montauk writes them, in the
+                              place of events.bin in its folder; repeatable, the first draw's
+                              first"),
+    Flag::alone(&["-q", "--quiet"], (), |a| a.floor = Level::Warn, "  -q, --quiet                 warnings and errors only"),
+    Flag::alone(&["-v", "--verbose"], (), |a| a.floor = Level::Debug, "  -v, --verbose               debug lines too"),
+    Flag::help(&["-h", "--help"], (), "  -h, --help                  this text"),
+    Flag::valued(
+        &["--into"],
+        (),
+        |a, v| {
+            a.into = PathBuf::from(v);
+            Ok(())
+        },
+        "",
+    ),
+];
+
+fn usage() -> String {
+    format!("{USAGE_HEAD}\n{}\n{USAGE_TAIL}", words::lines(FLAGS))
+}
+
 fn parse(args: &[OsString]) -> Result<Option<Asked>, String> {
-    let mut a = Asked {
-        bench: PathBuf::new(),
-        into: PathBuf::new(),
-        cells: None,
-        iterations: None,
-        probes: Vec::new(),
-        maps: Vec::new(),
-        no_trace: false,
-        scheduler_pid: None,
-        label: None,
-        ports: Vec::new(),
-        floor: Level::Info,
-    };
-    let (mut bench, mut into) = (None, None);
+    let mut a = Asked::default();
+    let mut bench = None;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         let text = arg.to_str().ok_or_else(|| format!("{} is not UTF-8", arg.to_string_lossy()))?;
-        let (flag, written) = words::option(text);
-        let mut value = |name: &str| words::value(name, written, &mut rest);
-        match flag {
-            "-h" | "--help" => return Ok(None),
-            "-q" | "--quiet" => a.floor = Level::Warn,
-            "-v" | "--verbose" => a.floor = Level::Debug,
-            "--into" => into = Some(PathBuf::from(value(flag)?)),
-            "--cells" => a.cells = Some(value(flag)?),
-            "--iterations" => {
-                let given = value(flag)?;
-                a.iterations = Some(given.parse().ok().filter(|n| *n > 0).ok_or_else(|| format!("--iterations {given}: a whole number, 1 or more"))?);
-            }
-            "--probes" => a.probes = pc::probe_sets(&value(flag)?).map_err(|e| format!("--probes: {e}"))?,
-            "--maps" => a.maps = pb::map_words(&value(flag)?).map_err(|e| format!("--maps: {e}"))?,
-            "--no-trace" => a.no_trace = true,
-            "--scheduler-pid" => {
-                let given = value(flag)?;
-                a.scheduler_pid = Some(given.parse().map_err(|_| format!("--scheduler-pid {given}: a process's number"))?);
-            }
-            "--label" => a.label = Some(value(flag)?),
-            "--draw-port" => a.ports.push(PathBuf::from(value(flag)?)),
-            f if f.starts_with('-') => return Err(format!("unknown option {f}")),
-            _ if bench.is_none() => bench = Some(PathBuf::from(text)),
-            w => return Err(format!("unexpected argument {w}")),
+        match words::read(FLAGS, text, &mut rest, &mut a)? {
+            Some(flag) if flag.helps() => return Ok(None),
+            Some(_) => {}
+            None if text.starts_with('-') => return Err(format!("unknown option {}", words::option(text).0)),
+            None if bench.is_none() => bench = Some(PathBuf::from(text)),
+            None => return Err(format!("unexpected argument {text}")),
         }
     }
     a.bench = bench.ok_or("inside takes a bench file")?;
-    a.into = into.ok_or("inside takes --into DIR, the folder the pass is kept in")?;
+    if a.into.as_os_str().is_empty() {
+        return Err("inside takes --into DIR, the folder the pass is kept in".into());
+    }
     if !a.probes.is_empty() && a.no_trace {
         return Err("--probes arms the recorded draws, which --no-trace takes away".into());
     }
     Ok(Some(a))
 }
 
-/// prism vm inside: Its exit code.
-pub fn run(args: &[OsString]) -> i32 {
-    let a = match parse(args) {
-        Ok(Some(a)) => a,
-        Ok(None) => {
-            println!("{USAGE}");
-            return 0;
-        }
-        Err(e) => {
-            let _ = writeln!(io::stderr(), "prism vm inside: {e}\n\n{USAGE}");
-            return 2;
-        }
-    };
-    log::set_floor(a.floor);
-    let _guard = guard::install();
-    if let Err(e) = guard::stop_with_parent() {
-        log::warn(format!("PRISM will not stop with its launcher: {e}"));
-    }
+/// prism vm inside.
+pub fn run(args: &[OsString]) -> crate::Ends {
+    let a = words::asked("prism vm inside", &usage(), parse(args))?;
+    let _guard = crate::open(false, Some(a.floor), None);
     crate::intro("vm inside", None);
-    let code = match pass(&a) {
-        Ok(()) => 0,
-        Err(e) => crate::setup_error(e),
-    };
+    let ends = pass(&a).map(|()| 0).map_err(crate::setup_error);
     log::finish();
-    code
-}
-
-/// The machine as its kernel shows it.
-fn machine(cpus: &Cpus) -> Result<Machine, String> {
-    let shape = cpus.shape().map_err(|e| format!("the online CPUs: {e}"))?;
-    let release = fs::read_to_string("/proc/sys/kernel/osrelease").map(|r| r.trim().to_string()).unwrap_or_default();
-    Ok(Machine { release, cpus: shape.cpus, threads: shape.threads, level: shape.level, caches: shape.caches, nodes: shape.nodes })
+    ends
 }
 
 /// What every run of the pass shares.
@@ -172,84 +137,43 @@ struct Pass<'a> {
     ports: &'a [PathBuf],
 }
 
-/// One recorded draw of `cell` into `at`, the pass's `nth` from 0: Its rest,
-/// montauk up under the cell's own trace table, the cell's drawn form run
-/// once and montauk stopped past its quiet. None at a width too narrow for
-/// one.
+/// One recorded draw of `cell` into `at`, the pass's `nth` from 0: Its rest
+/// and its recording, with nothing of it read. None at a width too narrow
+/// for one.
 fn drawn(p: &Pass, cell: &Cell, ctx: &Context, at: &Path, nth: usize, title: &str, up: &mut Up) -> Result<Option<UnreadDraw>, String> {
     let (Some(montauk), Some(t)) = (p.montauk, &cell.trace) else { return Ok(None) };
-    let Some(taken) = t.load(ctx.cpus.len()) else {
-        log::info(format!("{title}: not recorded, {NARROW}"));
-        return Ok(None);
-    };
-    let (load, drain) = (&ctx.cpus[..taken], ctx.cpus[taken..].last().copied());
-    let beside_load = ctx.cpus.last().copied().filter(|_| t.pinned);
+    let Some(placed) = Placed::of(t, ctx.cpus, title) else { return Ok(None) };
     let unrun = |failures: Vec<String>| Kept::of(&pb::Run { failures, ..pb::Run::default() }, at, p.root, None);
-    let mut d = UnreadDraw { load: load.len(), drain, pinned: beside_load, ..UnreadDraw::default() };
+    let mut d = UnreadDraw { load: placed.load.len(), drain: placed.drain, pinned: placed.pinned, ..UnreadDraw::default() };
     if let Err(why) = pb::rest(cell, &mut up.asked(p.sx, p.label)) {
         d.ran = unrun(vec![why])?;
         return Ok(Some(d));
     }
-    let mut spec = Recorder::new(montauk, bench::pattern(&t.pattern, up.comm(), ctx.vars));
-    spec.classes = t.classes.clone();
-    spec.sched_detail = t.sched_detail;
-    spec.probes = t.probes.iter().chain(p.probes.iter().filter(|set| !t.probes.contains(set))).cloned().collect();
-    spec.syscalls = t.syscalls.clone();
-    spec.cpus = drain.or(beside_load).map(|c| vec![c]);
-    if !p.ports.is_empty() {
-        let Some(port) = p.ports.get(nth) else {
-            d.not_recorded = Some(format!("no port is left for its capture to leave by: The pass was given {} and this is its draw {}", p.ports.len(), nth + 1));
-            d.ran = unrun(Vec::new())?;
-            return Ok(Some(d));
-        };
-        spec.stream = Some(port.clone());
-        d.stream = Some(nth);
+    let port = p.ports.get(nth).map(PathBuf::as_path);
+    if port.is_none() && !p.ports.is_empty() {
+        d.not_recorded = Some(format!("no port is left for its capture to leave by: The pass was given {} and this is its draw {}", p.ports.len(), nth + 1));
+        d.ran = unrun(Vec::new())?;
+        return Ok(Some(d));
     }
-    let on = match (drain, beside_load) {
-        (Some(c), _) => format!(", montauk alone on cpu{c}"),
-        (None, Some(c)) => format!(", montauk on cpu{c}"),
-        (None, None) => String::new(),
-    };
-    log::info(format!("{title}: recording one draw, its load on {} CPUs{on}", load.len()));
-    // PRISM keeps off montauk's CPU with the draw's load.
-    let pinned = match drain.map(|_| Pinned::to(load)) {
-        Some(Err(e)) => {
-            log::warn(format!("{title}: PRISM may run on montauk's CPU: {e}"));
-            None
-        }
-        pinned => pinned.and_then(Result::ok),
-    };
+    d.stream = port.map(|_| nth);
+    placed.open(title, "");
     d.beside = prism_core::threads_beside().into_iter().collect();
-    let recording = match Recording::start(&spec, at, None) {
-        Ok(recording) => recording,
-        Err(e) if e.kind() == io::ErrorKind::Interrupted => guard::halt(),
-        Err(e) => {
-            drop(pinned);
-            log::error(format!("{title}, draw: not recorded: {e}"));
-            d.not_recorded = Some(e.to_string());
+    let draws = Draws { montauk, sx: p.sx, governors: p.governors, probes: p.probes, maps: p.maps, bpf_lines: false, me: None, label: p.label };
+    let recorded = match draws.record(cell, &placed, ctx, at, port, title, up) {
+        Ok(recorded) => recorded,
+        Err(why) => {
+            log::error(format!("{title}, draw: not recorded: {why}"));
+            d.not_recorded = Some(why);
             d.ran = unrun(Vec::new())?;
             return Ok(Some(d));
         }
     };
-    let said_log = recording.log.clone();
-    let draw_ctx = Context { cpus: load, mask: drain.is_some().then_some(load), ..*ctx };
-    let reading = maps::start(&cell.mapped(p.maps), p.sx, at, None, title);
-    let (run, left, read) = {
-        let mut asked = up.asked(p.sx, p.label);
-        let run = bench::run_governed(p.governors, &cell.drawn(), &draw_ctx, at, &mut asked);
-        (run, asked.first, reading.map(|reading| reading.stop(title)).unwrap_or_default())
-    };
-    let ended = recording.stop(if cell.starts() { pc::QUIET } else { Duration::ZERO });
-    drop(pinned);
-    if ended.code != Some(0) {
-        log::warn(format!("{title}: montauk {ended} on its stop ({})", said_log.display()));
-        d.montauk = Some(ended.to_string());
-    }
-    for f in &run.failures {
+    recorded.said_stop(title);
+    for f in &recorded.run.failures {
         log::error(format!("{title}, draw: {f}"));
     }
-    let gone = left.or_else(|| up.gone(p.sx));
-    d.ran = Kept::of(&run, at, p.root, gone)?.with_maps(&read, p.root)?;
+    d.ran = Kept::of(&recorded.run, at, p.root, recorded.gone)?.with_maps(&recorded.read, p.root)?;
+    d.montauk = recorded.montauk;
     log::info(format!("{title}: drawn, {}", at.display()));
     Ok(Some(d))
 }
@@ -265,13 +189,13 @@ fn pass(a: &Asked) -> Result<(), String> {
     }
     let traced = !a.no_trace && cells.iter().any(|c| c.trace.is_some());
     let montauk = match traced {
-        true => Some(tools::on_path("montauk").ok_or("the recorded draws need montauk, and no montauk is on PATH: run with --no-trace")?),
+        true => Some(tools::montauk("The recorded draws need it, so run with --no-trace")?),
         false => None,
     };
-    let staged = Staged::stage(&user::runtime().join("bin")).map_err(|e| format!("the workloads did not stage: {e}"))?;
+    let staged = Staged::stage(&paths::workloads()).map_err(|e| format!("the workloads did not stage: {e}"))?;
     let cpus = Cpus::system();
     let online = cpus.online().map_err(|e| format!("the online CPUs: {e}"))?;
-    let machine = machine(&cpus)?;
+    let machine = bench::machine(&cpus)?;
     log::info(format!("MACHINE: {}", machine.said()));
     let sx = SchedExt::system();
     let comm = a.scheduler_pid.and_then(|pid| match fs::read_to_string(format!("/proc/{pid}/comm")) {

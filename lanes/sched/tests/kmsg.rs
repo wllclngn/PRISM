@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use common::{SEEN, fixture, seen_after};
 use prism_core::child;
-use prism_sched::{Event, KernelLog, Summary, Watch, classify, ejected_marker, redact_task};
+use prism_core::kmsg::{Event, Summary, classify, redact_task};
+use prism_sched::{KernelLog, Watch, ejected_marker};
 
 /// A runnable task stall as the kernel logs it, its disable first and the
 /// stalled task after.
@@ -92,21 +93,23 @@ fn a_watch_keeps_the_first_crash_and_every_message() {
     let clean = "sched_ext: BPF scheduler \"scx_one\" disabled (unregistered from user space)";
     append(&path, &record(1, clean));
     assert_eq!(watch.check().unwrap(), None, "a clean disable is no crash");
-    assert_eq!(watch.disable(), Some(clean));
 
     let fault = "sched_ext: BPF scheduler \"scx_one\" disabled (runtime error)";
     append(&path, &record(2, fault));
     append(&path, &record(3, STALL_DISABLED));
     assert_eq!(watch.check().unwrap(), Some(fault), "the first crash is kept");
     assert_eq!(watch.crash(), Some(fault));
-    assert_eq!(watch.messages().len(), 3);
+    let saved = path.with_file_name("dmesg.log");
+    assert_eq!(watch.save(&saved, "scx_one", None).unwrap().messages, 3);
 
     let stalled = fixture("kmsg-stall").join("kmsg");
     fs::write(&stalled, "").unwrap();
     let mut watch = Watch::open(&stalled).unwrap();
     append(&stalled, &(record(1, STALL_DISABLED) + &record(2, STALL_TASK)));
     assert_eq!(watch.check().unwrap(), Some(STALL_DISABLED), "a stall's crash is its disable, which names no task");
-    assert_eq!(watch.messages(), [STALL_DISABLED, STALL_TASK]);
+    let saved = stalled.with_file_name("dmesg.log");
+    watch.save(&saved, "scx_one", None).unwrap();
+    assert_eq!(fs::read_to_string(&saved).unwrap(), format!("{STALL_DISABLED}\n{STALL_TASK}\n"));
 }
 
 #[test]

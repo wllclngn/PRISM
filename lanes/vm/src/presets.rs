@@ -112,7 +112,7 @@ fn constant(line: &str) -> &str {
 /// The presets `words` name under `root`, each a file or a folder every
 /// *.json of which is one, in the order of their names, for a scheduler that
 /// loads `objects`.
-pub fn read(root: &Path, words: &[String], objects: &[&[u8]]) -> Result<Vec<Preset>, String> {
+pub fn presets_under(root: &Path, words: &[String], objects: &[&[u8]]) -> Result<Vec<Preset>, String> {
     let lengths: BTreeSet<String> = objects.iter().flat_map(|object| resizable(object)).collect();
     let mut found: Vec<Preset> = Vec::new();
     for word in words {

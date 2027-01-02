@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use prism_core::guard::{self, Cleanup, Replay, Stage, Undo};
 use prism_core::log;
 
-pub const ROOT: &str = "/sys/devices/system/cpu";
+pub const CPU_ROOT: &str = "/sys/devices/system/cpu";
 
 /// The CPUs a kernel list such as `0-3,8,10-11` names, in its order.
 pub fn parse_list(text: &str) -> Vec<u32> {
@@ -25,6 +25,14 @@ pub fn parse_list(text: &str) -> Vec<u32> {
         }
     }
     cpus
+}
+
+/// The CPU's model as the text of /proc/cpuinfo names it, the first it
+/// names: None where the kernel names none, as where each CPU says only its
+/// parts.
+pub fn model(cpuinfo: &str) -> Option<String> {
+    let named = |line: &str| line.split_once(':').filter(|(key, _)| key.trim() == "model name").map(|(_, name)| name.trim().to_string());
+    cpuinfo.lines().find_map(named).filter(|name| !name.is_empty())
 }
 
 /// The widths a sweep runs at: Each power of two from 2 to 64 the box
@@ -63,7 +71,7 @@ pub struct Shape {
 
 impl Cpus {
     pub fn system() -> Cpus {
-        Cpus::at(ROOT)
+        Cpus::at(CPU_ROOT)
     }
 
     pub fn at(root: impl Into<PathBuf>) -> Cpus {
@@ -140,18 +148,65 @@ impl Cpus {
         fs::write(self.online_file(cpu), if online { "1" } else { "0" })
     }
 
+    /// The online CPUs by socket, each socket's in their order and the
+    /// sockets in the order of their first CPU. The kernel shows a CPU's
+    /// socket only while it is online, and CPUs it shows none for are one
+    /// socket's.
+    pub fn sockets(&self) -> io::Result<Vec<Vec<u32>>> {
+        let mut by_id: Vec<(String, Vec<u32>)> = Vec::new();
+        for cpu in self.online()? {
+            let id = fs::read_to_string(self.root.join(format!("cpu{cpu}/topology/physical_package_id"))).map(|id| id.trim().to_string()).unwrap_or_default();
+            match by_id.iter_mut().find(|(known, _)| *known == id) {
+                Some((_, cpus)) => cpus.push(cpu),
+                None => by_id.push((id, vec![cpu])),
+            }
+        }
+        Ok(by_id.into_iter().map(|(_, cpus)| cpus).collect())
+    }
+
+    /// The CPUs a width across sockets keeps, the first `each` of each of
+    /// the first `sockets`: An error that says what the box lacks where it
+    /// has not so many. Sockets count from 0.
+    pub fn across(&self, sockets: usize, each: usize) -> io::Result<Vec<u32>> {
+        let by_socket = self.sockets()?;
+        if by_socket.len() < sockets {
+            return Err(io::Error::other(format!("this box shows {} socket{}", by_socket.len(), if by_socket.len() == 1 { "" } else { "s" })));
+        }
+        let mut kept = Vec::with_capacity(sockets * each);
+        for (at, socket) in by_socket.iter().take(sockets).enumerate() {
+            match socket.get(..each) {
+                Some(first) => kept.extend(first),
+                None => return Err(io::Error::other(format!("socket {at} has {} CPUs online", socket.len()))),
+            }
+        }
+        Ok(kept)
+    }
+
     /// Keep the first `n` possible CPUs online and take the rest offline. A
     /// CPU already offline is left as found. The CPUs taken come back when
     /// the width is restored or dropped, and on every way out: The journal
     /// holds each one's return before it goes.
     pub fn width(&self, n: usize) -> io::Result<Width> {
-        let possible = self.possible()?;
+        let past: Vec<u32> = self.possible()?.into_iter().skip(n).collect();
+        self.without(past, n)
+    }
+
+    /// The same for a width that reaches across sockets: The CPUs `across`
+    /// names stay online, and every other goes.
+    pub fn width_across(&self, sockets: usize, each: usize) -> io::Result<Width> {
+        let kept = self.across(sockets, each)?;
+        let rest: Vec<u32> = self.possible()?.into_iter().filter(|cpu| !kept.contains(cpu)).collect();
+        self.without(rest, kept.len())
+    }
+
+    /// A width of `n` CPUs: Each of `rest` that is online taken offline.
+    fn without(&self, rest: Vec<u32>, n: usize) -> io::Result<Width> {
         let cpus = self.clone();
         let label = format!("width of {n} CPUs");
-        let going: Vec<u32> = possible.iter().skip(n).copied().filter(|&cpu| cpus.is_online(cpu)).collect();
+        let going: Vec<u32> = rest.into_iter().filter(|&cpu| cpus.is_online(cpu)).collect();
         let replay: Vec<Replay> =
             going.iter().map(|&cpu| Replay::Write { path: cpus.online_file(cpu), value: "1".to_string() }).collect();
-        let (taken, cleanup) = guard::hold_with(Stage::Host, &label, &replay, || {
+        let ((), cleanup) = guard::hold_with(Stage::Host, &label, &replay, || {
             let mut taken = Vec::new();
             for &cpu in &going {
                 if let Err(e) = cpus.set_online(cpu, false) {
@@ -160,11 +215,11 @@ impl Cpus {
                 }
                 taken.push(cpu);
             }
-            let (back, list) = (cpus.clone(), taken.clone());
-            let undo: Undo = Box::new(move || bring_back(&back, &list));
-            Ok((taken, undo))
+            let back = cpus.clone();
+            let undo: Undo = Box::new(move || bring_back(&back, &taken));
+            Ok(((), undo))
         })?;
-        Ok(Width { taken, cleanup: Some(cleanup) })
+        Ok(Width { cleanup: Some(cleanup) })
     }
 }
 
@@ -179,22 +234,17 @@ fn bring_back(cpus: &Cpus, taken: &[u32]) {
 /// A run's width: The CPUs it took offline, brought back when it is restored
 /// or dropped.
 pub struct Width {
-    taken: Vec<u32>,
     cleanup: Option<Cleanup>,
 }
 
 impl Width {
-    pub fn taken(&self) -> &[u32] {
-        &self.taken
-    }
-
     pub fn restore(mut self) {
         self.put_back();
     }
 
     fn put_back(&mut self) {
         if let Some(cleanup) = self.cleanup.take() {
-            guard::run(cleanup);
+            guard::undo_now(cleanup);
         }
     }
 }

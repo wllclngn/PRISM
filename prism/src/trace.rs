@@ -40,7 +40,7 @@ impl Tracer {
     /// What a trace needs is asked for ahead of the first step.
     pub fn new(folder: &Path, me: &User) -> Result<Tracer, String> {
         let on_path = |program: &str| tools::on_path(program).ok_or_else(|| format!("prism suite trace takes {program}, which is not on PATH"));
-        let (montauk, env) = (on_path("montauk")?, on_path("env")?);
+        let (montauk, env) = (tools::montauk("prism suite trace records each step with it")?, on_path("env")?);
         on_path(SUBLIMATION)?;
         Ok(Tracer { montauk: montauk.into_os_string(), env, folder: folder.to_path_buf(), me: me.clone(), seen: Mutex::new(BTreeMap::new()) })
     }
@@ -111,7 +111,7 @@ impl Tracer {
         };
         let (reads, both) = (shared(&touched)?, shared(&wrote)?);
         let traced: BTreeMap<usize, &BTreeSet<String>> = steps.iter().zip(&touches).map(|((at, _), files)| (*at, files)).collect();
-        let found = trace::found(suite, &traced, &reads, &both);
+        let found = trace::findings(suite, &traced, &reads, &both);
         for finding in &found {
             match finding.missing() {
                 true => log::warn(finding.said(suite)),

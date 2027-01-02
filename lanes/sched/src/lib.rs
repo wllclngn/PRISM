@@ -13,6 +13,6 @@ pub mod maps;
 mod sysfs;
 pub mod unit;
 
-pub use kmsg::{DEVICE as KMSG, Event, KernelLog, Summary, Watch, classify, ejected_marker, redact_task};
+pub use kmsg::{DEVICE as KMSG, KernelLog, Watch, ejected_marker};
 pub use load::{Eevdf, LoadError, LoadSpec, Loaded, Record, Unloaded, eevdf, load, program_refusal, unload};
-pub use sysfs::{ROOT as SYSFS_ROOT, SchedExt};
+pub use sysfs::{SYSFS_ROOT, SchedExt};

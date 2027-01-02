@@ -4,7 +4,7 @@ use std::fs;
 use std::process::Command;
 
 use common::fixture;
-use prism_vm::sha256::{self, Sha256};
+use prism_core::sha256::{self, Sha256};
 
 /// Bytes with no period a block's length divides.
 fn bytes(len: usize) -> Vec<u8> {

@@ -12,13 +12,13 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime};
 
-use common::{MKFS, QEMU, QEMU_IMG, archive, as_helper, fixture, kept, printed, rig, role, said, signal, stand_in};
+use common::{MKFS, QEMU, QEMU_IMG, archive, as_helper, fixture, kept, load_ticket, printed, rig, role, said, signal, stand_in};
 use prism_core::user::User;
-use prism_core::{SIGKILL, SIGTERM, guard, journal};
+use prism_core::{SIGKILL, SIGTERM, guard, journal, sha256};
 use prism_vm::boot::Fault;
 use prism_vm::cells::{self, Cell, Inside};
 use prism_vm::image::INIT;
-use prism_vm::{Ticket, guest, kernels, load_ticket, schedulers, sha256};
+use prism_vm::{Ticket, guest, kernels, schedulers};
 use serde_json::{Map, Value, json};
 
 const KERNEL: &str = "k.7-3";
@@ -195,7 +195,7 @@ fn helper() {
         let root = cells::root(&t, KERNEL, SCHEDULER, &rig);
         let now = SystemTime::now();
         for at in [now, now + Duration::from_secs(1)] {
-            let taken = root.join(format!("{}-rep{rep}", prism_vm::rig::stamp(at)));
+            let taken = root.join(format!("{}-rep{rep}", prism_core::log::stamp_utc(at)));
             fs::create_dir_all(&taken).unwrap();
             println!("TAKEN {}", taken.display());
         }
@@ -313,12 +313,6 @@ fn the_machine_a_cell_boots_is_the_tickets() {
         Err(Fault::Setup(why)) => assert_eq!(why, format!("{TICKET}: [run] mem 2M cannot be split over 3 NUMA nodes")),
         other => panic!("a megabyte a node at least: {:?}", other.map(|g| g.machine.memory)),
     }
-    t.run.mem = "4G".into();
-    t.run.kvm = false;
-    match cells::guest(&t, &kernel, &initrd, "c", &capture) {
-        Err(Fault::Setup(why)) => assert_eq!(why, format!("{TICKET}: [run] kvm = false asks for TCG, and PRISM boots every guest under KVM")),
-        other => panic!("no TCG: {:?}", other.map(|g| g.machine.memory)),
-    }
 
     // A cell's capture has a file of its own with PRISM's heavy captures,
     // named as the guest's first process is told its cell.
@@ -378,15 +372,15 @@ fn a_cell_boots_its_kernel_and_image_and_keeps_what_the_guest_sent() {
     assert_eq!(read("files/a-name-with-a-slash"), b"x", "a sent name never steps out of the folder");
 
     // The effective ticket is beside the run, and reads as a ticket.
-    let spec = load_ticket(&run.join("spec.toml"), Path::new("/nonexistent")).expect("spec.toml is a ticket");
-    assert_eq!((spec.id.as_str(), spec.run.smp, spec.run.mem.as_str(), spec.run.phases.join(",")), (TICKET, 2, "1G", "attach,strand,detach".to_string()));
+    let effective = load_ticket(&run.join("ticket.toml"), Path::new("/nonexistent")).expect("ticket.toml is a ticket");
+    assert_eq!((effective.id.as_str(), effective.run.smp, effective.run.mem.as_str(), effective.run.phases.join(",")), (TICKET, 2, "1G", "attach,strand,detach".to_string()));
 
     // cell.json was there before the guest ran, naming what went into the
     // run and nothing of its end.
     let before: Value = serde_json::from_slice(&fs::read(dir.join("state/cell-at-boot.json")).unwrap()).unwrap();
     assert_eq!(kept(&dir, "folder-at-boot").len(), 1);
     let there: Vec<String> = kept(&dir, "folder-at-boot")[0].split(' ').map(String::from).collect();
-    assert!(there.contains(&"cell.json".to_string()) && there.contains(&"spec.toml".to_string()), "{there:?}");
+    assert!(there.contains(&"cell.json".to_string()) && there.contains(&"ticket.toml".to_string()), "{there:?}");
     assert_eq!((&before["reason"], &before["seconds"]), (&json!("running"), &json!(0.0)));
     assert!(before.get("qemu").is_none() && before.get("records").is_none() && before.get("wall_seconds").is_none(), "{before:#}");
 
@@ -399,7 +393,7 @@ fn a_cell_boots_its_kernel_and_image_and_keeps_what_the_guest_sent() {
     assert!(stamped(&format!("{}-rep0", cell["started"].as_str().unwrap()), 0), "{}", cell["started"]);
     assert_eq!(
         cell["run"],
-json!({"smp": 2, "threads": 2, "sockets": 1, "numa": 1, "mem": "1G", "duration": 20, "reps": 1, "phases": ["attach", "strand", "detach"], "attach_hold_s": 0, "timeout": 1800, "stall_s": 180, "pin_vcpus": false, "kvm": true, "append": "", "scratch": {"fs": "ext4", "iops": 0}})
+json!({"smp": 2, "threads": 2, "sockets": 1, "numa": 1, "mem": "1G", "duration": 20, "reps": 1, "phases": ["attach", "strand", "detach"], "attach_hold_s": 0, "timeout": 1800, "stall_s": 180, "pin_vcpus": false, "append": "", "scratch": {"fs": "ext4", "iops": 0}})
     );
     let (kernel, _, identity) = built(&dir);
     assert_eq!(cell["kernel_identity"], Value::Object(kernel.identity.clone()), "the build's record, which names the image and the release itself");
@@ -470,7 +464,7 @@ json!({"smp": 2, "threads": 2, "sockets": 1, "numa": 1, "mem": "1G", "duration":
     assert!(!run.join("analyze.json.part").exists() && !run.join("analyze.err").exists(), "nothing of the analysis is left half made");
 
     // The folder reads again as the run it was.
-    let again = cells::load(&run);
+    let again = cells::read_run(&run);
     assert_eq!((again.ticket.as_str(), again.kernel.as_str(), again.scheduler.as_str(), again.rep), (TICKET, KERNEL, SCHEDULER, 0));
     assert_eq!((again.reason.as_str(), again.seconds, again.dir.as_path()), ("clean-exit", seconds, run.as_path()));
     assert!(again.records.complete && again.records.kvs == 3 && again.records.get("uname.release") == "7.3.8-test");
@@ -505,7 +499,7 @@ fn the_records_come_over_the_serial_port_where_the_kernel_has_no_virtio_console(
     assert!(kept(&dir, "montauk.log").is_empty(), "this box's montauk has nothing to read");
     assert!(!run.join("analyze.json").exists() && cell.get("analyze").is_none() && cell.get("analyze_error").is_none(), "{cell:#}");
     assert!(!cells::capture_file(&ticket(&dir), &rig(&dir), "k.7-3__stock__rep4").exists());
-    assert_eq!(cells::load(&run).rep, 4);
+    assert_eq!(cells::read_run(&run).rep, 4);
 }
 
 #[test]
@@ -699,7 +693,7 @@ fn a_guest_that_never_ran_is_recorded_as_one_and_its_fault_returned() {
     assert!(cell["error"].as_str().unwrap().contains("the stand-in cannot open its kernel"), "{}", cell["error"]);
     assert!(cell["wall_seconds"].is_number() && cell.get("records").is_none() && cell.get("qemu").is_none(), "{cell:#}");
     assert!(!dir.join("rig/cache/guests").join("k.7-3__stock__rep0").exists(), "its disk is gone as any run's");
-    let again = cells::load(run);
+    let again = cells::read_run(run);
     assert_eq!((again.reason.as_str(), again.seconds, again.records.complete), (cells::UNSTARTED, 0.0, false));
 }
 
@@ -738,17 +732,17 @@ fn a_folder_reads_as_the_run_it_was_however_far_the_host_got() {
     // cell's end: The boot's own word stands.
     let running = json!({"ticket": TICKET, "kernel": KERNEL, "scheduler": SCHEDULER, "rep": 2, "reason": "running", "seconds": 0.0});
     let reaped = make("20261222-010203Z-rep2", Some(running.clone()), Some("stall 12.5\n"));
-    let ran = cells::load(&reaped);
+    let ran = cells::read_run(&reaped);
     assert_eq!((ran.reason.as_str(), ran.seconds, ran.rep), ("stall", 12.5, 2));
     // Stopped mid-boot, with no word at all, or one that is no word.
     let unreaped = make("20261222-010204Z-rep3", Some(running), None);
-    assert_eq!((cells::load(&unreaped).reason.as_str(), cells::load(&unreaped).seconds), ("interrupted", 0.0));
+    assert_eq!((cells::read_run(&unreaped).reason.as_str(), cells::read_run(&unreaped).seconds), ("interrupted", 0.0));
     let garbled = make("20261222-010205Z-rep0", Some(json!({"reason": ""})), Some("clean-exit\n"));
-    assert_eq!(cells::load(&garbled).reason, "interrupted");
+    assert_eq!(cells::read_run(&garbled).reason, "interrupted");
     // A folder with no cell.json is named by where it lies.
     let bare = make("20261222-010206Z-rep7", None, Some("clean-exit 31.0\n"));
     fs::write(bare.join(cells::RESULTS), [kv("uname.release", "7.3.8-test"), END.to_vec()].concat()).unwrap();
-    let ran = cells::load(&bare);
+    let ran = cells::read_run(&bare);
     assert_eq!((ran.ticket.as_str(), ran.kernel.as_str(), ran.scheduler.as_str(), ran.rep), ("sched-ext-scx-1", KERNEL, SCHEDULER, 7));
     assert_eq!((ran.reason.as_str(), ran.seconds, ran.records.complete, ran.records.get("uname.release")), ("clean-exit", 31.0, true, "7.3.8-test"));
 

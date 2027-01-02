@@ -7,9 +7,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use prism_core::child::Ended;
+use prism_core::log::listed;
+use prism_core::table;
 
 use crate::graph::{Picked, Suite};
-use crate::listed;
 use crate::run::Verdict;
 
 /// One step as it came out.
@@ -73,6 +74,12 @@ pub struct Run<'a> {
     /// How long it ran, its waits for the box left out.
     pub took: Duration,
     pub waited: Duration,
+    /// What else took the CPUs beside the steps, as the run says it: None
+    /// where that is unread or no step ran.
+    pub beside: Option<&'a str>,
+    /// What the steps left behind, as the run says it: None where that is
+    /// unread or no step ran.
+    pub left: Option<&'a str>,
 }
 
 /// `length` in seconds, to a tenth.
@@ -82,7 +89,7 @@ pub fn seconds(length: Duration) -> String {
 
 /// The report: What failed and what did not run for it, then every step,
 /// then the reason of each that is no plain pass.
-pub fn text(r: &Run) -> String {
+pub fn run_text(r: &Run) -> String {
     let name = |o: &Outcome| r.suite.name(o.step);
     let mut projects: Vec<&str> = Vec::new();
     for at in &r.picked.steps {
@@ -100,6 +107,12 @@ pub fn text(r: &Run) -> String {
     fact("SECONDS", seconds(r.took));
     if r.waited >= Duration::from_secs(1) {
         fact("WAITED", format!("{} for the box", seconds(r.waited)));
+    }
+    if let Some(beside) = r.beside {
+        fact("OTHER WORK", beside.to_string());
+    }
+    if let Some(left) = r.left {
+        fact("LEFT BEHIND", left.to_string());
     }
     let left: Vec<String> = r.picked.steps.iter().filter(|at| !r.outcomes.iter().any(|o| o.step == **at)).map(|at| r.suite.name(*at)).collect();
     if !left.is_empty() {
@@ -119,7 +132,7 @@ pub fn text(r: &Run) -> String {
     }
     out.push(String::new());
     let rows: Vec<[String; 3]> = r.outcomes.iter().map(|o| [name(o), o.verdict.to_string(), o.took.map_or_else(|| "--".into(), seconds)]).collect();
-    out.extend(table(["STEP", "VERDICT", "SECONDS"], &rows));
+    out.extend(table::report(&["STEP", "VERDICT", "SECONDS"], &rows));
     // What failed stands above with what did not run for it.
     let stands = |o: &&Outcome| !o.cause.is_some_and(|cause| r.outcomes.iter().any(|root| root.step == cause && root.verdict.failed()));
     for (title, verdict) in [("WARNED", Verdict::Warn), ("SKIPPED", Verdict::Skip), ("HELD", Verdict::Held)] {
@@ -159,21 +172,4 @@ fn counted(outcomes: &[Outcome]) -> String {
     let of = |verdict: Verdict| outcomes.iter().filter(|o| o.verdict == verdict).count();
     let said: Vec<String> = ways.iter().filter(|(verdict, _)| of(*verdict) > 0).map(|(verdict, word)| format!("{} {word}", of(*verdict))).collect();
     if said.is_empty() { "none ran".into() } else { said.join(", ") }
-}
-
-/// A table as every report of PRISM's lays one out: The first column
-/// left-justified, 28 wide or as its longest label, and every other
-/// right-justified, 10 wide or as its widest cell.
-pub fn table<const N: usize>(header: [&str; N], rows: &[[String; N]]) -> Vec<String> {
-    let wide = |c: usize, least: usize| rows.iter().map(|row| row[c].chars().count()).chain([header[c].chars().count()]).max().unwrap_or(0).max(least);
-    let label = wide(0, 27) + 1;
-    let line = |cells: &[&str]| {
-        let mut said = format!("{:<label$}", cells[0]);
-        for (c, cell) in cells.iter().enumerate().skip(1) {
-            said.push_str(&format!(" {cell:>w$}", w = wide(c, 10)));
-        }
-        said.trim_end().to_string()
-    };
-    let shown = rows.iter().map(|row| line(&row.each_ref().map(String::as_str)));
-    std::iter::once(line(&header)).chain(shown).collect()
 }

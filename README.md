@@ -14,7 +14,7 @@ PRISM began as the Python harness of [PANDEMONIUM](https://github.com/wllclngn/P
 
 **Restoration.** A run can take CPUs offline, set the cpufreq governor, stop a systemd unit and swap the scheduler. The undo of each is journaled before the change is made, and every way out, a normal end, a panic or a signal, runs each undo once and in stages: The run's processes, then the scheduler, then the host's settings, since a scheduler's disable and CPU hotplug serialize on `cpu_hotplug_lock` and the two at once have deadlocked a kernel. SIGKILL runs nothing, so a watcher sleeps on the journal's lock from a cgroup of its own. The kernel releases that lock as PRISM dies, and the watcher does what the journal still holds. A pass on 12 CPUs, killed whole through `cgroup.kill` in the middle of a recording, had its CPUs, its governors and its scheduler back 0.19 seconds later. Where the watcher is gone too, the next run to start does the rest.
 
-**Containment.** Every child is started by `clone3` with `CLONE_INTO_CGROUP`, so it is born in a cgroup of its own and never moved there: A double fork, a new session and a daemon are all still inside. The start returns a pidfd that is held for the child's whole life. Every wait is on that descriptor and every signal goes through it, so none can reach a process that was given the same number later. What is left in the cgroup at a stop is named in the log and killed.
+**Containment.** Every child is started by `clone3` with `CLONE_INTO_CGROUP`, so it is born in a cgroup of its own and never moved there: A double fork, a new session and a daemon are all still inside. The start returns a pidfd that is held for the child's whole life. Every wait is on that descriptor and every signal goes through it, so none can reach a process that was given the same number later. What is left in the cgroup at a stop is named in the log and killed. What a command started outside it, a unit or a container it asked a daemon for, is named as the run ends, from two of montauk's readings of what is alive, and is yours to end.
 
 **The queue.** A place in the line is a file beside the lock. Every waiting run reads the same files and runs the same topological sort over them, so all of them reach one order and nothing has to coordinate it: Each run after what its `--after` names, `--later` behind the rest and arrival between. The run at the head sleeps on `flock(2)`, the others on an inotify watch of the folder and a pidfd of every run beside them, so one that is killed is out of the line as it dies. Who holds the machine is read from the kernel, off the holder's own open descriptors, and a `prism` started inside a held run goes under that hold. In its first night the line took 115 runs of nine projects. 64 of them waited, and started by themselves.
 
@@ -49,8 +49,8 @@ Every command takes `--help`, and `--json` puts one document on stdout with the 
 ## Requirements
 
 - Linux 6.9 or later on x86_64. Loading a scheduler takes a kernel built with `CONFIG_SCHED_CLASS_EXT=y`
-- Rust 1.89 or later and gcc, to build
-- montauk and sublimation, for recordings and statistics
+- Rust 1.89 or later and a C compiler that takes `-std=c23`, to build: gcc 14 or later, or clang 18 or later as `CC=clang`. A guest's programs are compiled by gcc
+- montauk 9.2.0 or later and the sublimation it installs, for recordings, statistics and what a run left behind
 - systemd, for a run started without root outside a desktop session
 - PipeWire, for the audio beside `media` and `pcpu`
 - QEMU, for guests
@@ -83,6 +83,7 @@ The rest are in [GUIDE.md](GUIDE.md).
 
 ## Attribution
 
+- The frame half of `media` is based off and adapted from work done by the developers at Igalia for scx_lavd, of [sched-ext/scx](https://github.com/sched-ext/scx): The task graph they measured on Proton games under sched_ext (LPC 2024, "Using sched_ext to improve frame rates on the SteamDeck", and LPC 2025, "Steps Towards a Gaming-Optimized Scheduler").
 - `fork_thread` is Rusty Russell's hackbench as `perf bench sched messaging` runs it.
 - `scx` runs `stress-ng`, by Colin Ian King, with the flags of [sched-ext/scx](https://github.com/sched-ext/scx)'s CI.
 - [veristat](https://github.com/libbpf/veristat) is libbpf's, built at a pinned commit. How a preset becomes its constants follows [cargo-veristat](https://github.com/likewhatevs/cargo-veristat).

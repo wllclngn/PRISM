@@ -104,7 +104,7 @@ pub enum Stand<'a> {
 }
 
 /// What `ran` says of `step`, and why where that is no plain pass.
-pub fn judged(step: &Step, ran: &Ran) -> (Verdict, String) {
+pub fn verdict(step: &Step, ran: &Ran) -> (Verdict, String) {
     let ended = match &ran.end {
         End::Exited(ended) => ended,
         End::TimedOut(_) => return (Verdict::Error, format!("past its limit of {}", timed(step.limit))),
@@ -131,7 +131,7 @@ pub fn typed(project: &Project, step: &Step) -> String {
 /// `stand` as the run stands to the box, where the step has to do with it. It
 /// starts through `through`, a program that becomes the words after its own,
 /// where one is given.
-pub fn run(project: &Project, step: &Step, me: &User, log: &Path, scratch: Option<&Path>, stand: Option<Stand>, through: Option<&Path>) -> Ran {
+pub fn run_step(project: &Project, step: &Step, me: &User, log: &Path, scratch: Option<&Path>, stand: Option<Stand>, through: Option<&Path>) -> Ran {
     let start = Instant::now();
     let mut waited = Duration::ZERO;
     let end = begun(project, step, me, log, scratch, through).and_then(|spawn| ended(spawn, step, me, stand, start, &mut waited)).unwrap_or_else(|e| {

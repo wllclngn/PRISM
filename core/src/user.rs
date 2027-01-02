@@ -10,6 +10,7 @@ use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, fchown, lchown};
 use std::path::{Component, Path, PathBuf};
 
+use crate::paths;
 use crate::sys;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,7 +69,7 @@ impl User {
             ("USER", OsString::from(&self.name)),
             ("LOGNAME", OsString::from(&self.name)),
         ];
-        let run = PathBuf::from(format!("/run/user/{}", self.uid));
+        let run = paths::user_run(self.uid);
         if run.is_dir() {
             env.push(("XDG_RUNTIME_DIR", run.into_os_string()));
         }
@@ -117,19 +118,6 @@ impl From<sys::Account> for User {
 
 pub fn is_root() -> bool {
     sys::euid() == 0
-}
-
-/// PRISM's own folder for what lasts no longer than the boot, as the user it
-/// acts as: Under /run for root and in the session's runtime directory for
-/// anyone else, or in the temporary one where the session names none.
-pub fn runtime() -> PathBuf {
-    if is_root() {
-        return PathBuf::from("/run/prism");
-    }
-    match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_absolute() && d.is_dir()) {
-        Some(run) => run.join("prism"),
-        None => std::env::temp_dir().join(format!("prism-{}", euid())),
-    }
 }
 
 /// The uid PRISM acts as.

@@ -109,7 +109,7 @@ fn file_header(line: &str) -> Option<(&str, usize, bool)> {
 }
 
 /// Read a stream.
-pub fn parse(data: &[u8]) -> Records {
+pub fn records_of(data: &[u8]) -> Records {
     let mut rec = Records::default();
     let n = data.len();
     let mut i = 0;

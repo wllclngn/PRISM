@@ -10,8 +10,8 @@
 #
 # The processes a cell launches as applications, the burst's storm, the
 # long-runners and the frame loops, each run --startup 0.014 first: 14ms of CPU
-# time, the start of the Python harness's python3 -c children, ahead of the
-# clock they are timed on.
+# time, what a small interpreted program's start takes, ahead of the clock
+# they are timed on.
 
 name = "scale"
 title = "SCALE"

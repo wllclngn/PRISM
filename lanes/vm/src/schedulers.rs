@@ -34,7 +34,7 @@ use crate::rig::{self, Rig, object};
 use crate::{Scheduler, reason, sha256, slug};
 
 /// What a kept cargo target was last built with.
-const TARGET_FACTS: &str = ".vm-matrix.json";
+const TARGET_FACTS: &str = ".prism.json";
 /// The environment that changes what cargo produces, keyed into a commit's
 /// build: Each a name or the head of one.
 const KEY_ENV: [&str; 5] = ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC", "CARGO_PROFILE_", "CARGO_BUILD_"];
@@ -523,7 +523,7 @@ fn preset(s: &Scheduler, root: &Path, objects: &[&[u8]], identity: &mut Map<Stri
     if s.presets.is_empty() {
         return Ok(());
     }
-    let read = presets::read(root, &s.presets, objects).map_err(|why| Fault::Setup(format!("{}: {why}", s.label)))?;
+    let read = presets::presets_under(root, &s.presets, objects).map_err(|why| Fault::Setup(format!("{}: {why}", s.label)))?;
     for p in read.iter().filter(|p| !p.left_out.is_empty()) {
         log::info(format!("{}: preset {} leaves out {}: A loader sizes that map, and veristat sizes none", s.label, p.name, p.left_out.join(", ")));
     }
@@ -647,7 +647,7 @@ fn source_repo(s: &Scheduler, rig: &Rig, me: &User, log_file: &Path) -> Result<P
         if why.is_none() && has(&clone, &s.commit, me) {
             // A ref keeps a later gc from pruning a commit fetched by its
             // SHA alone.
-            rig::step(rig::git(&clone, &["update-ref", &format!("refs/vm-matrix/{}", s.commit), &s.commit], me), log_file, rig::SMALL, "git update-ref")?;
+            rig::step(rig::git(&clone, &["update-ref", &format!("refs/prism/{}", s.commit), &s.commit], me), log_file, rig::SMALL, "git update-ref")?;
             return Ok(clone);
         }
         let last = prism_core::child::tail(log_file, 1);
@@ -849,7 +849,7 @@ fn made_record(s: &Scheduler, made: &Collected, target: &Path, pins: &[Value], t
         "toolchain": tools,
         "file_inputs": inputs,
         "log": log.display().to_string(),
-        "built": rig::stamp(SystemTime::now()),
+        "built": log::stamp_utc(SystemTime::now()),
     }));
     record.extend(made.info.clone());
     record

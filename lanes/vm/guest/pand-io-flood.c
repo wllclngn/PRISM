@@ -59,7 +59,8 @@ static void wait_if_quiesce(void)
     }
 }
 
-// O_DIRECT: aligned buffer, aligned 4K-multiple ops -- forces real block I/O.
+// O_DIRECT: An aligned buffer and aligned 4K-multiple ops, which force real
+// block I/O.
 static void issuer_direct(int id)
 {
     char path[256];
@@ -89,7 +90,7 @@ static void issuer_direct(int id)
     unlink(path);
 }
 
-// buffered write + fsync -- writeback + fsync-completion path.
+// A buffered write and an fsync: The writeback and fsync-completion path.
 static void issuer_fsync(int id)
 {
     char path[256];
@@ -113,7 +114,8 @@ static void issuer_fsync(int id)
     unlink(path);
 }
 
-// short-lived sub-issuers: fork, do K fsync ops, exit -- fork+I/O+wake churn.
+// Short-lived sub-issuers: Fork, K fsync ops and exit, a churn of fork, I/O
+// and wake.
 static void issuer_fork(int id)
 {
     while (now_ms() < g_deadline_ms) {

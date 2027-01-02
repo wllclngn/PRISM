@@ -6,7 +6,7 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 
-use common::{as_helper, fixture, logged, message, role};
+use common::{HELPER, as_helper, fixture, logged, message, role};
 use prism_core::carry;
 use prism_core::child::{self, Spawn};
 use prism_core::user::User;
@@ -44,7 +44,7 @@ fn helper() {
             carry::leave().expect("an environment left");
             println!("FILE {}", own_file().display());
             let err = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "helper", "--nocapture", "--test-threads=1", "--quiet"])
+                .args(HELPER)
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
                 .env("PRISM_TEST_ROLE", "take")

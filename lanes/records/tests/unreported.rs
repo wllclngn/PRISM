@@ -34,11 +34,16 @@ fn as_helper(role: &str, dir: &Path) -> Command {
 }
 
 /// A run that records until it is ended: The helper, once its draw is
-/// written.
+/// written. Its journal holds the folder once, however often the run named
+/// it.
 fn recording(dir: &Path) -> Child {
     let helper = as_helper("records", dir).spawn().unwrap();
     let written = wait_for(Duration::from_secs(20), Duration::from_millis(20), || draw(dir).is_file());
     assert!(written, "the run records");
+    let journals: Vec<PathBuf> = fs::read_dir(dir.join("prism/runs")).unwrap().flatten().map(|entry| entry.path()).collect();
+    assert_eq!(journals.len(), 1, "the run keeps one journal: {journals:?}");
+    let held = fs::read_to_string(&journals[0]).unwrap();
+    assert_eq!(held.lines().filter(|line| line.contains(" recordings remove ")).count(), 1, "{held}");
     helper
 }
 
@@ -53,7 +58,6 @@ fn helper() {
     for _ in 0..2 {
         unreported.hold(&arm(&dir)).expect("the folder is held");
     }
-    println!("HELD {:?}", guard::pending().iter().filter(|(_, label)| label == "recordings").count());
     fs::create_dir_all(draw(&dir).parent().unwrap()).unwrap();
     fs::write(draw(&dir), "a draw's recording").unwrap();
     match role.as_str() {
@@ -62,7 +66,6 @@ fn helper() {
         "records" => guard::halt(),
         other => panic!("unknown role {other}"),
     }
-    println!("LEFT {:?}", guard::pending().iter().filter(|(_, label)| label == "recordings").count());
 }
 
 #[test]
@@ -70,15 +73,13 @@ fn a_runs_recordings_stay_with_its_report_and_go_without_one() {
     // A run that wrote its report leaves its recordings where it names them.
     let dir = fixture("reported");
     let out = as_helper("reports", &dir).output().unwrap();
-    let said = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success() && said.contains("HELD 1\n") && said.contains("LEFT 0\n"), "held once, and let go at the report: {said}");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
     assert_eq!(fs::read_to_string(draw(&dir)).unwrap(), "a draw's recording");
 
     // One that ended with none takes them with it, the arm's whole folder.
     let dir = fixture("unreported");
     let out = as_helper("ends", &dir).output().unwrap();
-    let said = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success() && said.contains("LEFT 1\n"), "still owed as the run ends: {said}");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
     assert!(!arm(&dir).exists(), "the recordings are removed");
     assert!(arm(&dir).parent().unwrap().is_dir(), "and nothing above them");
 }

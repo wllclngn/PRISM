@@ -42,7 +42,7 @@ fn helper() {
     let _guard = guard::install();
     let me = User::invoking().expect("the invoking user");
     let places = places(&dir);
-    let g = guest::load(&dir.join("guest.toml"), &me.home).expect("the guest's file holds");
+    let g = guest::guest_at(&dir.join("guest.toml"), &me.home).expect("the guest's file holds");
     let fault = |e: Fault| match e {
         Fault::Setup(why) => println!("SETUP {}", why.replace('\n', " | ")),
         Fault::Failed(why) => println!("FAILED {}", why.replace('\n', " | ")),
@@ -97,7 +97,7 @@ fn helper() {
 fn a_build_fetches_and_verifies_the_image_and_provisions_over_two_boots_its_record_written_last() {
     let dir = staged("build", BUILT);
     let p = places(&dir);
-    let g = guest::parse(BUILT, &dir.join("guest.toml"), Path::new("/home/tester")).unwrap();
+    let g = guest::guest_of(BUILT, &dir.join("guest.toml"), Path::new("/home/tester")).unwrap();
     let out = printed(as_helper("build", &dir));
     let built: Vec<&str> = said(&out, "BUILT ").split(' ').collect();
     let digest = built[0];
@@ -107,7 +107,7 @@ fn a_build_fetches_and_verifies_the_image_and_provisions_over_two_boots_its_reco
     assert_eq!(kept(&dir, "curl.log"), [format!("{}.SHA256", guest::IMAGE_URL), guest::IMAGE_URL.to_string()]);
     assert_eq!(fs::read(p.image()).unwrap(), IMAGE);
     let sums = fs::read_to_string(p.sums()).unwrap();
-    assert_eq!(sums.split_whitespace().next().unwrap(), prism_vm::sha256::hex(IMAGE));
+    assert_eq!(sums.split_whitespace().next().unwrap(), prism_core::sha256::hex(IMAGE));
     assert_eq!(fs::read_dir(dir.join("cache/image")).unwrap().count(), 2, "nothing half fetched is left");
     let public = fs::read_to_string(p.key().with_extension("pub")).unwrap();
     assert!(public.starts_with("ssh-ed25519 ") && p.key().is_file(), "{public}");
@@ -239,7 +239,7 @@ fn a_step_that_fails_fails_the_build_and_leaves_no_provision_to_boot() {
     assert!(out.lines().any(|line| line == "the step's own complaint"), "the step's lines are in the log:\n{out}");
     assert!(gone(qemu_pid(&dir)), "the boot's QEMU is stopped");
     let p = places(&dir);
-    let g = guest::parse(BUILT, &dir.join("guest.toml"), Path::new("/home/tester")).unwrap();
+    let g = guest::guest_of(BUILT, &dir.join("guest.toml"), Path::new("/home/tester")).unwrap();
     assert!(!p.ready(&g).exists() && !p.packages(&g).exists(), "no record, and no list of what it never came to hold");
     let mut run = as_helper("run", &dir);
     run.env("PRISM_TEST_CMD", "true");
@@ -277,7 +277,7 @@ fn a_run_boots_a_fresh_overlay_pushes_what_git_sees_runs_the_command_and_brings_
     let dir = staged("run", RUN);
     let commit = built_with_a_tree(&dir);
     let p = places(&dir);
-    let g = guest::parse(RUN, &dir.join("guest.toml"), Path::new("/home/tester")).unwrap();
+    let g = guest::guest_of(RUN, &dir.join("guest.toml"), Path::new("/home/tester")).unwrap();
     fs::create_dir_all(dir.join("extra")).unwrap();
     fs::write(dir.join("extra/x.txt"), "x\n").unwrap();
     fs::write(dir.join("lone.conf"), "lone\n").unwrap();
@@ -398,7 +398,7 @@ fn a_run_that_gives_its_guest_a_device_the_box_cannot_hand_over_boots_nothing_an
     assert!(why.starts_with("this box cannot boot given: | "), "{why}");
     assert!(why.contains("the box has no PCI device ffff:ff:1f.7: Name it by its address as lspci -D prints it"), "{why}");
     assert_eq!(kept(&dir, "qemu.argv").len(), 2, "nothing booted");
-    assert!(!places(&dir).overlay(&guest::parse(GIVEN, &dir.join("guest.toml"), Path::new("/home/tester")).unwrap()).exists(), "and no overlay was made");
+    assert!(!places(&dir).overlay(&guest::guest_of(GIVEN, &dir.join("guest.toml"), Path::new("/home/tester")).unwrap()).exists(), "and no overlay was made");
 }
 
 /// The guest's tar exits 1 where a file changed as it read it, as one a
@@ -439,7 +439,7 @@ fn a_provision_with_no_list_beside_it_is_listed_at_its_next_run_ahead_of_all_els
     let dir = staged("unlisted", RUN);
     built_with_a_tree(&dir);
     let p = places(&dir);
-    let g = guest::parse(RUN, &dir.join("guest.toml"), Path::new("/home/tester")).unwrap();
+    let g = guest::guest_of(RUN, &dir.join("guest.toml"), Path::new("/home/tester")).unwrap();
     let run = || {
         let mut helper = as_helper("run", &dir);
         helper.env("PRISM_TEST_CMD", "true");
@@ -521,7 +521,7 @@ fn a_command_past_its_bound_is_stopped_and_told_from_one_that_failed() {
     assert_eq!(fs::read_to_string(dir.join("out/results/r.txt")).unwrap(), "a result\n");
     assert_eq!(said(&out, "JOURNAL "), dir.join("out").join(guest::JOURNAL_FILE).display().to_string());
     assert_eq!(kept(&dir, "ssh.log").last().map(String::as_str), Some("sudo systemctl poweroff"));
-    let g = guest::parse(RUN, &dir.join("guest.toml"), Path::new("/home/tester")).unwrap();
+    let g = guest::guest_of(RUN, &dir.join("guest.toml"), Path::new("/home/tester")).unwrap();
     assert!(!places(&dir).overlay(&g).exists() && gone(qemu_pid(&dir)));
 }
 
@@ -629,7 +629,7 @@ fn a_montauk_that_does_not_attach_ends_the_run_ahead_of_its_command_and_one_cut_
     let steps = kept(&dir, "ssh.log");
     assert!(!steps.iter().any(|step| step.starts_with("cd ")), "{steps:#?}");
     assert_eq!(steps.last().map(String::as_str), Some("sudo systemctl poweroff"));
-    let g = guest::parse(RUN, &dir.join("guest.toml"), Path::new("/home/tester")).unwrap();
+    let g = guest::guest_of(RUN, &dir.join("guest.toml"), Path::new("/home/tester")).unwrap();
     assert!(!places(&dir).overlay(&g).exists() && gone(qemu_pid(&dir)));
 
     let dir = staged("montauk-ends", RUN);
@@ -654,7 +654,7 @@ fn a_montauk_that_does_not_attach_ends_the_run_ahead_of_its_command_and_one_cut_
 
 #[test]
 fn what_records_no_command_is_refused_before_anything_boots() {
-    let refused = |words: &[&str]| recording::refused(&words.iter().map(|word| word.to_string()).collect::<Vec<_>>());
+    let refused = |words: &[&str]| recording::words_refusal(&words.iter().map(|word| word.to_string()).collect::<Vec<_>>());
     assert_eq!(refused(&["--trace", "make", "--trace-syscall-set"]), None);
     assert_eq!(refused(&["--trace=make"]), None);
     assert_eq!(refused(&["--sched-detail"]).unwrap(), "--montauk takes montauk's own words for a trace, --trace PATTERN among them");
@@ -677,7 +677,7 @@ fn a_qemu_that_ends_before_the_guest_is_up_fails_the_boot_with_its_last_line_and
         said(&out, "FAILED "),
         format!("QEMU exited 1 before the guest was up: qemu-system-x86_64: the stand-in cannot open its disk; its console is {}", console.display())
     );
-    let g = guest::parse(RUN, &dir.join("guest.toml"), Path::new("/home/tester")).unwrap();
+    let g = guest::guest_of(RUN, &dir.join("guest.toml"), Path::new("/home/tester")).unwrap();
     assert!(!places(&dir).overlay(&g).exists(), "the overlay is removed");
 
     // A QEMU whose port closes a moment before its exit ended by itself too,
@@ -719,7 +719,7 @@ fn booting(dir: &Path) -> (std::process::Child, u32, PathBuf) {
     helper.env("PRISM_TEST_CMD", "true").stdout(Stdio::piped());
     let helper = helper.spawn().unwrap();
     let qemu = qemu_pid(dir);
-    let g = guest::parse(RUN, &dir.join("guest.toml"), Path::new("/home/tester")).unwrap();
+    let g = guest::guest_of(RUN, &dir.join("guest.toml"), Path::new("/home/tester")).unwrap();
     let overlay = places(dir).overlay(&g);
     assert!(runs(qemu) && overlay.is_file(), "the guest is booting");
     (helper, qemu, overlay)
@@ -779,7 +779,7 @@ fn a_box_short_of_room_under_its_cache_says_what_is_free_and_what_wants_more() {
     let dir = staged("room", RUN);
     let p = places(&dir);
     let short = |free: &str| -> Vec<String> {
-        fs::write(dir.join("state/free-gib"), free).unwrap();
+        fs::write(dir.join("state/rooms"), format!("/ {free} ext2/ext3\n")).unwrap();
         let out = printed(as_helper("lacks", &dir));
         out.lines().filter_map(|line| line.strip_prefix("LACK ")).filter(|lack| lack.contains(" is free under ")).map(String::from).collect()
     };
@@ -787,7 +787,7 @@ fn a_box_short_of_room_under_its_cache_says_what_is_free_and_what_wants_more() {
     assert!(short("10").is_empty(), "room for both is no lack");
     assert_eq!(short("9.8"), [format!("9.8 GiB is free under {}, and the image and its provision wants 10: Free the rest", p.cache.display())]);
     // Built, a run takes its overlay alone.
-    fs::remove_file(dir.join("state/free-gib")).unwrap();
+    fs::remove_file(dir.join("state/rooms")).unwrap();
     printed(as_helper("build", &dir));
     assert!(short("9.8").is_empty() && short("4").is_empty(), "a run's overlay fits");
     assert_eq!(short("3.5"), [format!("3.5 GiB is free under {}, and a run's overlay wants 4: Free the rest", p.cache.display())]);

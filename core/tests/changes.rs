@@ -10,7 +10,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{SEEN, fixture, role, seen_after};
+use common::{HELPER, SEEN, fixture, role, seen_after};
 use prism_core::changes::{self, Changes};
 use prism_core::child;
 
@@ -161,7 +161,7 @@ fn a_uevent_of_the_kernels_ends_a_wait_on_a_file_of_its_object() {
     let out = Command::new("unshare")
         .args(["--user", "--map-root-user", "--net", "--mount", "sh", "-c", "mount -t sysfs sysfs /sys && exec \"$0\" \"$@\""])
         .arg(std::env::current_exe().unwrap())
-        .args(["--exact", "helper", "--nocapture", "--test-threads=1", "--quiet"])
+        .args(HELPER)
         .env("PRISM_TEST_ROLE", "hears")
         .output()
         .expect("unshare, of util-linux");

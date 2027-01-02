@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use prism_bench::{
     ArmResult, BUILD, Bench, Build, CellResult, Counted, Described, Draw, Held, Hist, Iteration, Load, Mapped, Meta, Offender, Outside, PairCount, Served, Tree,
-    Turn, Value, Verdict, busiest, captured, info_label, kept, paired_table, prom, risen, still, text,
+    Turn, Value, Verdict, busiest, captured, info_label, kept_families, most_disturbed, paired_table, pool_counted, prom, risen, still, text,
 };
 
 use common::{bench, one_cell};
@@ -35,6 +35,17 @@ stat = "hist"
 help = "latency (us)"
 "#,
     ))
+}
+
+/// `arms` with what each cell's iterations come to together beside their
+/// readings, as a run pools them once its iterations end.
+fn pooled(arms: &[ArmResult]) -> Vec<ArmResult> {
+    let mut arms = arms.to_vec();
+    for cell in arms.iter_mut().flat_map(|a| &mut a.cells) {
+        cell.counted = pool_counted(&cell.iterations).unwrap();
+        cell.disturbed = most_disturbed(&cell.iterations).unwrap();
+    }
+    arms
 }
 
 fn readings(p99: f64) -> Vec<(String, Value)> {
@@ -75,7 +86,7 @@ fn within_twice(a: Option<f64>, b: Option<f64>) -> bool {
 }
 
 fn meta<'a>(cells: &'a [&'a prism_bench::Cell]) -> Meta<'a> {
-    Meta { version: "0.1.0", iterations: 1, max_cpus: 2, cells, subset: false, vars: &[], notes: &[], info: &[], rows: &[], not_run: &[], like: &within_twice, like_within: 2.0 }
+    Meta { version: "0.1.0", head: &[], kernel: "", iterations: 1, max_cpus: 2, cells, subset: false, vars: &[], notes: &[], info: &[], rows: &[], not_run: &[], like: &within_twice, like_within: 2.0 }
 }
 
 #[test]
@@ -238,6 +249,18 @@ fn a_width_the_run_could_not_set_takes_its_place_and_fails_the_run() {
     assert_eq!(lines[at("FAILURES") + 1], format!("4 cores: not run: {why}"), "{report}");
 }
 
+/// Whose work a bench stands on is the line under its report's heading,
+/// ahead of the head's first fact.
+#[test]
+fn a_report_says_whose_work_its_bench_stands_on_under_its_heading() {
+    let b = Bench { credit: Some("After the work of others.".into()), ..the_bench() };
+    let cells: Vec<_> = b.cells.iter().collect();
+    let report = text(&b, &meta(&cells), &arms());
+    let lines: Vec<&str> = report.lines().collect();
+    assert_eq!(lines[..3], ["PRISM T", "After the work of others.", "PRISM:       0.1.0"], "{report}");
+    assert_eq!(report.matches("After the work of others.").count(), 1, "{report}");
+}
+
 #[test]
 fn a_subset_and_the_variables_head_the_report() {
     let b = the_bench();
@@ -264,6 +287,43 @@ fn the_operator_s_info_names_the_build_in_the_prom_and_the_report() {
     assert_eq!(lines[1..5], ["PRISM:       0.1.0", "VERSION:     5.25.0", "GIT_COMMIT:  bbb6559", "GIT_DIRTY:   1"], "{report}");
 }
 
+/// A run says when it began and what it ran on ahead of the operator's
+/// labels, and names its kernel on its _info beside PRISM's version: The
+/// box's release, or in a guest's run the guest's. A run that read none
+/// names none.
+#[test]
+fn a_run_names_its_moment_and_its_machine_in_its_head_and_its_kernel_on_its_info() {
+    let b = the_bench();
+    let cells: Vec<_> = b.cells.iter().collect();
+    let head: Vec<(String, String)> = [
+        ("DATE", "2027-01-01 11:20:46 -0800"),
+        ("MACHINE", "Linux 7.3.11-arch1-2, 12 CPUs, 2 threads a core, 1 L3 (0-11), 1 NUMA node"),
+        ("CPU", "AMD Ryzen 5 5600X 6-Core Processor"),
+    ]
+    .map(|(k, v)| (k.into(), v.into()))
+    .into();
+    let info: Vec<(String, String)> = vec![("version".into(), "5.26.0".into())];
+    let m = Meta { head: &head, kernel: "7.3.11-arch1-2", info: &info, ..meta(&cells) };
+    let report = text(&b, &m, &arms());
+    let lines: Vec<&str> = report.lines().collect();
+    let want = [
+        "PRISM:       0.1.0",
+        "DATE:        2027-01-01 11:20:46 -0800",
+        "MACHINE:     Linux 7.3.11-arch1-2, 12 CPUs, 2 threads a core, 1 L3 (0-11), 1 NUMA node",
+        "CPU:         AMD Ryzen 5 5600X 6-Core Processor",
+        "VERSION:     5.26.0",
+        "ITERATIONS:  1",
+    ];
+    assert_eq!(lines[1..7], want, "{report}");
+    let p = prom(&b, &m, &arms(), 0, 1_800_000_000);
+    let want = "prism_t_info{prism_version=\"0.1.0\",kernel=\"7.3.11-arch1-2\",version=\"5.26.0\",iteration=\"1\",iterations=\"1\"} 1";
+    assert!(p.lines().any(|l| l == want), "no {want} in:\n{p}");
+    // No row of the run takes the kernel: It is the run's, on its _info.
+    assert_eq!(p.lines().filter(|l| l.contains("kernel=")).count(), 1, "{p}");
+    let none = prom(&b, &meta(&cells), &arms(), 0, 1_800_000_000);
+    assert!(none.contains("prism_t_info{prism_version=\"0.1.0\",iteration=\"1\",iterations=\"1\"} 1") && !none.contains("kernel="), "{none}");
+}
+
 /// Each arm's rows stand under what its `--info` says of the run, which is
 /// one build's at most. What each arm ran is its own sample, by the arm.
 #[test]
@@ -280,11 +340,11 @@ fn each_arm_s_build_is_one_sample_of_the_prom_and_a_line_of_the_report() {
         cells: vec![CellResult { cell: "c".into(), iterations: vec![Iteration { readings: Some(readings(11.0)), ..Iteration::default() }], ..CellResult::default() }],
         ..ArmResult::default()
     };
-    let old_build = Build { binary: old.clone(), tree: Some(tree.clone()) };
-    let new_build = Build { binary: new.clone(), tree: None };
+    let old_build = Build { binary: old.clone(), tree: Some(tree.clone()), version: None };
+    let new_build = Build { binary: new.clone(), tree: None, version: Some("sched 1.2.3".into()) };
     let mut arms = vec![ran("old", 2, Some(old_build.clone())), ran("new", 2, Some(new_build.clone())), ran("old", 4, Some(old_build)), ran("new", 4, Some(new_build))];
     arms.push(ArmResult { scheduler: "eevdf".into(), cores: 2, ..ArmResult::default() });
-    arms.push(ArmResult { not_up: Some("exited 1".into()), ..ran("late", 2, Some(Build { binary: "e".repeat(64), tree: None })) });
+    arms.push(ArmResult { not_up: Some("exited 1".into()), ..ran("late", 2, Some(Build { binary: "e".repeat(64), ..Build::default() })) });
     let p = prom(&b, &meta(&cells), &arms, 0, 1_800_000_000);
     let samples: Vec<&str> = p.lines().filter(|l| l.starts_with(&format!("{BUILD}{{"))).collect();
     // Once an arm whatever its widths, none for an arm that loads nothing
@@ -293,7 +353,7 @@ fn each_arm_s_build_is_one_sample_of_the_prom_and_a_line_of_the_report() {
         samples,
         [
             format!("prism_arm{{scheduler=\"sched (old)\",binary=\"{old}\",tree=\"{}\",commit=\"{}\",dirty=\"1\"}} 1", tree.digest, tree.commit),
-            format!("prism_arm{{scheduler=\"sched (new)\",binary=\"{new}\"}} 1"),
+            format!("prism_arm{{scheduler=\"sched (new)\",binary=\"{new}\",version=\"sched 1.2.3\"}} 1"),
         ],
         "{p}"
     );
@@ -306,14 +366,19 @@ fn each_arm_s_build_is_one_sample_of_the_prom_and_a_line_of_the_report() {
         said,
         [
             "BUILD:       sched (old): binary aaaaaaaaaaaa, of the tree cccccccccccc at dddddddddddd, with work not committed",
-            "BUILD:       sched (new): binary bbbbbbbbbbbb",
+            "BUILD:       sched (new): sched 1.2.3, binary bbbbbbbbbbbb",
         ],
         "{report}"
     );
     // A tree all committed, and one that stood on no commit.
-    let clean = Build { binary: old.clone(), tree: Some(Tree { dirty: false, ..tree.clone() }) };
-    assert_eq!(clean.said(), "binary aaaaaaaaaaaa, of the tree cccccccccccc at dddddddddddd");
-    let bare = Build { binary: old, tree: Some(Tree { commit: String::new(), ..tree }) };
+    let clean = Build { binary: old.clone(), tree: Some(Tree { dirty: false, ..tree.clone() }), version: Some("sched 1.2.3".into()) };
+    assert_eq!(clean.said(), "sched 1.2.3, binary aaaaaaaaaaaa, of the tree cccccccccccc at dddddddddddd");
+    // The version stands between the digest and the tree on its row, and
+    // what it holds is written as any label's value is.
+    let quoted = Build { version: Some("sched \"1.2.3\"".into()), ..clean.clone() };
+    let p = prom(&b, &meta(&cells), &[ran("old", 2, Some(quoted))], 0, 0);
+    assert!(p.contains(&format!("binary=\"{old}\",version=\"sched \\\"1.2.3\\\"\",tree=\"{}\",commit=\"{}\",dirty=\"0\"}} 1", "c".repeat(64), "d".repeat(40))), "{p}");
+    let bare = Build { binary: old, tree: Some(Tree { commit: String::new(), ..tree }), version: None };
     assert_eq!(bare.said(), "binary aaaaaaaaaaaa, of the tree cccccccccccc at no commit, with work not committed");
     let named = ran("bare", 2, Some(bare));
     let p = prom(&b, &meta(&cells), &[named], 0, 0);
@@ -384,7 +449,7 @@ unit = "%"
     let mut beside = arms.clone();
     beside[0].cells[0].iterations[0].other_work = Some(3.0);
     beside[0].cells[0].iterations[2].other_work = Some(12.34);
-    let report = text(&b, &Meta { notes: &notes, ..meta(&cells) }, &beside);
+    let report = text(&b, &Meta { notes: &notes, ..meta(&cells) }, &pooled(&beside));
     let lines: Vec<&str> = report.lines().collect();
     let header = lines.iter().position(|l| l.starts_with("READING")).unwrap_or_else(|| panic!("{report}"));
     let other = lines[header + 3];
@@ -404,7 +469,7 @@ fn what_else_ran_beside_a_timed_iteration_is_a_column_of_its_cell_and_a_family_o
     let ran = |share: Option<f64>| Iteration { readings: Some(readings(11.0)), other_work: share, ..Iteration::default() };
     let mut arms = arms();
     arms[0].cells[0].iterations = vec![ran(Some(0.44)), ran(Some(81.26)), ran(None)];
-    let report = text(&b, &meta(&cells), &arms);
+    let report = text(&b, &meta(&cells), &pooled(&arms));
     let lines: Vec<&str> = report.lines().collect();
     let header = lines.iter().position(|l| l.starts_with("SCHEDULER") && l.contains("P99")).expect("cell header");
     assert!(lines[header].ends_with(" SAMPLES OTHER WORK PEAK"), "the last column: {report}");
@@ -447,11 +512,11 @@ fn the_busiest_programs_are_their_processes_summed_by_name_past_a_floor_the_most
     ]
     .map(|(name, pct)| (name.to_string(), pct))
     .to_vec();
-    let named = |most: usize| busiest(&took, 1.25, most);
+    let named = |most: usize| busiest(&took, 1.25, most).unwrap();
     let all = [("chromium", 48.5), ("bashtop", 9.0), ("montauk", 9.0), ("a", 2.0), ("b", 1.5), ("kitty", 1.25)].map(|(name, pct)| (name.to_string(), pct));
     assert_eq!(named(10), all, "a program's processes together, one at the floor kept and one under it left out, two level in the order of their names");
     assert_eq!(named(4), all[..4], "and no more than asked for");
-    assert!(busiest(&[], 1.0, 4).is_empty());
+    assert!(busiest(&[], 1.0, 4).unwrap().is_empty());
 }
 
 #[test]
@@ -467,7 +532,7 @@ fn the_programs_behind_an_arm_s_peak_are_named_under_its_cell_s_table_as_the_ite
     let peak = [("chromium", 98.4), ("bashtop", 21.26), ("montauk", 9.4)];
     let mut arms = arms();
     arms[0].cells[0].iterations = vec![ran(Some(12.0), &[("quiet", 9.0)]), ran(Some(133.2), &peak), ran(None, &[])];
-    let report = text(&b, &meta(&cells), &arms);
+    let report = text(&b, &meta(&cells), &pooled(&arms));
     let lines: Vec<&str> = report.lines().collect();
     let header = lines.iter().position(|l| l.starts_with("SCHEDULER") && l.contains("P99")).expect("cell header");
     assert!(lines[header + 1].ends_with(" 133.2%"), "{report}");
@@ -480,15 +545,15 @@ fn the_programs_behind_an_arm_s_peak_are_named_under_its_cell_s_table_as_the_ite
     redacting.redact = true;
     let unnamed = |beside: &[(&str, f64)]| beside.iter().map(|(_, pct)| ("", *pct)).collect::<Vec<_>>();
     arms[0].cells[0].iterations = vec![ran(Some(133.2), &unnamed(&peak))];
-    let report = text(&redacting, &meta(&cells), &arms);
+    let report = text(&redacting, &meta(&cells), &pooled(&arms));
     assert!(report.lines().any(|l| l == "OTHER WORK PEAK, eevdf: 3 programs, 98%, 21% and 9%"), "{report}");
     arms[0].cells[0].iterations = vec![ran(Some(98.9), &unnamed(&peak[..1]))];
-    let report = text(&redacting, &meta(&cells), &arms);
+    let report = text(&redacting, &meta(&cells), &pooled(&arms));
     assert!(report.lines().any(|l| l == "OTHER WORK PEAK, eevdf: 1 program, 98%"), "{report}");
 
     // A share no program took 1% of names none, and prints no line.
     arms[0].cells[0].iterations = vec![ran(Some(0.4), &[])];
-    assert!(!text(&b, &meta(&cells), &arms).contains("OTHER WORK PEAK,"), "nothing to name");
+    assert!(!text(&b, &meta(&cells), &pooled(&arms)).contains("OTHER WORK PEAK,"), "nothing to name");
 }
 
 #[test]
@@ -496,18 +561,20 @@ fn what_rose_under_a_label_s_values_is_each_summed_by_its_value_the_largest_firs
     let series: Vec<(String, f64)> =
         [("Chromium", 46.0), ("prism-stream", 52.0), ("alsa", 2.0), ("Chromium", 4.0), ("quiet", 0.0), ("b", 1.0), ("a", 1.0)].map(|(value, rise)| (value.to_string(), rise)).to_vec();
     let rose: Vec<(&str, f64)> = [("prism-stream", 52.0), ("Chromium", 50.0), ("alsa", 2.0), ("a", 1.0), ("b", 1.0)].to_vec();
-    assert_eq!(risen(&series), rose.iter().map(|(value, rise)| (value.to_string(), *rise)).collect::<Vec<_>>(), "one that did not rise is not named");
-    assert!(risen(&[("quiet".to_string(), 0.0)]).is_empty() && risen(&[]).is_empty());
+    assert_eq!(risen(&series).unwrap(), rose.iter().map(|(value, rise)| (value.to_string(), *rise)).collect::<Vec<_>>(), "one that did not rise is not named");
+    assert!(risen(&[("quiet".to_string(), 0.0)]).unwrap().is_empty() && risen(&[]).unwrap().is_empty());
 }
 
 #[test]
 fn the_values_that_did_not_rise_are_each_named_once_in_the_order_of_their_names() {
     let series: Vec<(String, f64)> =
         [("quiet", 0.0), ("Chromium", 46.0), ("alsa", 0.0), ("quiet", 0.0), ("Chromium", 0.0), ("b", 1.0)].map(|(value, rise)| (value.to_string(), rise)).to_vec();
-    assert_eq!(still(&series), ["alsa", "quiet"], "a value any of whose series rose is not among them");
-    // Every value the recording held is in one list or the other.
-    assert_eq!(risen(&series).len() + still(&series).len(), 4);
-    assert!(still(&[("loud".to_string(), 3.0)]).is_empty() && still(&[]).is_empty());
+    assert_eq!(still(&series).unwrap(), ["alsa", "quiet"], "a value any of whose series rose is not among them");
+    // Every value the recording held is in one list or the other, as the
+    // one call that reads a counter by a label gives them.
+    let both = Counted::of("node_missed", "node", &series).unwrap();
+    assert_eq!((both.rose.len(), both.still.len(), both.summed), (2, 2, None));
+    assert!(still(&[("loud".to_string(), 3.0)]).unwrap().is_empty() && still(&[]).unwrap().is_empty());
 }
 
 #[test]
@@ -538,7 +605,7 @@ label = "WAKES BY CPU"
         series: series.into(),
         each: each.into(),
         rose: rose.iter().map(|(value, rise)| (value.to_string(), *rise)).collect(),
-        still: Vec::new(),
+        ..Counted::default()
     };
     let ran = |counted: Vec<Counted>| Iteration { readings: Some(readings(11.0)), counted, ..Iteration::default() };
     let nodes = [("prism-stream", 52.0), ("Chromium", 50.0), ("alsa_output.pci-0000_06_00.1.hdmi-stereo", 2.0)];
@@ -548,7 +615,7 @@ label = "WAKES BY CPU"
         beside: vec![("quiet".into(), 9.0)],
         ..ran(vec![gave("cpu_wakes", "cpu", &[("3", 1200.0), ("0", 900.5)]), gave("node_missed", "node", &nodes)])
     }];
-    let report = text(&b, &meta(&cells), &arms);
+    let report = text(&b, &meta(&cells), &pooled(&arms));
     let lines: Vec<&str> = report.lines().collect();
     let header = lines.iter().position(|l| l.starts_with("SCHEDULER") && l.contains("P99")).expect("cell header");
     // Under the table and what ran beside it, in the bench file's order.
@@ -565,7 +632,7 @@ label = "WAKES BY CPU"
 
     // Read, and none rose: The line says so, where one not read has none.
     arms[0].cells[0].iterations = vec![ran(vec![gave("node_missed", "node", &[])])];
-    let report = text(&b, &meta(&cells), &arms);
+    let report = text(&b, &meta(&cells), &pooled(&arms));
     assert!(report.lines().any(|l| l == "AUDIO MISSED BY NODE, eevdf: none"), "{report}");
     assert!(!report.contains("WAKES BY CPU"), "{report}");
 
@@ -576,14 +643,14 @@ label = "WAKES BY CPU"
         ran(Vec::new()),
         ran(vec![gave("node_missed", "node", &[("Chromium", 4.0), ("new", 0.5)])]),
     ];
-    let report = text(&b, &meta(&cells), &arms);
+    let report = text(&b, &meta(&cells), &pooled(&arms));
     assert!(report.lines().any(|l| l == "AUDIO MISSED BY NODE, eevdf, summed over 2 iterations: Chromium 5, prism-stream 2, new 0.5"), "{report}");
 
     // A bench that redacts kept no name: How much rose, and under how many.
     let mut redacting = bench(&one_cell("hist_edges = [1, 10]", text_of));
     redacting.redact = true;
     arms[0].cells[0].iterations = vec![ran(vec![gave("node_missed", "node", &[("", 52.0), ("", 50.0), ("", 2.0)])])];
-    let report = text(&redacting, &meta(&cells), &arms);
+    let report = text(&redacting, &meta(&cells), &pooled(&arms));
     assert!(report.lines().any(|l| l == "AUDIO MISSED BY NODE, eevdf: 104 under 3 unnamed"), "{report}");
 }
 
@@ -591,7 +658,7 @@ label = "WAKES BY CPU"
 fn an_iteration_s_prom_keeps_what_its_recording_held_each_counter_by_its_label_and_each_series_served() {
     let b = the_bench();
     let cells: Vec<_> = b.cells.iter().collect();
-    assert_eq!(kept(&b), ["prism_t_counted", "prism_t_served", "prism_t_map"]);
+    assert_eq!(kept_families(&b), ["prism_t_counted", "prism_t_served", "prism_t_map"]);
     let plain = prom(&b, &meta(&cells), &arms(), 0, 0);
     assert!(!plain.contains("_counted") && !plain.contains("_served") && !plain.contains("_map"), "an iteration that kept nothing writes no such family:\n{plain}");
 
@@ -602,12 +669,13 @@ fn an_iteration_s_prom_keeps_what_its_recording_held_each_counter_by_its_label_a
         each: "node".into(),
         rose: rose.iter().map(|(value, rise)| (value.to_string(), *rise)).collect(),
         still: still.iter().map(|value| value.to_string()).collect(),
+        summed: None,
     };
     let first = Iteration {
         readings: Some(readings(11.0)),
         counted: vec![
             nodes(&[("prism-stream", 40.0), ("Chromium", 38.0)], &["alsa \"hdmi\""]),
-            Counted { series: "by_cell".into(), each: "cell".into(), rose: vec![("3".into(), 2.5)], still: Vec::new() },
+            Counted { series: "by_cell".into(), each: "cell".into(), rose: vec![("3".into(), 2.5)], ..Counted::default() },
         ],
         served: vec![
             knob(26_531_322.8),
@@ -669,13 +737,18 @@ fn an_iteration_s_prom_keeps_what_its_recording_held_each_counter_by_its_label_a
         "{p}"
     );
 
-    // A bench that redacts kept no name: The rises summed, under no value.
+    // A bench that redacts kept no name: The rises summed, under no value,
+    // and no value that did not rise.
     let mut redacting = the_bench();
     redacting.redact = true;
-    arms[0].cells[0].iterations = vec![Iteration { readings: Some(readings(11.0)), counted: vec![nodes(&[("", 52.0), ("", 50.0)], &[])], ..Iteration::default() }];
+    let unnamed = nodes(&[("prism-stream", 52.0), ("Chromium", 50.0)], &["alsa"]).redacted().unwrap();
+    assert_eq!((unnamed.rose.as_slice(), unnamed.still.len(), unnamed.summed), (&[(String::new(), 52.0), (String::new(), 50.0)][..], 0, Some(102.0)));
+    arms[0].cells[0].iterations = vec![Iteration { readings: Some(readings(11.0)), counted: vec![unnamed], ..Iteration::default() }];
     let p = prom(&redacting, &meta(&cells), &arms, 0, 0);
     let held: Vec<&str> = p.lines().filter(|l| l.starts_with("prism_t_counted{")).collect();
     assert_eq!(held, [format!("prism_t_counted{{{eevdf},series=\"node_missed\"}} 102")], "{p}");
+    let none = nodes(&[], &["alsa"]).redacted().unwrap();
+    assert_eq!(none.summed, Some(0.0), "one of which nothing rose sums to nothing");
 }
 
 /// What sublimation's describe says of `n` whole numbers from `min` to `max`.
@@ -775,6 +848,7 @@ fn an_info_word_is_a_label_prism_does_not_write_given_once() {
         ("=x", "--info '': a label name"),
         ("iteration=3", "--info iteration: PRISM writes that label itself"),
         ("prism_version=9", "--info prism_version: PRISM writes that label itself"),
+        ("kernel=7.3.11", "--info kernel: PRISM writes that label itself"),
         ("version=2", "--info version: the label is given twice"),
         ("dirty=", "--info dirty: give it a value"),
         ("note=a\nb", "--info note: a value is one line"),
@@ -833,7 +907,7 @@ fn a_run_s_own_labels_stand_on_every_row_of_an_arm_and_on_nothing_else() {
     let rows: Vec<(String, String)> = [("kernel", "stock"), ("topology", "2x3x2")].map(|(k, v)| (k.into(), v.into())).into();
     let tree = Tree { digest: "c".repeat(64), commit: String::new(), dirty: false };
     let mut ran = arms();
-    ran[1].build = Some(Build { binary: "a".repeat(64), tree: Some(tree) });
+    ran[1].build = Some(Build { binary: "a".repeat(64), tree: Some(tree), version: None });
     let p = prom(&b, &Meta { rows: &rows, ..meta(&cells) }, &ran, 0, 1_800_000_000);
     let lines: Vec<&str> = p.lines().collect();
     let has = |l: &str| assert!(lines.contains(&l), "no {l:?} in:\n{p}");

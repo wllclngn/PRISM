@@ -14,6 +14,7 @@ use prism_capture as pc;
 use prism_core::SIGTERM;
 use prism_core::child::{Child, NotReady, Output, Spawn};
 use prism_core::guard;
+use prism_core::paths;
 use prism_core::tools;
 use prism_core::user::User;
 
@@ -53,7 +54,7 @@ impl Spec {
     }
 
     fn socket(&self) -> PathBuf {
-        PathBuf::from(format!("/run/user/{}/pipewire-0", self.user.uid))
+        paths::user_run(self.user.uid).join("pipewire-0")
     }
 
     /// The stream, once montauk reads its node: Otherwise why there is none,

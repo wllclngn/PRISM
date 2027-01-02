@@ -5,7 +5,7 @@ use std::os::fd::BorrowedFd;
 use std::path::Path;
 use std::time::Duration;
 
-use prism_bench::{Holds, Kept, KeptMap, Machine, Mapped, PASS, Unread, UnreadCell, UnreadDraw, Value, run_cell, take};
+use prism_bench::{Holds, Kept, KeptMap, Machine, Mapped, PASS, Unread, UnreadCell, UnreadDraw, Value, run_cell, take_readings};
 
 use common::{bench, ctx, fixture, one_cell, values};
 
@@ -60,7 +60,7 @@ fn a_pass_kept_in_its_folder_reads_the_same_wherever_the_folder_lies() {
     assert!(draw.failures.is_empty() && run.failures.is_empty(), "{:?} {:?}", draw.failures, run.failures);
     run.failures.push("p: sh exited 3\np stderr:\naloud".into());
     run.left.push(prism_core::child::Left { pid: 41, name: "stray".into() });
-    let there = take(cell, &run.series, &[]).expect("the readings where it ran");
+    let there = take_readings(cell, &run.series, &[]).expect("the readings where it ran");
 
     let machine = Machine { release: "7.3.11-rolling".into(), cpus: 12, threads: 2, level: 3, caches: vec!["0-2,6-8".into(), "3-5,9-11".into()], nodes: 1 };
     assert_eq!(machine.said(), "Linux 7.3.11-rolling, 12 CPUs, 2 threads a core, 2 L3s (0-2,6-8 and 3-5,9-11), 1 NUMA node");
@@ -112,7 +112,7 @@ fn a_pass_kept_in_its_folder_reads_the_same_wherever_the_folder_lies() {
     assert_eq!((back.left[0].pid, back.left[0].name.as_str()), (41, "stray"));
     assert_eq!(kept.gone.as_deref(), Some("the arm gave way"));
 
-    let here_read = take(cell, &back.series, &[]).expect("the readings where it lies");
+    let here_read = take_readings(cell, &back.series, &[]).expect("the readings where it lies");
     assert_eq!(number(&here_read.readings, "a_mean"), 6.0);
     assert_eq!(number(&here_read.readings, "a_mean"), number(&there.readings, "a_mean"));
     assert_eq!(number(&here_read.readings, "ended"), 3.0);

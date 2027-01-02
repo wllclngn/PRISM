@@ -49,7 +49,7 @@ fn found(file: &Path, any_case: bool, patterns: &[String]) -> Result<BTreeMap<us
 
 /// The first `head` and the last `tail` lines of `file`, and how many lie
 /// between them.
-pub fn shown(file: &Path, head: usize, tail: usize) -> io::Result<(Vec<String>, usize, Vec<String>)> {
+pub fn excerpt(file: &Path, head: usize, tail: usize) -> io::Result<(Vec<String>, usize, Vec<String>)> {
     let bytes = fs::read(file)?;
     let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text.lines().collect();

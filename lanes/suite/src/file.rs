@@ -9,10 +9,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use prism_core::log::reason;
+use prism_core::log::{listed, reason};
+use prism_core::tools::identifier;
 use toml::{Table, Value};
 
-use crate::listed;
 
 /// Where a project's tree holds its suite.
 pub const FILE: &str = "tests/suite.toml";
@@ -178,10 +178,10 @@ fn inside(at: &Path) -> std::io::Result<Vec<Found>> {
 }
 
 /// The suite `at` names, a path that opens with ~ under `home`.
-pub fn read(at: &Found, home: &Path) -> Read {
+pub fn suite_at(at: &Found, home: &Path) -> Read {
     let text = fs::read(&at.file).map_err(|e| reason(&e)).and_then(|bytes| String::from_utf8(bytes).map_err(|e| format!("it is not valid TOML: {e}")));
     match text {
-        Ok(text) => parse(&text, &at.root, home),
+        Ok(text) => suite_of(&text, &at.root, home),
         Err(e) => unread(&at.root, e),
     }
 }
@@ -196,7 +196,7 @@ fn folder(root: &Path) -> String {
 }
 
 /// The suite `text` writes, as the file of the project at `root` would.
-pub fn parse(text: &str, root: &Path, home: &Path) -> Read {
+pub fn suite_of(text: &str, root: &Path, home: &Path) -> Read {
     let raw: Table = match toml::from_str(text) {
         Ok(raw) => raw,
         Err(e) => return unread(root, format!("it is not valid TOML: {}", e.to_string().trim_end())),
@@ -246,11 +246,6 @@ const LABEL: &str = "A name holds no blank, comma or colon and does not open wit
 /// `after` write as PROJECT:STEP.
 fn label(s: &str) -> bool {
     !s.is_empty() && !s.starts_with('-') && !s.contains(|c: char| c == ':' || c == ',' || c.is_whitespace() || c.is_control())
-}
-
-/// A shell variable's name.
-fn variable(s: &str) -> bool {
-    s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// A time as a file writes one: Hours, minutes and seconds in that order,
@@ -369,7 +364,7 @@ impl Reader<'_> {
         let mut env = Vec::new();
         for (name, v) in table {
             match v.as_str() {
-                _ if !variable(name) => self.fault(w, format!("env holds \"{name}\", which is no variable's name")),
+                _ if !identifier(name) => self.fault(w, format!("env holds \"{name}\", which is no variable's name")),
                 _ if OWN_ENV.contains(&name.as_str()) => self.fault(w, format!("env sets {name}, which PRISM sets for every step itself")),
                 Some(value) => env.push((name.clone(), self.placed(value))),
                 None => self.wrong(w, &format!("env {name}"), v, "a string"),

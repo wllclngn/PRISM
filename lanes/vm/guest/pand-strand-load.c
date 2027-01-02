@@ -82,7 +82,7 @@ int main(int argc, char **argv) {
     int nproc = 0;
     pid_t pids[4096];
 
-    // DARK mode runs NO hogs -- the cores must be free to idle/go tickless.
+    // DARK mode runs NO hogs: The cores must be free to idle and go tickless.
     if (!dark) {
         for (int c = 0; c < hogs && nproc < 4096; c++) {
             pid_t p = fork();

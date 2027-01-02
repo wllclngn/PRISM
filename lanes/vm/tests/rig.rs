@@ -2,30 +2,13 @@ mod common;
 
 use std::fs;
 use std::path::Path;
-use std::time::{Duration, UNIX_EPOCH};
 
 use common::fixture;
+use prism_core::sha256;
 use prism_core::user::User;
-use prism_vm::rig::{Rig, digest, read_json, stamp, write_json, write_whole};
-use prism_vm::sha256;
+use prism_vm::boot::Places;
+use prism_vm::rig::{Rig, digest, read_json, write_json, write_whole};
 use serde_json::json;
-
-#[test]
-fn a_run_is_stamped_at_utc_by_the_calendar() {
-    for (secs, want) in [
-        (0, "19700101-000000Z"),
-        (946_684_799, "19991231-235959Z"),
-        (951_868_800, "20000301-000000Z"),
-        (1_709_210_096, "20240229-123456Z"),
-        (1_800_000_000, "20270115-080000Z"),
-        (4_102_444_800, "21000101-000000Z"),
-        (4_107_542_400, "21000301-000000Z"),
-    ] {
-        assert_eq!(stamp(UNIX_EPOCH + Duration::from_secs(secs)), want, "{secs}");
-    }
-    let (earlier, later) = (stamp(UNIX_EPOCH + Duration::from_secs(1_799_999_999)), stamp(UNIX_EPOCH + Duration::from_secs(1_800_000_000)));
-    assert!(earlier < later, "a later run's name sorts after an earlier one's");
-}
 
 #[test]
 fn a_key_is_its_named_inputs_in_any_order() {
@@ -58,9 +41,12 @@ fn a_record_is_written_whole_with_its_keys_in_order_and_one_that_is_not_there_re
 #[test]
 fn the_rig_keeps_in_the_users_cache_and_builds_under_tmp() {
     let rig = Rig::of(Path::new("/home/tester"));
-    assert_eq!(rig.cache, Path::new("/home/tester/.cache/prism/vm-matrix"));
-    assert_eq!((rig.build.as_path(), rig.logs.as_path()), (Path::new("/tmp/PRISM-build/vm-matrix"), Path::new("/tmp/prism/vm-matrix")));
-    assert_eq!(rig.linux(), Path::new("/tmp/PRISM-build/vm-matrix/linux"));
+    assert_eq!(rig.cache, Path::new("/home/tester/.cache/prism/vm"));
+    assert_eq!((rig.build.as_path(), rig.logs.as_path()), (Path::new("/tmp/prism/vm/build"), Path::new("/tmp/prism/vm")));
+    assert_eq!(rig.linux(), Path::new("/tmp/prism/vm/build/linux"));
+    // A guest file's boots keep and leave in the same two folders.
+    let places = Places::for_home(Path::new("/home/tester"));
+    assert_eq!((places.cache, places.tmp), (rig.cache.clone(), rig.logs.clone()));
     for (place, name) in [(rig.kernels(), "kernels"), (rig.schedulers(), "schedulers"), (rig.images(), "images"), (rig.tools(), "tools"), (rig.repos(), "repos"), (rig.tickets(), "tickets")] {
         assert_eq!(place, rig.cache.join(name));
     }

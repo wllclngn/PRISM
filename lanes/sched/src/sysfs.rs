@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use prism_core::changes::{self, Changes};
 
-pub const ROOT: &str = "/sys/kernel/sched_ext";
+pub const SYSFS_ROOT: &str = "/sys/kernel/sched_ext";
 /// The file that names the loaded scheduler, which comes and goes with it.
 const OPS: &str = "root/ops";
 
@@ -16,7 +16,7 @@ pub struct SchedExt {
 
 impl SchedExt {
     pub fn system() -> SchedExt {
-        SchedExt::at(ROOT)
+        SchedExt::at(SYSFS_ROOT)
     }
 
     pub fn at(root: impl Into<PathBuf>) -> SchedExt {

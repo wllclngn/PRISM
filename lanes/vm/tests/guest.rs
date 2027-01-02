@@ -89,11 +89,11 @@ stall = 180
 const KERNEL_LEAST: &str = "name = \"kleast\"\n[kernel]\nimage = \"/boot/vmlinuz\"\n[machine]\nmemory = \"1G\"\ncpus = 1\n";
 
 fn read(text: &str) -> Guest {
-    guest::parse(text, Path::new(FILE), Path::new(HOME)).expect("the guest holds")
+    guest::guest_of(text, Path::new(FILE), Path::new(HOME)).expect("the guest holds")
 }
 
 fn refusal(text: &str) -> String {
-    guest::parse(text, Path::new(FILE), Path::new(HOME)).expect_err("refused")
+    guest::guest_of(text, Path::new(FILE), Path::new(HOME)).expect_err("refused")
 }
 
 /// LEAST with `lines` after it, each a table of its own or a key of [machine].
@@ -108,7 +108,7 @@ fn words(argv: &[std::ffi::OsString]) -> Vec<String> {
 #[test]
 fn prisms_own_guest_holds_to_a_guests_rules() {
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/prism-guest/guest.toml");
-    let g = guest::load(&file, Path::new(HOME)).expect("PRISM's own guest holds");
+    let g = guest::guest_at(&file, Path::new(HOME)).expect("PRISM's own guest holds");
     assert_eq!((g.name.as_str(), g.machine.memory.as_str(), g.machine.cpus), ("prism-guest", "2G", 2));
     assert!(!g.run.network && !g.run.root, "its network is closed, and its command is the image's user's");
     // The folder the file sits in is the tree, and its script is in it.
@@ -121,7 +121,7 @@ fn prisms_own_guest_holds_to_a_guests_rules() {
 #[test]
 fn prisms_open_guest_holds_to_a_guests_rules() {
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/prism-guest-open/guest.toml");
-    let g = guest::load(&file, Path::new(HOME)).expect("PRISM's open guest holds");
+    let g = guest::guest_at(&file, Path::new(HOME)).expect("PRISM's open guest holds");
     assert!(g.run.network && g.run.root, "its network is open, and its command is root's");
     assert_eq!(g.packages(), ["inetutils"], "no firewall's");
     assert_eq!((g.machine.cpus, g.machine.sockets, g.machine.cores, g.machine.threads), (4, 2, 2, 1));
@@ -244,7 +244,7 @@ fn a_ticket_is_no_guest_file() {
     let ticket = "[ticket]\nid = \"t\"\n[[kernel]]\nlabel = \"k\"\n";
     assert_eq!(refusal(ticket), "It is a ticket, and this form boots a guest file");
     assert_eq!(refusal("[[kernel]]\nlabel = \"k\"\n"), "It is a ticket, and this form boots a guest file", "a list of kernels is a ticket's");
-    let missing = guest::load(Path::new("/nonexistent/guest.toml"), Path::new(HOME)).expect_err("no file");
+    let missing = guest::guest_at(Path::new("/nonexistent/guest.toml"), Path::new(HOME)).expect_err("no file");
     assert_eq!(missing, "guest /nonexistent/guest.toml: No such file or directory");
 }
 
@@ -586,7 +586,7 @@ fn the_seed_carries_the_key_and_the_unit_that_says_the_guest_is_up() {
         assert!(seed.contains(line), "{line:?} is not in:\n{seed}");
     }
     assert_eq!(read(WHOLE).meta_data(), "instance-id: prism-whole\nlocal-hostname: whole\n");
-    assert_eq!((guest::READY_PORT, guest::READY_WORD), ("prism.ready", "up"));
+    assert_eq!(guest::READY_PORT, "prism.ready");
 }
 
 #[test]

@@ -23,7 +23,7 @@ pub fn project(folder: &Path, name: &str, text: &str) -> PathBuf {
 /// The suite `text` writes for the project at /work/NAME, its user's home
 /// /home/u.
 pub fn parsed(name: &str, text: &str) -> Read {
-    file::parse(text, &Path::new("/work").join(name), Path::new("/home/u"))
+    file::suite_of(text, &Path::new("/work").join(name), Path::new("/home/u"))
 }
 
 /// A step's name and what it is after.

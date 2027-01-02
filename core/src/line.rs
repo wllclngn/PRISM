@@ -380,7 +380,7 @@ fn places(dir: &Path) -> Vec<Place> {
 }
 
 /// Every place in the line for the lock at `lock`.
-pub fn read(lock: &Path) -> Vec<Place> {
+pub fn places_of(lock: &Path) -> Vec<Place> {
     let dir = folder(lock);
     let _still = still(&dir, false);
     places(&dir)

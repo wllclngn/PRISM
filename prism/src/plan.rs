@@ -12,6 +12,7 @@ use prism_bench::report::head;
 use prism_bench::spec::{NARROW, gives};
 use prism_bench::{self as pb, Bench, Cell, Order, Phase, Proc, Trace};
 use prism_capture as pc;
+use prism_core::table::{self, left, right};
 use prism_core::tools;
 use prism_host::Cpus;
 
@@ -39,6 +40,8 @@ pub struct Asked<'a> {
     pub cells: &'a [&'a Cell],
     pub field: &'a [FieldArm],
     pub cores: Option<&'a [usize]>,
+    /// The widths --cores lays across sockets, each count with how many.
+    pub across: &'a [crate::bench::Across],
     pub vars: &'a [(String, String)],
     pub iterations: usize,
     pub order: Order,
@@ -66,15 +69,10 @@ impl Asked<'_> {
     }
 }
 
-pub fn show(a: &Asked) -> i32 {
-    let max = match crate::bench::present(&Cpus::system()) {
-        Ok(present) => present.len(),
-        Err(e) => return setup_error(e),
-    };
-    let widths = match crate::bench::widths_on(a.bench, a.cores, max) {
-        Ok(widths) => widths,
-        Err(e) => return setup_error(e),
-    };
+pub fn show(a: &Asked) -> crate::Ends {
+    let max = crate::bench::present(&Cpus::system()).map_err(setup_error)?.len();
+    let widths = crate::bench::widths_on(a.bench, a.cores, max).map_err(setup_error)?;
+    let across = crate::bench::across_of(a.bench, &widths, a.across);
     let arms: Vec<(String, bool)> = a.field.iter().map(|arm| (pb::label(&arm.name, arm.mode.as_deref()), arm.argv.is_some())).collect();
     let plan = pb::plan(&Ask {
         bench: a.bench,
@@ -89,10 +87,10 @@ pub fn show(a: &Asked) -> i32 {
         quiet: pc::QUIET.as_secs_f64(),
     });
     match a.o.json {
-        true => print_json(doc(a, &arms, &widths, &plan)),
-        false => print_out(text(a, &arms, &widths, &plan).trim_end()),
+        true => print_json(doc(a, &arms, (&widths, &across), &plan)),
+        false => print_out(text(a, &arms, (&widths, &across), &plan).trim_end()),
     }
-    0
+    Ok(0)
 }
 
 /// The command line without the words that ask for a plan of it, each word
@@ -287,47 +285,35 @@ fn draws_said(a: &Asked) -> String {
 }
 
 fn runs_text(out: &mut String, plan: &Plan) {
-    let wide = plan.rows.iter().map(|row| row.arm.len()).max().unwrap_or(0).max(3);
     let most = |span: Span| span.most.map_or_else(|| "no bound".to_string(), length);
-    let _ = writeln!(out, "{:>5}  {:<wide$}  {:>5}  {:>6}  {:>5}  {:>5}  {:>12}  {:>12}", "CORES", "ARM", "LOADS", "PRIMED", "DRAWS", "TIMED", "AT LEAST", "AT MOST");
-    for row in &plan.rows {
-        let _ = writeln!(
-            out,
-            "{:>5}  {:<wide$}  {:>5}  {:>6}  {:>5}  {:>5}  {:>12}  {:>12}",
-            row.cores,
-            row.arm,
-            row.loads,
-            row.primed,
-            row.draws,
-            row.timed,
-            length(row.span.least),
-            most(row.span)
-        );
-    }
+    let row = |cores: String, arm: &str, counts: [usize; 4], span: Span| {
+        let [loads, primed, draws, timed] = counts.map(|n| n.to_string());
+        [cores, arm.to_string(), loads, primed, draws, timed, length(span.least), most(span)]
+    };
     let sum = |of: fn(&pb::plan::Row) -> usize| plan.rows.iter().map(of).sum::<usize>();
-    let whole = plan.span();
-    let _ = writeln!(
-        out,
-        "{:>5}  {:<wide$}  {:>5}  {:>6}  {:>5}  {:>5}  {:>12}  {:>12}",
-        "ALL",
-        "",
-        sum(|row| row.loads),
-        sum(|row| row.primed),
-        sum(|row| row.draws),
-        sum(|row| row.timed),
-        length(whole.least),
-        most(whole)
-    );
+    let mut rows: Vec<[String; 8]> = plan.rows.iter().map(|r| row(r.cores.to_string(), &r.arm, [r.loads, r.primed, r.draws, r.timed], r.span)).collect();
+    rows.push(row("ALL".into(), "", [sum(|r| r.loads), sum(|r| r.primed), sum(|r| r.draws), sum(|r| r.timed)], plan.span()));
+    let columns = [right(0, 0), left(2, 0), right(2, 0), right(2, 0), right(2, 0), right(2, 0), right(2, 12), right(2, 12)];
+    for line in table::laid(&columns, &["CORES", "ARM", "LOADS", "PRIMED", "DRAWS", "TIMED", "AT LEAST", "AT MOST"], &rows) {
+        let _ = writeln!(out, "{line}");
+    }
 }
 
-fn text(a: &Asked, arms: &[(String, bool)], widths: &[usize], plan: &Plan) -> String {
+fn text(a: &Asked, arms: &[(String, bool)], (widths, across): (&[usize], &[crate::bench::Across]), plan: &Plan) -> String {
+    let width = |&cores: &usize| match across.iter().find(|(count, _)| *count == cores) {
+        Some(&(_, sockets)) => format!("{cores} ({})", crate::bench::lay(cores, sockets)),
+        None => cores.to_string(),
+    };
     let mut out = format!("PRISM {}: THE PLAN\n", a.bench.title);
+    if let Some(credit) = &a.bench.credit {
+        let _ = writeln!(out, "{credit}");
+    }
     let mut line = |name: &str, value: &str| {
         let _ = writeln!(out, "{}", head(name, value));
     };
     line("COMMAND", &command());
     line("ARMS", &arms.iter().map(|(label, _)| label.as_str()).collect::<Vec<_>>().join(", "));
-    line("CORES", &widths.iter().map(usize::to_string).collect::<Vec<_>>().join(", "));
+    line("CORES", &widths.iter().map(width).collect::<Vec<_>>().join(", "));
     line("ITERATIONS", &a.iterations.to_string());
     match (a.order, a.o.rounds) {
         (_, Some(_)) => line("ORDER", "a round an iteration: each arm loaded once in it, the order turned by one a round"),
@@ -426,7 +412,7 @@ pub(crate) fn cell_json(a: &Shown, cell: &Cell, widths: &[usize], plan: &Plan) -
     ])
 }
 
-fn doc(a: &Asked, arms: &[(String, bool)], widths: &[usize], plan: &Plan) -> Json {
+fn doc(a: &Asked, arms: &[(String, bool)], (widths, across): (&[usize], &[crate::bench::Across]), plan: &Plan) -> Json {
     let whole = plan.span();
     let rows = plan.rows.iter().map(|row| {
         Json::obj([
@@ -445,6 +431,7 @@ fn doc(a: &Asked, arms: &[(String, bool)], widths: &[usize], plan: &Plan) -> Jso
         ("command", Json::str(command())),
         ("arms", Json::Arr(arms.iter().map(|(label, loads)| Json::obj([("arm", Json::str(label)), ("loads", Json::Bool(*loads))])).collect())),
         ("widths", Json::Arr(widths.iter().map(|&cores| Json::Int(cores as i64)).collect())),
+        ("across", crate::bench::across_json(across)),
         ("iterations", Json::Int(a.iterations as i64)),
         ("rounds", Json::Bool(a.o.rounds.is_some())),
         ("rotates", Json::Bool(a.order == Order::Rotate)),

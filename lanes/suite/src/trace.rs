@@ -8,9 +8,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
+use prism_core::log::listed;
+
 use crate::file::{Need, Project, Step};
 use crate::graph::Suite;
-use crate::listed;
 
 /// A file one step touched and another wrote, each step by its place.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -67,7 +68,7 @@ fn names(project: &Project, step: &Step, folder: &Path) -> bool {
 /// What `traced`, the steps seen, did and their files do not say. `reads` are
 /// the files each read that another wrote and `writes` those that two wrote,
 /// and `touched` is every file each read.
-pub fn found(suite: &Suite, traced: &BTreeMap<usize, &BTreeSet<String>>, reads: &[Shared], writes: &[Shared]) -> Vec<Finding> {
+pub fn findings(suite: &Suite, traced: &BTreeMap<usize, &BTreeSet<String>>, reads: &[Shared], writes: &[Shared]) -> Vec<Finding> {
     let ordered = |a: usize, b: usize| suite.follows(a, b) || suite.follows(b, a);
     let own: BTreeSet<(usize, &str)> = writes.iter().map(|shared| (shared.by, shared.file.as_str())).collect();
     let mut found = Vec::new();

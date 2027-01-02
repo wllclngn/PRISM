@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::{fixture, printed, said};
+use common::{MONTAUK_CONF, fixture, printed, said};
 
 /// tests/init.c built as the box's own program, each warning an error.
 fn built(dir: &Path) -> PathBuf {
@@ -49,6 +49,40 @@ fn a_held_load_stands_still_while_every_other_thread_of_its_program_runs_on() {
     // One that never has a BPF object was never held, and is said so.
     let out = hold("600", "-", "0");
     assert_eq!((number(&out, "HELD "), said(&out, "WHY "), said(&out, "END ")), (-1, "its program had no BPF object", "3"), "{out}");
+}
+
+/// montauk starts by the command line the image gives the first process, and
+/// is waited for by what the image says it prints once attached: The words
+/// are the ones this process wrote out itself before the image held them.
+#[test]
+fn montauk_starts_by_the_words_the_image_gives_the_first_process() {
+    let dir = fixture("init-words");
+    let init = built(&dir);
+    let conf = dir.join("montauk.conf");
+    let words = |conf: &Path, streams: &str| {
+        let mut run = Command::new(&init);
+        run.arg("words").arg(conf).args(["pand-,sched", "/dev/vport0p2", streams]);
+        printed(run)
+    };
+    let argv = |words: &[&str]| format!("WORDS {}\n{}\nATTACHED eBPF trace attached\n", words.len(), words.join("\n"));
+    let recorded = ["/bin/montauk", "--headless", "--trace", "pand-,sched", "--sched-detail", "--trace-ring-bytes", "64M", "--log", "/tmp/montauk-prom", "--log-interval-ms", "1000"];
+
+    // A capture with a port to leave by streams to it, and one with none is
+    // the recording alone.
+    fs::write(&conf, MONTAUK_CONF).unwrap();
+    assert_eq!(words(&conf, "1"), argv(&[&recorded[..], &["--stream-out", "/dev/vport0p2"]].concat()));
+    assert_eq!(words(&conf, "0"), argv(&recorded));
+
+    // A word holds whatever follows its key, a line that is no key's is
+    // passed over, and a file that says nothing of an attach names none.
+    fs::write(&conf, "word=/bin/montauk\nword=--where=pid=7\nnothing\nother=1\nstreamed={capture}\n").unwrap();
+    assert_eq!(words(&conf, "1"), "WORDS 3\n/bin/montauk\n--where=pid=7\n/dev/vport0p2\nATTACHED \n");
+
+    // More words than a command line holds start nothing, and neither does
+    // an image without the file.
+    fs::write(&conf, "word=x\n".repeat(64)).unwrap();
+    assert_eq!(words(&conf, "0"), "WORDS 0\nATTACHED \n");
+    assert_eq!(words(&dir.join("absent.conf"), "0"), "WORDS 0\nATTACHED \n");
 }
 
 /// stall and sysrq hold by the kernel's own word for why it put a scheduler

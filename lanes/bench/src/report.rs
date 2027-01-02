@@ -4,13 +4,23 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::results::{ArmResult, Build, CellResult, Counted, Draw, Iteration, Mapped, Readings, risen};
+use prism_core::table::{self, left, right};
+use prism_core::tools::{self, MONTAUK};
+
+use crate::results::{ArmResult, Build, CellResult, Counted, Draw, Iteration, Mapped, Readings};
 use crate::spec::{Arm, Bench, Cell, Columns, DrawReading, Reading};
 use crate::stats::Value;
 
 /// What a report says of the run beside its readings.
 pub struct Meta<'a> {
     pub version: &'a str,
+    /// What the head says ahead of the operator's labels, each a header
+    /// line: When the run began, and what it ran on.
+    pub head: &'a [(String, String)],
+    /// The Linux release of the machine the cells ran on, the box's or a
+    /// guest's own: The kernel of each .prom's _info, left out where none
+    /// was read.
+    pub kernel: &'a str,
     pub iterations: usize,
     pub max_cpus: usize,
     /// The cells the run ran, in the bench's order.
@@ -35,27 +45,6 @@ pub struct Meta<'a> {
     pub like: &'a dyn Fn(Option<f64>, Option<f64>) -> bool,
     /// The factor that check lets two captures' completeness stand apart by.
     pub like_within: f64,
-}
-
-const LABEL_W: usize = 28;
-const COL_W: usize = 10;
-
-/// A table: The label column left-justified, as wide as its longest label and
-/// no less than any header of one, every other column right-justified to the
-/// widest of its header and its cells.
-fn table(header: &[String], rows: &[Vec<String>]) -> Vec<String> {
-    let w = |s: &String| s.chars().count();
-    let label_w = rows.iter().map(|r| w(&r[0]) + 1).chain([LABEL_W]).max().unwrap_or(LABEL_W);
-    let widths: Vec<usize> =
-        (1..header.len()).map(|c| rows.iter().map(|r| w(&r[c])).chain([COL_W, w(&header[c])]).max().unwrap_or(COL_W)).collect();
-    let line = |cells: &[String]| {
-        let mut s = format!("{:<label_w$}", cells[0]);
-        for (cell, w) in cells[1..].iter().zip(&widths) {
-            s.push_str(&format!(" {cell:>w$}"));
-        }
-        s.trim_end().to_string()
-    };
-    std::iter::once(line(header)).chain(rows.iter().map(|r| line(r))).collect()
 }
 
 fn shown(value: Option<&Value>, digits: usize, unit: &str) -> String {
@@ -99,7 +88,7 @@ const OTHER_WORK: &str = "OTHER WORK PEAK";
 /// during: A reading of the iterations stands on each of them, so the one
 /// most disturbed is the one shown.
 fn most_disturbed(c: &CellResult) -> Option<&Iteration> {
-    c.iterations.iter().filter(|it| it.other_work.is_some()).max_by(|a, b| a.other_work.unwrap_or(0.0).total_cmp(&b.other_work.unwrap_or(0.0)))
+    c.iterations.get(c.disturbed?)
 }
 
 /// The most everything outside PRISM took of a CPU during any one of a
@@ -141,14 +130,14 @@ fn counted(label: &str, arm: &str, c: &CellResult, series: &str, redact: bool) -
         1 => String::new(),
         n => format!(", summed over {n} iterations"),
     };
-    let all: Vec<(String, f64)> = read.iter().flat_map(|k| k.rose.iter().cloned()).collect();
-    let said = match all.is_empty() {
-        true => "none".to_string(),
-        false if redact => {
+    let rose = c.counted.iter().find(|k| k.series == series).map_or(&[][..], |k| k.rose.as_slice());
+    let said = match rose {
+        [] => "none".to_string(),
+        [(_, sum), ..] if redact => {
             let most = read.iter().map(|k| k.rose.len()).max().unwrap_or(0);
-            format!("{} under {most} unnamed", plain(all.iter().map(|(_, rise)| rise).sum()))
+            format!("{} under {most} unnamed", plain(*sum))
         }
-        false => risen(&all).iter().map(|(name, rise)| format!("{name} {}", plain(*rise))).collect::<Vec<_>>().join(", "),
+        rose => rose.iter().map(|(name, rise)| format!("{name} {}", plain(*rise))).collect::<Vec<_>>().join(", "),
     };
     Some(format!("{label}, {arm}{over}: {said}"))
 }
@@ -172,7 +161,7 @@ fn mapped(head: &str, read: &[Mapped]) -> Vec<String> {
         })
         .collect();
     if !rows.is_empty() {
-        out.extend(table(&["FIELD", "N", "MIN", "Q25", "MEDIAN", "Q75", "MAX", "MEAN", "STDEV"].map(String::from), &rows));
+        out.extend(table::report(&["FIELD", "N", "MIN", "Q25", "MEDIAN", "Q75", "MAX", "MEAN", "STDEV"], &rows));
     }
     let mut whys: Vec<(&str, Vec<&str>)> = Vec::new();
     for m in read {
@@ -253,13 +242,12 @@ pub fn paired_table(rounds: usize, arms: &[String], rows: &[PairCount], like: f6
             out.push(format!(
                 "  {a} against {b}: The rounds {b} read ABOVE {a}, BELOW it and LEVEL with it, the rounds that LOST one of the two and those WITHHELD"
             ));
-            out.push("    ABOVE BELOW LEVEL  LOST WITHHELD  ROW".into());
-            for r in theirs {
-                out.push(format!(
-                    "    {:>5} {:>5} {:>5} {:>5} {:>8}  {}  [{}]",
-                    r.above, r.below, r.level, r.lost, r.withheld, r.metric, r.cell
-                ));
-            }
+            let counted = |r: &&PairCount| {
+                let [above, below, level, lost, withheld] = [r.above, r.below, r.level, r.lost, r.withheld].map(|n| n.to_string());
+                [above, below, level, lost, withheld, format!("{}  [{}]", r.metric, r.cell)]
+            };
+            let columns = [right(4, 0), right(1, 0), right(1, 0), right(1, 5), right(1, 0), left(2, 0)];
+            out.extend(table::laid(&columns, &["ABOVE", "BELOW", "LEVEL", "LOST", "WITHHELD", "ROW"], &theirs.iter().map(counted).collect::<Vec<_>>()));
         }
     }
     out
@@ -320,7 +308,7 @@ fn comparison(bench: &Bench, meta: &Meta, up: &[&ArmResult]) -> Vec<String> {
     ];
     let mut header = vec!["DRAW".to_string(), reference];
     header.extend(others.iter().map(|a| a.label()));
-    out.extend(table(&header, &rows));
+    out.extend(table::report(&header, &rows));
     out
 }
 
@@ -342,7 +330,10 @@ fn recorded_family(bench: &Bench, name: &str) -> String {
 
 /// The run's report.
 pub fn text(bench: &Bench, meta: &Meta, arms: &[ArmResult]) -> String {
-    let mut out = vec![format!("PRISM {}", bench.title), head("PRISM", meta.version)];
+    let mut out = vec![format!("PRISM {}", bench.title)];
+    out.extend(bench.credit.clone());
+    out.push(head("PRISM", meta.version));
+    out.extend(meta.head.iter().map(|(name, value)| head(name, value)));
     out.extend(meta.info.iter().map(|(k, v)| head(&k.to_uppercase(), v)));
     out.push(head("ITERATIONS", &meta.iterations.to_string()));
     out.push(head("MAX CPUS", &meta.max_cpus.to_string()));
@@ -389,7 +380,7 @@ pub fn text(bench: &Bench, meta: &Meta, arms: &[ArmResult]) -> String {
                 .map(|a| vec![a.label(), shown(a.thermal[0].map(Value::Num).as_ref(), 0, ""), shown(a.thermal[1].map(Value::Num).as_ref(), 0, "")])
                 .collect();
             out.push(String::new());
-            out.extend(table(&["SCHEDULER".into(), "START C".into(), "END C".into()], &rows));
+            out.extend(table::report(&["SCHEDULER", "START C", "END C"], &rows));
         }
         let compared = comparison(bench, meta, &up);
         if !compared.is_empty() {
@@ -423,7 +414,7 @@ pub fn text(bench: &Bench, meta: &Meta, arms: &[ArmResult]) -> String {
                             row
                         })
                         .collect();
-                    out.extend(table(&header, &rows));
+                    out.extend(table::report(&header, &rows));
                 }
                 Columns::Arms => {
                     let mut header = vec!["READING".to_string()];
@@ -439,7 +430,7 @@ pub fn text(bench: &Bench, meta: &Meta, arms: &[ArmResult]) -> String {
                     if let Some(shares) = beside {
                         rows.push(std::iter::once(OTHER_WORK.to_string()).chain(shares).collect());
                     }
-                    out.extend(table(&header, &rows));
+                    out.extend(table::report(&header, &rows));
                 }
             }
             // The programs behind each arm's peak, of the iteration it is of.
@@ -537,7 +528,7 @@ pub fn text(bench: &Bench, meta: &Meta, arms: &[ArmResult]) -> String {
 /// is called another, where the draw's header says where the recorder runs.
 fn not_the_recorder(comm: &str) -> String {
     match comm {
-        "montauk" => "another montauk".into(),
+        MONTAUK => format!("another {MONTAUK}"),
         other => other.to_string(),
     }
 }
@@ -588,7 +579,7 @@ fn served(took: &[(&ArmResult, &Draw)]) -> Vec<String> {
             std::iter::once(name).chain(cells).collect()
         })
         .collect();
-    std::iter::once("SERVED TO montauk OVER THE RECORDING: A _total ITS RISE, ANY OTHER ITS MEAN".to_string()).chain(table(&header, &rows)).collect()
+    std::iter::once("SERVED TO montauk OVER THE RECORDING: A _total ITS RISE, ANY OTHER ITS MEAN".to_string()).chain(table::report(&header, &rows)).collect()
 }
 
 /// A cell's draws at one width, the k-th of each arm's `of`: For those
@@ -631,7 +622,7 @@ fn recorded(bench: &Bench, cell: &Cell, cores: usize, (k, of): (usize, usize), d
     }
     rows.retain(|r| r[1..].iter().any(|c| c != "--"));
     if !rows.is_empty() {
-        out.extend(table(&header, &rows));
+        out.extend(table::report(&header, &rows));
     }
     out.extend(served(&took));
     for (a, d) in &took {
@@ -756,7 +747,7 @@ fn loads(a: &Arm, up: &[&ArmResult]) -> Vec<String> {
             row
         })
         .collect();
-    out.extend(table(&header, &rows));
+    out.extend(table::report(&header, &rows));
     for r in &loaded {
         let Some(l) = r.loads.last().filter(|l| !l.head.is_empty() || !l.tail.is_empty()) else { continue };
         out.push(String::new());
@@ -890,7 +881,7 @@ const MAP: &str = "map";
 
 /// Those three families of `bench`'s proms. None is a reading of the bench,
 /// so a pass in rounds pairs no row of them.
-pub fn kept(bench: &Bench) -> [String; 3] {
+pub fn kept_families(bench: &Bench) -> [String; 3] {
     [COUNTED, SERVED, MAP].map(|family| format!("prism_{}_{family}", bench.name))
 }
 
@@ -918,8 +909,7 @@ fn keeps(f: &mut Families, p: &str, redact: bool, it: &Iteration, l: &[(&str, St
         let mut of = l.to_vec();
         of.push(("series", c.series.clone()));
         if redact {
-            let sum: f64 = c.rose.iter().map(|(_, rise)| rise).sum();
-            f.add(&counted, help, "gauge", format!("{counted}{} {sum}", labels(&of)));
+            f.add(&counted, help, "gauge", format!("{counted}{} {}", labels(&of), c.summed.unwrap_or(0.0)));
             continue;
         }
         let taken: Vec<&str> = of.iter().map(|(name, _)| *name).collect();
@@ -950,7 +940,8 @@ fn keeps(f: &mut Families, p: &str, redact: bool, it: &Iteration, l: &[(&str, St
 }
 
 /// The metric that names each arm's build, one sample an arm: Its program's
-/// digest as binary and, where the program stands in a tree PRISM made, the
+/// digest as binary, what the program answered to --version where it gave
+/// an answer and, where the program stands in a tree PRISM made, the
 /// tree's digest, the commit it stood on and whether it held work not
 /// committed. No bench's metric takes the name, each being prism_BENCH_NAME,
 /// and it is no reading, so no comparison reads it.
@@ -970,7 +961,7 @@ fn builds(arms: &[ArmResult]) -> Vec<(String, &Build)> {
 }
 
 /// The labels PRISM writes on a run's _info itself, which --info cannot set.
-pub const OWN_INFO: [&str; 3] = ["prism_version", "iteration", "iterations"];
+pub const OWN_INFO: [&str; 4] = ["prism_version", "kernel", "iteration", "iterations"];
 
 /// One --info word as the label it puts on the run's _info: A Prometheus
 /// label name PRISM does not write itself, given once, and a one-line value.
@@ -978,11 +969,7 @@ pub fn info_label(word: &str, given: &[(String, String)]) -> Result<(String, Str
     let Some((key, value)) = word.split_once('=') else {
         return Err(format!("--info {word}: write KEY=VALUE, as in version=1.2.0"));
     };
-    let mut chars = key.chars();
-    let named = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !key.starts_with("__");
-    if !named {
+    if !tools::identifier(key) || key.starts_with("__") {
         return Err(format!("--info '{key}': a label name is letters, digits and '_', opening with no digit and no '__'"));
     }
     if OWN_INFO.contains(&key) {
@@ -1009,7 +996,8 @@ pub fn info_label(word: &str, given: &[(String, String)]) -> Result<(String, Str
 /// carries the draw a draw-only cell took in it, with whether it held, and
 /// the first the draw ahead of a cell's timed iterations, so no draw counts
 /// twice. Its _info holds
-/// PRISM's version as prism_version beside the operator's --info labels,
+/// PRISM's version as prism_version and the machine's Linux release as
+/// kernel beside the operator's --info labels,
 /// which is where montauk's rows read a run's version and commit. What the
 /// iteration keeps of its cells' recordings stands after all of it. Each
 /// arm's build is one sample of BUILD.
@@ -1018,6 +1006,9 @@ pub fn prom(bench: &Bench, meta: &Meta, arms: &[ArmResult], k: usize, unix: u64)
     let mut f = Families::default();
     let mut kept = Families::default();
     let mut info = vec![("prism_version", meta.version.to_string())];
+    if !meta.kernel.is_empty() {
+        info.push(("kernel", meta.kernel.to_string()));
+    }
     info.extend(meta.info.iter().map(|(name, value)| (name.as_str(), value.clone())));
     info.push(("iteration", (k + 1).to_string()));
     info.push(("iterations", meta.iterations.to_string()));
@@ -1025,6 +1016,9 @@ pub fn prom(bench: &Bench, meta: &Meta, arms: &[ArmResult], k: usize, unix: u64)
     f.add(&format!("{p}_timestamp_seconds"), "unix time of the run", "gauge", format!("{p}_timestamp_seconds {unix}"));
     for (arm, build) in builds(arms) {
         let mut l = vec![("scheduler", arm), ("binary", build.binary.clone())];
+        if let Some(version) = &build.version {
+            l.push(("version", version.clone()));
+        }
         if let Some(tree) = &build.tree {
             l.push(("tree", tree.digest.clone()));
             if !tree.commit.is_empty() {
@@ -1032,7 +1026,7 @@ pub fn prom(bench: &Bench, meta: &Meta, arms: &[ArmResult], k: usize, unix: u64)
             }
             l.push(("dirty", u8::from(tree.dirty).to_string()));
         }
-        f.add(BUILD, "the build each arm ran, and the tree PRISM made that it was built in (value always 1)", "gauge", format!("{BUILD}{} 1", labels(&l)));
+        f.add(BUILD, "the build each arm ran, the version its program answered and the tree PRISM made that it was built in (value always 1)", "gauge", format!("{BUILD}{} 1", labels(&l)));
     }
     for arm in arms.iter().filter(|a| a.ran()) {
         let mut base = vec![("scheduler", arm.label()), ("cores", arm.cores.to_string())];

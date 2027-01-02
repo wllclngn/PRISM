@@ -316,7 +316,7 @@ fn disks(g: &Guest, places: &Places, me: &User) -> Result<(Vec<PathBuf>, Option<
     match made {
         Ok(()) => Ok((files, Some(cleanup))),
         Err(e) => {
-            guard::run(cleanup);
+            guard::undo_now(cleanup);
             Err(e)
         }
     }
@@ -442,7 +442,7 @@ pub fn run(g: &Guest, places: &Places, me: &User, out: Option<&Path>) -> Result<
     log::section(&g.name, "boot");
     let ended = booted(g, kernel, me, &disks, &folder, writes);
     if let Some(cleanup) = cleanup {
-        guard::run(cleanup);
+        guard::undo_now(cleanup);
     }
     let (reason_word, seconds, qemu) = ended?;
     let said = folder.join(guest::REAP);

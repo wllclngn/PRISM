@@ -8,13 +8,15 @@
 //! compare module groups them into the comparison across arms, and the files
 //! module says which files a recorded tree read and wrote.
 //! `montauk --anomalies` ranks what runs on the box now, and `montauk --json`
-//! reads its PipeWire nodes. The install module is montauk for a box without
-//! it.
+//! reads its PipeWire nodes. The left module reads `montauk --processes`,
+//! what is alive, and says what a run left behind. The install module is
+//! montauk for a box without it.
 #![forbid(unsafe_code)]
 
 pub mod compare;
 pub mod files;
 pub mod install;
+pub mod left;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -25,8 +27,10 @@ use std::time::Duration;
 
 use prism_core::SIGINT;
 use prism_core::changes::Changes;
-use prism_core::child::{Captured, Child, Ended, NotReady, Output, Spawn};
+use prism_core::child::{Child, Ended, NotReady, Output};
 use prism_core::guard;
+use prism_core::montauk::Words;
+use prism_core::tools::{self, SUBLIMATION};
 use prism_core::user::{self, User};
 use serde::Deserialize;
 
@@ -186,28 +190,18 @@ impl Recording {
         user::make_dirs(dir, owner)?;
         // The name montauk's --digest reads a recording directory's events by.
         let events = spec.stream.clone().unwrap_or_else(|| dir.join("events.bin"));
-        let out = if spec.stream.is_some() { "--stream-out" } else { "--trace-out" };
         let log = dir.join("montauk.log");
-        let mut argv: Vec<OsString> = vec![spec.montauk.clone()];
-        argv.extend(["--trace".into(), spec.pattern.clone().into(), "--log".into(), dir.into()]);
-        argv.extend(["--log-interval-ms".into(), spec.interval_ms.to_string().into(), "--trace-ring-bytes".into(), RING.into()]);
-        argv.extend(["--bpf-stats".into(), out.into(), events.clone().into()]);
-        if spec.sched_detail {
-            argv.push("--sched-detail".into());
-        }
-        if let Some(classes) = &spec.classes {
-            argv.extend(["--trace-classes".into(), classes.into()]);
-        }
-        if let Some(calls) = &spec.syscalls {
-            argv.extend(["--trace-syscalls".into(), calls.into()]);
-        }
-        if let Some(bytes) = spec.path_bytes {
-            argv.extend(["--trace-path-bytes".into(), bytes.to_string().into()]);
-        }
-        if spec.bpf_lines {
-            argv.push("--bpf-lines".into());
-        }
-        let mut spawn = Spawn::new(&argv).stdout(Output::Path(log.clone())).stderr(Output::Path(log.clone())).stop_signal(SIGINT);
+        let words = Words::trace(&spec.montauk, &spec.pattern, dir)
+            .interval_ms(spec.interval_ms)
+            .ring(RING)
+            .bpf_stats()
+            .events_to(&events, spec.stream.is_some())
+            .sched_detail(spec.sched_detail)
+            .classes(spec.classes.as_deref())
+            .syscalls(spec.syscalls.as_deref())
+            .path_bytes(spec.path_bytes)
+            .bpf_lines(spec.bpf_lines);
+        let mut spawn = words.spawn().stdout(Output::Path(log.clone())).stderr(Output::Path(log.clone())).stop_signal(SIGINT);
         spawn = match spec.stream {
             Some(_) => spawn.stop_bound(STREAM_STOP_BOUND),
             None => spawn.stop_bound(STOP_BOUND).stop_waits_on(&events),
@@ -280,13 +274,9 @@ impl Logged {
             ));
         }
         let log = dir.join("montauk.log");
-        let ms = SCRAPE_MS.to_string();
-        let mut argv: Vec<OsString> = vec![spec.montauk.clone(), "--headless".into(), "--log".into(), scrapes.clone().into()];
-        argv.extend(["--log-interval-ms".into(), ms.clone().into(), "--thermal-interval-ms".into(), ms.into()]);
-        if spec.pmu {
-            argv.push("--pmu-system".into());
-        }
-        let mut spawn = Spawn::new(&argv)
+        let words = Words::scrapes(&spec.montauk, &scrapes).interval_ms(SCRAPE_MS).thermal_ms(SCRAPE_MS).pmu(spec.pmu);
+        let mut spawn = words
+            .spawn()
             .stdout(Output::Path(log.clone()))
             .stderr(Output::Path(log.clone()))
             .stop_signal(SIGINT)
@@ -446,18 +436,79 @@ pub fn series(montauk: &OsStr, scrapes: &Path, family: &str) -> Result<Vec<Serie
             held.entry(row.labels.into_iter().collect()).or_default().push(value);
         }
     }
-    let collapsed = |values: Vec<f64>| {
-        let sum: f64 = values.iter().sum();
-        if counter { sum } else { sum / values.len() as f64 }
-    };
-    Ok(held.into_iter().map(|(labels, values)| Series { labels, value: collapsed(values) }).collect())
+    Ok(across(held, |_| !counter)?.into_iter().map(|(labels, value)| Series { labels, value }).collect())
+}
+
+/// The lines of sublimation's --json answer from a verb that writes lines.
+#[derive(Deserialize)]
+pub(crate) struct Lines {
+    pub(crate) lines: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Number {
+    value: Option<f64>,
+}
+
+/// The lines sublimation answers `words` with over `lines` as its stdin,
+/// their columns a tab apart: None of no line, which it is not asked. A
+/// thread that finds PRISM exiting halts.
+pub(crate) fn lines_of(words: &[&str], lines: &str) -> Result<Vec<String>, String> {
+    if lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let what = words.join(" ");
+    let file = compare::lines_file(lines).map_err(|e| format!("{SUBLIMATION} {what}: its lines: {e}"))?;
+    let answer = tools::sublimation(words, Some(file), &what)?;
+    let read: Lines = serde_json::from_slice(&answer).map_err(|e| format!("{SUBLIMATION} {what}: its answer did not read: {e}"))?;
+    Ok(read.lines)
+}
+
+/// Each series of `held` with its rows, one a capture of the recording, as
+/// one value, in their order: The row itself where one capture holds the
+/// series, which is every series of a recording PRISM made, and where
+/// several do sublimation's group over them, a gauge's rows as their mean
+/// and a counter's summed.
+fn across<K: Ord>(held: BTreeMap<K, Vec<f64>>, gauge: impl Fn(&K) -> bool) -> Result<Vec<(K, f64)>, String> {
+    let mut lines = [String::new(), String::new()];
+    for (at, (key, rows)) in held.iter().enumerate().filter(|(_, (_, rows))| rows.len() > 1) {
+        for row in rows {
+            lines[usize::from(gauge(key))].push_str(&format!("{at}\t{row}\n"));
+        }
+    }
+    let mut grouped: BTreeMap<usize, f64> = BTreeMap::new();
+    for (op, lines) in ["sum", "mean"].into_iter().zip(&lines) {
+        for line in lines_of(&["group", "1", op, "2", "--delim", "\t"], lines)? {
+            let read = line.split_once('\t').and_then(|(at, value)| Some((at.parse().ok()?, value.parse().ok()?)));
+            let (at, value) = read.ok_or_else(|| format!("{SUBLIMATION} group: its line {line:?} is no series and value"))?;
+            grouped.insert(at, value);
+        }
+    }
+    held.into_iter()
+        .enumerate()
+        .map(|(at, (key, rows))| match (rows.as_slice(), grouped.get(&at)) {
+            ([row], _) => Ok((key, *row)),
+            (_, Some(value)) => Ok((key, *value)),
+            _ => Err(format!("{SUBLIMATION} group answered {} of the series it was given and not all", grouped.len())),
+        })
+        .collect()
+}
+
+/// sublimation's sum of `values`.
+fn sum(values: impl Iterator<Item = f64>) -> Result<f64, String> {
+    let lines: String = values.map(|value| format!("{value}\n")).collect();
+    let file = compare::lines_file(&lines).map_err(|e| format!("{SUBLIMATION} sum: its lines: {e}"))?;
+    let answer = tools::sublimation(["sum"], Some(file), "sum")?;
+    let read: Number = serde_json::from_slice(&answer).map_err(|e| format!("{SUBLIMATION} sum: its answer did not read: {e}"))?;
+    read.value.ok_or_else(|| format!("{SUBLIMATION} sum answered no value"))
 }
 
 /// The value of `family` over the metrics recording at `scrapes`, across
 /// every series whose labels hold each of `labels`, with the first of them
-/// in the order of their labels: A counter's rises summed, or a gauge's
-/// mean, which one series alone may hold, since a sum of means reads
-/// nothing. None when no series holds them.
+/// in the order of their labels: A counter's rises summed, which is
+/// sublimation's sum where several series hold them, or a gauge's mean,
+/// which one series alone may hold, since a sum of means reads nothing.
+/// None when no series holds them.
 pub fn collapsed(montauk: &OsStr, scrapes: &Path, family: &str, labels: &[(String, String)]) -> Result<Option<(f64, Series)>, String> {
     let held: Vec<Series> =
         series(montauk, scrapes, family)?.into_iter().filter(|s| labels.iter().all(|(k, v)| s.label(k) == Some(v.as_str()))).collect();
@@ -465,7 +516,11 @@ pub fn collapsed(montauk: &OsStr, scrapes: &Path, family: &str, labels: &[(Strin
     if gauge(family) && held.len() > 1 {
         return Err(format!("{family} is a gauge, and {} of its series hold the labels given: name labels one series holds", held.len()));
     }
-    Ok(Some((held.iter().map(|s| s.value).sum(), first)))
+    let value = match held.as_slice() {
+        [one] => one.value,
+        several => sum(several.iter().map(|s| s.value))?,
+    };
+    Ok(Some((value, first)))
 }
 
 /// The prefix of every family montauk's own collectors write. A provider's
@@ -502,17 +557,7 @@ pub fn served(montauk: &OsStr, scrapes: &Path, redact: bool) -> Result<Vec<Serve
             held.entry((row.metric, row.labels.into_iter().collect())).or_default().push(value);
         }
     }
-    let collapsed = |family: &str, values: Vec<f64>| {
-        let sum: f64 = values.iter().sum();
-        if gauge(family) { sum / values.len() as f64 } else { sum }
-    };
-    Ok(held
-        .into_iter()
-        .map(|((family, labels), values)| {
-            let value = collapsed(&family, values);
-            Served { family, labels, value }
-        })
-        .collect())
+    Ok(across(held, |(family, _)| gauge(family))?.into_iter().map(|((family, labels), value)| Served { family, labels, value }).collect())
 }
 
 /// A PipeWire node montauk's snapshot reads.
@@ -540,8 +585,7 @@ struct PipeWire {
 /// None when it reached no PipeWire daemon. A thread that finds PRISM
 /// exiting halts.
 pub fn pipewire_nodes(montauk: &OsStr, env: &[(OsString, OsString)]) -> Result<Option<Vec<Node>>, String> {
-    let argv: Vec<OsString> = vec![montauk.into(), "--json".into()];
-    let snapshot: Snapshot = serde_json::from_slice(&ask(&argv, env)?).map_err(|e| format!("montauk --json: {e}"))?;
+    let snapshot: Snapshot = serde_json::from_slice(&Words::snapshot(montauk).json().answer(env)?.stdout).map_err(|e| format!("montauk --json: {e}"))?;
     Ok(snapshot.pipewire.map(|p| p.nodes))
 }
 
@@ -571,10 +615,13 @@ pub struct Report {
     pub gauges: Vec<Gauge>,
 }
 
-/// One cause montauk ranks in a report: What it is, its kind, and the metric
-/// that ranked it with its value.
+/// One cause montauk ranks in a report: What it is, its kind, the metric
+/// that ranked it with its value, and how bad montauk calls it.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Offender {
+    /// montauk's own severity: 2 high, 1 medium and 0 low.
+    #[serde(default)]
+    pub sev: i64,
     #[serde(default)]
     pub kind: String,
     #[serde(default)]
@@ -616,30 +663,6 @@ impl Envelope {
     pub fn trace(&self, field: &str) -> Option<f64> {
         self.trace.get(field)?.as_f64()
     }
-
-    /// The sentence montauk concludes `report` with.
-    pub fn verdict(&self, report: &str) -> Option<&str> {
-        self.report(report).map(|r| r.verdict.as_str()).filter(|v| !v.is_empty())
-    }
-}
-
-/// What montauk printed for `argv`, run with `env` beside PRISM's, refused
-/// unless it exited 0. A thread that finds PRISM exiting halts.
-fn ask(argv: &[OsString], env: &[(OsString, OsString)]) -> Result<Vec<u8>, String> {
-    asked(argv, env).map(|out| out.stdout)
-}
-
-/// What `ask` gives, with the pid montauk answered as.
-fn asked(argv: &[OsString], env: &[(OsString, OsString)]) -> Result<Captured, String> {
-    let mode = argv.get(1).map(|a| a.to_string_lossy().into_owned()).unwrap_or_default();
-    let spawn = env.iter().fold(Spawn::new(argv), |spawn, (key, value)| spawn.env(key, value));
-    let out = spawn.answer().map_err(|e| format!("montauk {mode} did not run: {e}"))?;
-    if out.ended.code != Some(0) {
-        let why = String::from_utf8_lossy(&out.stderr);
-        let last = why.trim().lines().last().unwrap_or("").to_string();
-        return Err(format!("montauk {mode} {}: {last}", out.ended));
-    }
-    Ok(out)
 }
 
 /// Whom a reading of a capture narrows to: One process by its pid, or the
@@ -655,20 +678,13 @@ pub enum Narrow<'a> {
 /// when each fired, each process's name hashed where `redact` holds, as
 /// montauk's --redact hashes it. A thread that finds PRISM exiting halts.
 pub fn analyze(montauk: &OsStr, events: &Path, reports: &[&str], narrow: Option<Narrow>, redact: bool) -> Result<Envelope, String> {
-    let mut argv: Vec<OsString> = vec![montauk.into(), "--analyze".into(), events.into()];
-    if !reports.is_empty() {
-        argv.extend(["--report".into(), reports.join(",").into()]);
-    }
-    match narrow {
-        Some(Narrow::Pid(pid)) => argv.extend(["--pid".into(), pid.to_string().into()]),
-        Some(Narrow::Comm(name)) => argv.extend(["--comm".into(), name.into()]),
-        None => {}
-    }
-    if redact {
-        argv.push("--redact".into());
-    }
-    argv.push("--json".into());
-    Envelope::parse(&ask(&argv, &[])?)
+    let words = Words::analyze(montauk, [events]).reports(reports);
+    let words = match narrow {
+        Some(Narrow::Pid(pid)) => words.pid(pid),
+        Some(Narrow::Comm(name)) => words.comm(name),
+        None => words,
+    };
+    Envelope::parse(&words.redact(redact).json().answer(&[])?.stdout)
 }
 
 /// montauk's `report` over the whole capture at `events`, as montauk renders
@@ -677,11 +693,7 @@ pub fn analyze(montauk: &OsStr, events: &Path, reports: &[&str], narrow: Option<
 /// XDG_CACHE_HOME names its cache, and never into the user's. A thread that
 /// finds PRISM exiting halts.
 pub fn report_text(montauk: &OsStr, events: &Path, report: &str, cache: &Path, redact: bool) -> Result<String, String> {
-    let mut argv: Vec<OsString> = vec![montauk.into(), "--analyze".into(), events.into(), "--report".into(), report.into()];
-    if redact {
-        argv.push("--redact".into());
-    }
-    rendered(&argv, cache)
+    rendered(&Words::analyze(montauk, [events]).reports(&[report]).redact(redact), cache)
 }
 
 /// montauk's digest of the recording at `dir`, every report over its events
@@ -690,17 +702,13 @@ pub fn report_text(montauk: &OsStr, events: &Path, report: &str, cache: &Path, r
 /// under `cache`, as report_text's does. A thread that finds PRISM exiting
 /// halts.
 pub fn digest_text(montauk: &OsStr, dir: &Path, cache: &Path, redact: bool) -> Result<String, String> {
-    let mut argv: Vec<OsString> = vec![montauk.into(), "--analyze".into(), dir.into(), "--digest".into()];
-    if redact {
-        argv.push("--redact".into());
-    }
-    rendered(&argv, cache)
+    rendered(&Words::analyze(montauk, [dir]).digest().redact(redact), cache)
 }
 
-/// montauk's text for `argv`, its analysis written under `cache`.
-fn rendered(argv: &[OsString], cache: &Path) -> Result<String, String> {
+/// montauk's text for `words`, its analysis written under `cache`.
+fn rendered(words: &Words, cache: &Path) -> Result<String, String> {
     let env = [("XDG_CACHE_HOME".into(), cache.as_os_str().to_os_string())];
-    ask(argv, &env).map(|out| String::from_utf8_lossy(&out).trim_end().to_string())
+    words.answer(&env).map(|out| String::from_utf8_lossy(&out.stdout).trim_end().to_string())
 }
 
 #[derive(Deserialize)]
@@ -717,27 +725,18 @@ struct Asked {
 /// too, a least, a most, a mean or a pNN: montauk answers 0 for each, which
 /// would read as a measure of zero. A thread that finds PRISM exiting halts.
 pub fn query(montauk: &OsStr, events: &Path, words: &[String], narrow: Option<Narrow>, stats: &[&str]) -> Result<BTreeMap<String, Option<f64>>, String> {
-    let mut argv: Vec<OsString> = vec![montauk.into(), "--analyze".into(), events.into()];
-    argv.extend(words.iter().map(OsString::from));
-    match narrow {
-        Some(Narrow::Pid(pid)) => argv.extend(["--where".into(), format!("pid={pid}").into()]),
-        Some(Narrow::Comm(name)) => argv.extend([
-            "--intersect".into(),
-            "comm".into(),
-            "--on".into(),
-            "pid=pid".into(),
-            "--on-where".into(),
-            format!("comm~{name}").into(),
-        ]),
-        None => {}
-    }
+    let asked = Words::analyze(montauk, [events]).query(words);
+    let asked = match narrow {
+        Some(Narrow::Pid(pid)) => asked.holding(&format!("pid={pid}")),
+        Some(Narrow::Comm(name)) => asked.intersect("comm").on("pid=pid").on_where(&format!("comm~{name}")),
+        None => asked,
+    };
     // The count is asked for beside them, to tell no event from a zero.
     let mut asking = stats.to_vec();
     if !asking.contains(&"n") {
         asking.push("n");
     }
-    argv.extend(["--stats".into(), asking.join(",").into(), "--json".into()]);
-    let asked: Asked = serde_json::from_slice(&ask(&argv, &[])?).map_err(|e| format!("montauk's query answer: {e}"))?;
+    let asked: Asked = serde_json::from_slice(&asked.stats(&asking.join(",")).json().answer(&[])?.stdout).map_err(|e| format!("montauk's query answer: {e}"))?;
     let number = |stat: &str| asked.stats.get(stat).and_then(serde_json::Value::as_f64);
     let none_selected = number("n") == Some(0.0);
     Ok(stats.iter().map(|s| (s.to_string(), number(s).filter(|_| !none_selected || matches!(*s, "n" | "sum" | "age")))).collect())
@@ -751,13 +750,10 @@ struct Rows {
     rows: Vec<Vec<serde_json::Value>>,
 }
 
-/// montauk's rows for the query `words` over the capture at `events`. A
-/// selection that holds no event answers no row.
-fn rows(montauk: &OsStr, events: &Path, words: &[&str]) -> Result<Rows, String> {
-    let mut argv: Vec<OsString> = vec![montauk.into(), "--analyze".into(), events.into()];
-    argv.extend(words.iter().map(OsString::from));
-    argv.push("--json".into());
-    serde_json::from_slice(&ask(&argv, &[])?).map_err(|e| format!("montauk's query answer: {e}"))
+/// montauk's rows for `query`, the analyzer over a capture with a query's
+/// words. A selection that holds no event answers no row.
+fn rows(query: Words) -> Result<Rows, String> {
+    serde_json::from_slice(&query.json().answer(&[])?.stdout).map_err(|e| format!("montauk's query answer: {e}"))
 }
 
 /// What a capture holds of how the processes of its tree ended.
@@ -776,14 +772,12 @@ pub struct Ends {
 /// neither, since the capture cannot tell it from a thread: That the tree
 /// ended is its cgroups' to say. A thread that finds PRISM exiting halts.
 pub fn ends(montauk: &OsStr, events: &Path) -> Result<Ends, String> {
-    let count = |words: &[&str]| -> Result<u64, String> {
-        let counted = rows(montauk, events, words)?;
+    let of = |what: &str| Words::analyze(montauk, [events]).select(what);
+    let count = |query: Words| -> Result<u64, String> {
+        let counted = rows(query.count())?;
         Ok(counted.rows.first().and_then(|row| row.first()).and_then(serde_json::Value::as_u64).unwrap_or(0))
     };
-    Ok(Ends {
-        ended: count(&["--select", "exit", "--count"])?,
-        running: count(&["--select", "exec", "--subtract", "exit", "--on", "pid=pid", "--count"])?,
-    })
+    Ok(Ends { ended: count(of("exit"))?, running: count(of("exec").subtract("exit").on("pid=pid"))? })
 }
 
 /// How a process began inside a capture.
@@ -805,8 +799,8 @@ pub struct Began {
 /// as of a process that began before it. A thread that finds PRISM exiting
 /// halts.
 pub fn began(montauk: &OsStr, events: &Path, pid: u32) -> Result<Option<Began>, String> {
-    let last = |words: &[&str], parent: &str, what: &str| -> Result<Option<(u32, String, Duration)>, String> {
-        let asked = rows(montauk, events, words)?;
+    let last = |of: &str, holds: &str, parent: &str, what: &str| -> Result<Option<(u32, String, Duration)>, String> {
+        let asked = rows(Words::analyze(montauk, [events]).select(of).holding(holds))?;
         let Some(row) = asked.rows.last() else {
             return Ok(None);
         };
@@ -818,10 +812,10 @@ pub fn began(montauk: &OsStr, events: &Path, pid: u32) -> Result<Option<Began>, 
         )))
     };
     let (by_pid, by_child) = (format!("pid={pid}"), format!("child_pid={pid}"));
-    if let Some((parent, what, at)) = last(&["--select", "exec", "--where", &by_pid], "ppid", "argv")? {
+    if let Some((parent, what, at)) = last("exec", &by_pid, "ppid", "argv")? {
         return Ok(Some(Began { parent, what, ran: true, at }));
     }
-    let forked = last(&["--select", "fork", "--where", &by_child], "pid", "comm")?;
+    let forked = last("fork", &by_child, "pid", "comm")?;
     Ok(forked.map(|(parent, what, at)| Began { parent, what, ran: false, at }))
 }
 
@@ -846,8 +840,7 @@ struct Ranked {
 /// own snapshot's work, and ran beside nothing of the caller's. One more is
 /// asked for, so leaving it out leaves `n`.
 pub fn anomalies(montauk: &OsStr, n: usize) -> Result<Vec<Anomaly>, String> {
-    let argv: Vec<OsString> = vec![montauk.into(), "--anomalies".into(), (n + 1).to_string().into()];
-    let out = asked(&argv, &[])?;
+    let out = Words::anomalies(montauk, n + 1).answer(&[])?;
     let ranked = serde_json::from_slice::<Ranked>(&out.stdout).map_err(|e| format!("montauk --anomalies: {e}"))?;
     Ok(ranked.anomalies.into_iter().filter(|a| a.pid != out.pid).take(n).collect())
 }
@@ -883,14 +876,28 @@ pub struct Holds {
 
 impl Holds {
     /// The `n` threads of `among` that held a CPU longest at a stretch, the
-    /// longest first: One row a thread, its longest run on any CPU.
-    pub fn longest(&self, among: &BTreeSet<u32>, n: usize) -> Vec<&Hold> {
-        let mut longest: Vec<&Hold> = self.holds.iter().filter(|h| among.contains(&h.tid)).collect();
-        longest.sort_by(|a, b| b.longest.cmp(&a.longest).then(a.tid.cmp(&b.tid)).then(a.cpu.cmp(&b.cpu)));
-        let mut seen = BTreeSet::new();
-        longest.retain(|h| seen.insert(h.tid));
-        longest.truncate(n);
-        longest
+    /// longest first: One row a thread, its longest run on any CPU, and of
+    /// two as long the lower thread and then the lower CPU. The order is
+    /// sublimation's sort, a thread's first row its group's and the `n`
+    /// its head's. A thread that finds PRISM exiting halts.
+    pub fn longest(&self, among: &BTreeSet<u32>, n: usize) -> Result<Vec<&Hold>, String> {
+        let held: Vec<&Hold> = self.holds.iter().filter(|h| among.contains(&h.tid)).collect();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let lines: String = held.iter().enumerate().map(|(at, h)| format!("{at}\t{}\t{}\t{}\n", h.longest.as_nanos(), h.tid, h.cpu)).collect();
+        let most = n.to_string();
+        let by = |column: &'static str| ["sort", "--keyed", "--field", column, "--numeric", "--delim", "\t", "--then"];
+        let longest_first = ["sort", "--keyed", "--field", "2", "--numeric", "--desc", "--delim", "\t"];
+        let a_thread_once = ["--then", "group", "3", "first", "1", "--delim", "\t", "--then", "head", most.as_str()];
+        let words: Vec<&str> = by("4").into_iter().chain(by("3")).chain(longest_first).chain(a_thread_once).collect();
+        lines_of(&words, &lines)?
+            .iter()
+            .map(|line| {
+                let at = line.split('\t').nth(1).and_then(|at| at.parse::<usize>().ok());
+                at.and_then(|at| held.get(at).copied()).ok_or_else(|| format!("{SUBLIMATION} group: its line {line:?} names no hold it was given"))
+            })
+            .collect()
     }
 }
 
@@ -920,24 +927,14 @@ struct PerKey {
     max: f64,
 }
 
-/// Each run on a CPU of a thread the capture records no wake of, from its
-/// switch-in to the next switch-in or idle there: montauk records a wake
-/// for a thread of the tree alone and a switch-in for every thread. So a
-/// program that ran before it was traced is not named as beside itself.
-const HOLDS: [&str; 12] = [
-    "--select",
-    "sched.switch_in",
-    "--subtract",
-    "sched.wake2run",
-    "--on",
-    "pid=pid",
-    "--pair",
-    "switch_in,cpu_idle",
-    "--by",
-    "cpu,open.pid",
-    "--stats",
-    "n,max",
-];
+/// Each run on a CPU of a thread the capture at `events` records no wake
+/// of, from its switch-in to the next switch-in or idle there: montauk
+/// records a wake for a thread of the tree alone and a switch-in for every
+/// thread. So a program that ran before it was traced is not named as
+/// beside itself.
+fn holds(montauk: &OsStr, events: &Path) -> Words {
+    Words::analyze(montauk, [events]).select("sched.switch_in").subtract("sched.wake2run").on("pid=pid").paired("switch_in,cpu_idle").by("cpu,open.pid").stats("n,max")
+}
 
 /// The report a capture's header is asked for with: One that reads no event
 /// of the scheduler's, so it costs a pass and nothing more.
@@ -957,10 +954,7 @@ pub fn holds_outside(montauk: &OsStr, events: &Path) -> Result<Holds, String> {
     if dropped > 0 {
         return Ok(Holds { dropped, ..Holds::default() });
     }
-    let mut argv: Vec<OsString> = vec![montauk.into(), "--analyze".into(), events.into()];
-    argv.extend(HOLDS.map(OsString::from));
-    argv.push("--json".into());
-    let keyed: Keyed = serde_json::from_slice(&ask(&argv, &[])?).map_err(|e| format!("montauk's query answer: {e}"))?;
+    let keyed: Keyed = serde_json::from_slice(&holds(montauk, events).json().answer(&[])?.stdout).map_err(|e| format!("montauk's query answer: {e}"))?;
     let narrow = |n: u64| u32::try_from(n).ok();
     let holds: Vec<Hold> = keyed
         .per_key
@@ -978,7 +972,7 @@ pub fn holds_outside(montauk: &OsStr, events: &Path) -> Result<Holds, String> {
 /// and the one montauk saw latest is its own. A thread that finds PRISM
 /// exiting halts.
 pub fn thread_names(montauk: &OsStr, events: &Path) -> Result<BTreeMap<u32, String>, String> {
-    let named = rows(montauk, events, &["--select", "thread_name", "--by", "pid,comm", "--last"])?;
+    let named = rows(Words::analyze(montauk, [events]).select("thread_name").by("pid,comm").last())?;
     let at = |name: &str| named.columns.iter().position(|c| c == name);
     let (Some(pid), Some(comm), Some(t_ns)) = (at("pid"), at("comm"), at("t_ns")) else {
         return Ok(BTreeMap::new());

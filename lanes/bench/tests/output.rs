@@ -2,7 +2,7 @@ mod common;
 
 use std::fs;
 
-use prism_bench::{Scan, scan, shown};
+use prism_bench::{Scan, excerpt, scan};
 
 use common::fixture;
 
@@ -39,13 +39,13 @@ fn a_scan_flags_each_line_once_in_order_less_its_exceptions() {
 }
 
 #[test]
-fn shown_is_the_head_and_the_tail_and_what_lies_between() {
-    let dir = fixture("shown");
+fn an_excerpt_is_the_head_and_the_tail_and_what_lies_between() {
+    let dir = fixture("excerpt");
     let file = dir.join("out.log");
     fs::write(&file, "1\n2\n3\n4\n5\n6\n").unwrap();
     let own = |ls: &[&str]| ls.iter().map(|l| l.to_string()).collect::<Vec<_>>();
-    assert_eq!(shown(&file, 2, 1).unwrap(), (own(&["1", "2"]), 3, own(&["6"])));
-    assert_eq!(shown(&file, 4, 2).unwrap(), (own(&["1", "2", "3", "4", "5", "6"]), 0, Vec::new()), "all of it when it fits");
-    assert_eq!(shown(&file, 0, 2).unwrap(), (Vec::new(), 4, own(&["5", "6"])));
-    assert!(shown(&dir.join("absent.log"), 1, 1).is_err());
+    assert_eq!(excerpt(&file, 2, 1).unwrap(), (own(&["1", "2"]), 3, own(&["6"])));
+    assert_eq!(excerpt(&file, 4, 2).unwrap(), (own(&["1", "2", "3", "4", "5", "6"]), 0, Vec::new()), "all of it when it fits");
+    assert_eq!(excerpt(&file, 0, 2).unwrap(), (Vec::new(), 4, own(&["5", "6"])));
+    assert!(excerpt(&dir.join("absent.log"), 1, 1).is_err());
 }

@@ -74,7 +74,7 @@ impl Aside {
 impl Drop for Aside {
     fn drop(&mut self) {
         if let Some(cleanup) = self.cleanup.take() {
-            guard::run(cleanup);
+            guard::undo_now(cleanup);
         }
     }
 }
@@ -99,7 +99,7 @@ fn unit_property(unit: &str, property: &str) -> String {
 /// Start `unit` and wait for sched_ext to name the scheduler it is named
 /// after. Another scheduler on its way out is waited for first, since a unit
 /// started while sched_ext still holds one cannot load its own.
-pub fn start(sx: &SchedExt, unit: &str, undo: bool) {
+pub fn put_back(sx: &SchedExt, unit: &str, undo: bool) {
     let ops = unit.strip_suffix(".service").unwrap_or(unit);
     if let Some(other) = sx.ops().filter(|now| now != ops)
         && !sx.wait_unloaded(UNIT_WAIT)
@@ -136,7 +136,7 @@ pub fn set_aside(sx: &SchedExt, what: For) -> Result<Option<Aside>, String> {
         Replay::Run { argv: ["systemctl", "start", unit.as_str()].map(OsString::from).to_vec(), bound: UNIT_WAIT },
         Replay::Await { path: sx.ops_file(), value: ops.clone(), bound: UNIT_WAIT },
     ];
-    let cleanup = guard::register_with(Stage::Final, &format!("start {unit}"), &replay, move || start(&back, &again, true))
+    let cleanup = guard::register_with(Stage::Final, &format!("start {unit}"), &replay, move || put_back(&back, &again, true))
         .map_err(|e| format!("{unit}: {e}"))?;
     let aside = Aside { unit, cleanup: Some(cleanup) };
     log::info(format!("{ops} is loaded: stopping {}, which starts again {}", aside.unit, what.back()));

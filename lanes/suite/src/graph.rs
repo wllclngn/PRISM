@@ -158,7 +158,7 @@ impl Suite {
             (several, project) => {
                 let mut names: Vec<String> = several.iter().map(|at| self.name(*at)).collect();
                 names.extend(project.map(|_| format!("the project {word}")));
-                Err(format!("{word} is {}: Name the step you mean as PROJECT:STEP", crate::listed(&names)))
+                Err(format!("{word} is {}: Name the step you mean as PROJECT:STEP", prism_core::log::listed(&names)))
             }
         }
     }

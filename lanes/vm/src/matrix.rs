@@ -120,8 +120,9 @@ pub fn build(t: &Ticket, rig: &Rig, me: &User, keep_build: bool) -> Result<Built
 /// Boot every cell of `t`, each of its reps in turn, and judge each as it
 /// ends: How many could not run. One cell that cannot run does not cost
 /// the matrix its report. `inside` is the ticket's bench as each guest
-/// takes it, where the ticket names one.
-pub fn run(t: &Ticket, built: &Built, rig: &Rig, me: &User, inside: Option<&Inside>) -> usize {
+/// takes it, where the ticket names one, and `read` hands over each run's
+/// analysis.
+pub fn run(t: &Ticket, built: &Built, rig: &Rig, me: &User, inside: Option<&Inside>, read: report::Reads) -> usize {
     let mut unrun = 0;
     let pairs = built.kernels.iter().flat_map(|k| built.schedulers.iter().map(move |s| (k, s)));
     for ((k, s), (initrd, identity)) in pairs.zip(&built.initrds) {
@@ -131,7 +132,7 @@ pub fn run(t: &Ticket, built: &Built, rig: &Rig, me: &User, inside: Option<&Insi
             let cell = Cell { kernel: k, scheduler: s, initrd, initrd_identity: identity, rep, inside };
             match cells::run(t, &cell, rig, me) {
                 Ok(ran) => {
-                    let verdict = report::evaluate(t, &ran).verdict;
+                    let verdict = report::evaluate(t, &ran, read).verdict;
                     let said = format!("{name}: {verdict} ({} after {:.0} s) {}", ran.reason, ran.seconds, ran.dir.display());
                     match verdict == report::MATCH {
                         true => log::info(said),

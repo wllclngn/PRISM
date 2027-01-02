@@ -59,7 +59,7 @@ fn helper() {
     let _guard = guard::install();
     let me = User::invoking().expect("the invoking user");
     let places = places(&dir);
-    let mut g = guest::load(&dir.join("guest.toml"), &me.home).expect("the guest's file holds");
+    let mut g = guest::guest_at(&dir.join("guest.toml"), &me.home).expect("the guest's file holds");
     // A stream is no key of a guest's file: A case that boots with one
     // leaves the file it is written to.
     let stream = dir.join("state/streamed.bin");

@@ -17,9 +17,10 @@ use std::time::SystemTime;
 use crate::sys;
 use crate::user::{self, User};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Level {
     Debug,
+    #[default]
     Info,
     Warn,
     Error,
@@ -53,15 +54,6 @@ impl Level {
     }
 }
 
-/// How many lines the process logged at each level.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Counts {
-    pub debug: u64,
-    pub info: u64,
-    pub warn: u64,
-    pub error: u64,
-}
-
 struct State {
     ready: bool,
     floor: Level,
@@ -69,7 +61,6 @@ struct State {
     stderr: bool,
     file: Option<File>,
     path: Option<PathBuf>,
-    counts: Counts,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -79,7 +70,6 @@ static STATE: Mutex<State> = Mutex::new(State {
     stderr: false,
     file: None,
     path: None,
-    counts: Counts { debug: 0, info: 0, warn: 0, error: 0 },
 });
 
 fn state() -> MutexGuard<'static, State> {
@@ -167,20 +157,12 @@ pub fn to_stderr() {
     state().stderr = true;
 }
 
-pub fn floor() -> Level {
-    state().floor
-}
-
 pub fn is_child() -> bool {
     state().child
 }
 
 pub fn path() -> Option<PathBuf> {
     state().path.clone()
-}
-
-pub fn counts() -> Counts {
-    state().counts
 }
 
 /// What a command PRISM starts inherits: It is a child, at this floor,
@@ -203,31 +185,61 @@ pub fn clock() -> String {
     format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second)
 }
 
+fn date_of(t: &sys::LocalTime) -> String {
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", t.year, t.month, t.day, t.hour, t.minute, t.second)
+}
+
 /// `YYYY-MM-DD HH:MM:SS`, the local time `at` was.
 pub fn date_time(at: SystemTime) -> String {
+    date_of(&sys::local_time(at))
+}
+
+/// `YYYY-MM-DD HH:MM:SS +HHMM`, the local time `at` was and how far that
+/// stood from UTC, which a stamp does not say.
+pub fn date_zone(at: SystemTime) -> String {
     let t = sys::local_time(at);
-    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", t.year, t.month, t.day, t.hour, t.minute, t.second)
+    let (sign, minutes) = (if t.offset < 0 { '-' } else { '+' }, t.offset.unsigned_abs() / 60);
+    format!("{} {sign}{:02}{:02}", date_of(&t), minutes / 60, minutes % 60)
 }
 
 /// `YYYYMMDD-HHMMSS`, the stamp a run's files carry.
 pub fn stamp() -> String {
-    let t = sys::local_time(SystemTime::now());
-    format!(
-        "{:04}{:02}{:02}-{:02}{:02}{:02}",
-        t.year, t.month, t.day, t.hour, t.minute, t.second
-    )
+    stamp_at(SystemTime::now())
+}
+
+fn stamp_of(t: &sys::LocalTime) -> String {
+    format!("{:04}{:02}{:02}-{:02}{:02}{:02}", t.year, t.month, t.day, t.hour, t.minute, t.second)
+}
+
+/// The stamp of a run that began at `at`.
+pub fn stamp_at(at: SystemTime) -> String {
+    stamp_of(&sys::local_time(at))
+}
+
+/// `YYYYMMDD-HHMMSSZ` at UTC, the stamp of a run whose folder sorts by its
+/// name: A local time repeats an hour a year.
+pub fn stamp_utc(at: SystemTime) -> String {
+    format!("{}Z", stamp_of(&sys::utc_time(at)))
 }
 
 /// `YYYY-MM-DD HH:MM:SS`, the local second a report says it was made in.
 pub fn dated() -> String {
-    let t = sys::local_time(SystemTime::now());
-    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", t.year, t.month, t.day, t.hour, t.minute, t.second)
+    date_of(&sys::local_time(SystemTime::now()))
 }
 
 /// The kernel's words for an error, without its number.
 pub fn reason(e: &io::Error) -> String {
     let text = e.to_string();
     text.split(" (os error").next().unwrap_or(&text).to_string()
+}
+
+/// `names` as a sentence lists them: a, b and c.
+pub fn listed<S: AsRef<str>>(names: &[S]) -> String {
+    let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+    match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => names.concat(),
+    }
 }
 
 /// One message as the logger prints it: Each of its lines stamped, with any
@@ -272,11 +284,7 @@ pub fn ask(question: &str) -> bool {
 pub fn ask_on(input: &mut impl BufRead, question: &str) -> bool {
     let line = render(&clock(), Level::Info, &format!("{question} [Y/N]: "));
     let prompt = line.trim_end_matches('\n');
-    {
-        let mut st = state();
-        st.counts.info += 1;
-        show(&st, prompt);
-    }
+    show(&state(), prompt);
     let mut answer = String::new();
     let ended = !matches!(input.read_line(&mut answer), Ok(n) if n > 0);
     let answer = answer.trim();
@@ -293,12 +301,6 @@ pub fn ask_on(input: &mut impl BufRead, question: &str) -> bool {
 pub fn emit(level: Level, msg: impl Display) {
     let text = render(&clock(), level, &msg.to_string());
     let mut st = state();
-    match level {
-        Level::Debug => st.counts.debug += 1,
-        Level::Info => st.counts.info += 1,
-        Level::Warn => st.counts.warn += 1,
-        Level::Error => st.counts.error += 1,
-    }
     let shown = level >= st.floor;
     put(&mut st, &text, shown);
 }

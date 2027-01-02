@@ -1,4 +1,4 @@
-// pand-affinity-churn.c -- oversubscribed affinity churn for the vm-matrix guest.
+// pand-affinity-churn: Oversubscribed affinity churn for a ticket's guest.
 //
 // THREADS threads, more than the guest has CPUs, each restrict themselves to a
 // random subset of 2..max(2, ncpu/2) CPUs, spin 20-200 us, sleep 50-500 us and

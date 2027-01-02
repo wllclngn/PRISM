@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 
 use common::{as_a_user, fixture};
 use prism_capture::install::{
-    GIT_HINTS, MONTAUK_BINARIES, MONTAUK_BUILD_HINTS, MONTAUK_CLONE, MontaukPlan, MontaukRemoval, MontaukVersion, montauk_distro,
+    GIT_HINTS, MONTAUK_BINARIES, MONTAUK_BUILD_HINTS, MontaukPlan, MontaukRemoval, MontaukVersion, montauk_distro,
     montauk_hint_lines, montauk_plan, montauk_repo_version, montauk_version_of, place_montauk, remove_montauk,
 };
+use prism_core::paths;
 
 /// A build folder holding `names`, each file its own name, and an empty bin.
 fn build_and_bin(name: &str, names: &[&str]) -> (PathBuf, PathBuf) {
@@ -32,9 +33,9 @@ fn v(text: &str) -> Option<MontaukVersion> {
 /// its recordings in.
 #[test]
 fn the_clone_is_a_folder_of_prisms_own_and_never_montauks() {
-    let clone = Path::new(MONTAUK_CLONE);
+    let clone = paths::montauk_clone();
     assert_eq!(clone.parent(), Some(Path::new("/tmp/prism")));
-    assert!(!Path::new("/tmp/montauk").starts_with(clone) && !clone.starts_with("/tmp/montauk"), "{MONTAUK_CLONE}");
+    assert!(!Path::new("/tmp/montauk").starts_with(&clone) && !clone.starts_with("/tmp/montauk"), "{}", clone.display());
 }
 
 #[test]
@@ -85,7 +86,9 @@ fn the_version_gate_upgrades_only_a_montauk_it_reads_as_behind() {
     assert_eq!(montauk_plan(true, None, v("9.2.0")), MontaukPlan::Keep, "so does a montauk that does not answer");
     assert_eq!(montauk_plan(true, v("9.1.0"), v("9.1.0")), MontaukPlan::Keep);
     assert_eq!(montauk_plan(true, v("9.2.0"), v("9.1.9")), MontaukPlan::Keep);
-    assert_eq!(montauk_plan(true, v("9.1"), v("9.1.0")), MontaukPlan::Keep, "a part left out is 0");
+    assert_eq!(montauk_plan(true, v("9.1.0"), v("9.1")), MontaukPlan::Keep, "the longer sorts last, as along a comparison's axis");
+    let early = montauk_plan(true, v("9.2.0-rc1"), v("9.2.0"));
+    assert_eq!(early, MontaukPlan::Behind { installed: v("9.2.0-rc1").unwrap(), latest: v("9.2.0").unwrap() }, "a pre-release is behind its release");
     let behind = montauk_plan(true, v("9.9.0"), v("9.10.0"));
     assert_eq!(behind, MontaukPlan::Behind { installed: v("9.9.0").unwrap(), latest: v("9.10.0").unwrap() }, "parts compare as numbers");
 }

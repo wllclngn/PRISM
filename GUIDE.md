@@ -1,6 +1,6 @@
 # PRISM Guide
 
-Every command by example, then the files PRISM reads and what a run leaves behind. [README.md](README.md) says what PRISM is and how it works, and each command's `--help` lists every option it takes. PRISM calls the machine it runs on the box, here as in its help and its log.
+Every command by example, then the files PRISM reads and what a run leaves behind. [README.md](README.md) says what PRISM is and how it works, each command's `--help` lists every option it takes and [documents/TERMINAL_STYLE.md](documents/TERMINAL_STYLE.md) says how every line PRISM prints is laid out. PRISM calls the machine it runs on the box, here as in its help and its log.
 
 ## Command Examples
 
@@ -30,6 +30,7 @@ Benches, and two builds held against each other in rounds:
 prism bench media                                  # the kernel's own scheduler alone
 prism bench media --schedulers scx_panda,scx_lavd  # EEVDF against two others
 prism bench scale --only scx_panda --cores 2,4,8   # one scheduler at three CPU counts, and at all of them
+prism bench scale --cores 2x4,2x8                  # eight and sixteen CPUs, half of each on each of two sockets
 prism bench workload --cmd 'ffmpeg -i in.mkv out.mp4' --schedulers scx_panda
 prism bench scale --rounds 6 --arm old=/usr/local/bin/scx_panda --arm new=/tmp/build/scx_panda
 prism bench scale --cells ipc --plan               # that run said and not made: What it loads and runs, and how long that adds up to
@@ -50,6 +51,7 @@ Recorded runs compared:
 ```
 prism compare ~/.cache/prism/prism-media-*.prom                        # every scheduler those runs fielded, cell by cell
 prism compare --by version ~/.cache/prism/prism-media-*.prom           # one scheduler's versions, each run told its own with --info version=1.2.0
+prism compare --by kernel ~/.cache/prism/prism-media-*.prom            # the same runs parted by the kernel each ran on
 prism compare --group before=old.prom --group after=new.prom           # two sets of runs you name
 ```
 
@@ -130,7 +132,9 @@ There is one old tree a project, and nobody edits it. `--replace` removes the on
 
 `--commit NAME` makes the tree of a commit in the place of the folder as it stands, by a tag, a branch or a hash: The release before, where the folder's own tree is the change in hand. git writes the commit's files out and reads them back, and your repository is left as it is. A name that is no commit's, a commit the folder is no part of and a `--with` that names no file are each refused while the tree that stands still does.
 
-A run says which build each arm ran. Its report and each `.prom` name the SHA-256 of the program an arm's command names, and for a program out of an old tree or a kept build the tree's digest, the commit it stood on and whether it held work not committed. The `.prom` holds that as one `prism_arm` sample an arm, which no comparison reads.
+A run says which build each arm ran. Its report and each `.prom` name the SHA-256 of the program an arm's command names, and for a program out of an old tree or a kept build the tree's digest, the commit it stood on and whether it held work not committed. The `.prom` holds that as one `prism_arm` sample an arm, which no comparison reads. Both name the program's version too: Each arm's program is asked `--version` once ahead of the run, as the user who typed the command, and what it prints first is its version. A program that prints nothing, exits otherwise than 0 or gives no answer within 2 seconds is stopped and has no version, which the log says once, and the run goes on. A ticket's scheduler is asked on the box, of the program its image took.
+
+A run says when and where it ran too. Its report's head gives the date with its offset from UTC, since the stamp in a file's name is local time with no zone, the machine as its kernel shows it (the Linux release, the CPUs, the threads a core, the caches of the last level and the NUMA nodes) and the CPU's model. Each `.prom` names that release as `kernel` on its `_info`, which PRISM writes and `--info` cannot set, and `prism compare --by kernel` parts runs by it: `--by` takes a label of a series' own or one its run's `_info` holds.
 
 ### A Bench Is a File
 
@@ -161,7 +165,7 @@ at_most = 5000
 help = "the probe's wakeup lateness at p99 (us)"
 ```
 
-`prism bench ./wake.toml` runs it. A program can be your own or one of the four that come with PRISM: `probe`, `work`, `load` and `game`. A reading past its floor or its ceiling fails its iteration, and a word the file does not know is refused by name. The twelve benches in `benches/` are files like this one.
+`prism bench ./wake.toml` runs it. A program can be your own or one of the four that come with PRISM: `probe`, `work`, `load` and `game`. A reading past its floor or its ceiling fails its iteration, and a word the file does not know is refused by name. The twelve benches in `benches/` are files like this one. A cell that differs little from another names it, `like = "loaded"`, and says only what differs: What the named cell says and it does not is its own too, each word whole. A bench that stands on another's work says whose in one sentence, `credit = "..."`: Its run says it as it starts, and its plan and its report hold it under their headings.
 
 ## Comparing Runs
 
@@ -216,7 +220,7 @@ Every pair's image holds PRISM's own workloads on its PATH, `prism-probe`, `pris
 
 A ticket that names a bench, by `--bench NAME` or a `[bench]` table, runs that bench's cells in every pair's guest: The file that loads the box is the load in the guest, run there by PRISM's own binary under the scheduler the pair attached. The guest runs the cells and reads nothing. What it kept comes back to the box, each recording by a port of its own, and is read here as a pass of the box's is. `--maps` and a `[bench]` table's `maps` name fields of the scheduler's maps: The guest's PRISM reads them there, and the box sums up the samples it kept. Each kernel's schedulers are the arms of one run of the bench, with the bench's own report and a `.prom` an iteration: A scheduler the ticket loads is the arm `OPS (LABEL)`, and the kernel's own is `eevdf`.
 
-Every row of a guest's `.prom` carries the kernel's label and the guest's sockets, cores and threads, as `kernel` and `topology`, so `prism compare` sets a guest's rows beside the box's only when told `--drop-label kernel --drop-label topology`. The report's head says the machine each guest's kernel showed. `--sockets N` gives the guest that many sockets, and `--plan` says each boot's pass as `prism bench --plan` counts it, beside the bound `--timeout` gives a boot. A recording whose load leaves montauk a CPU needs a guest of 3 CPUs, as it does on the box. A cell's counters are not read in a guest, and a bench that calibrates, grades the loads it makes, plays a stream or installs a montauk runs on the box alone.
+Every row of a guest's `.prom` carries the kernel's label and the guest's sockets, cores and threads, as `kernel` and `topology`, so `prism compare` sets a guest's rows beside the box's only when told `--drop-label kernel --drop-label topology`. The report's head says the machine each guest's kernel showed, and the `.prom`'s `_info` names the release that kernel showed as `kernel`, where a run of the box's own names the box's. `--sockets N` gives the guest that many sockets, and `--plan` says each boot's pass as `prism bench --plan` counts it, beside the bound `--timeout` gives a boot. A recording whose load leaves montauk a CPU needs a guest of 3 CPUs, as it does on the box. A cell's counters are not read in a guest, and a bench that calibrates, grades the loads it makes, plays a stream or installs a montauk runs on the box alone.
 
 A kernel is built once and kept. Its build takes about 15 GiB while it runs, under `/tmp` where that has the room and under `~/.cache/prism` where it has not.
 
@@ -239,7 +243,9 @@ after = ["build"]
 box = "hold"
 ```
 
-`prism suite run` reads `tests/suite.toml` and runs the steps in their order. Handed the folder your projects sit in, it runs every one of them as one graph. A step that fails stops only what comes after it, and the report opens with the failure lowest in the graph and lists what did not run because of it. A run in which nothing ran never reads as one that passed. `prism suite check` says what is wrong with the files and what the box lacks before anything starts. `prism suite run --only tests --passed build` runs one step by itself once what it stands on has passed before, and the report says it took your word for that.
+`prism suite run` reads `tests/suite.toml` and runs the steps in their order. Handed the folder your projects sit in, it runs every one of them as one graph. A step that fails stops only what comes after it, and the report opens with the failure lowest in the graph and lists what did not run because of it. A run in which nothing ran never reads as one that passed. `prism suite check` says what is wrong with the files and what the box lacks before anything starts. `prism suite run --only tests --passed build` runs one step by itself once what it stands on has passed before, and the report says it took your word for that. The report says too what other work took the CPUs beside the steps, its share of one CPU and the programs behind it, and `prism arm` says the same as its command ends.
+
+A suite, an arm and a bench each say what was left behind as well. montauk reads what is alive as a run's work begins and as it ends, and `LEFT BEHIND` names each process that began in between, still stands and answers to no program that started it, only to the box's first process or a systemd: A unit or a container the run asked a daemon for, or what outlived a parent outside its command's own group. Each is named with its pid, what it is doing, what it is under and for how long, and a run that left nothing says `none`. PRISM ends what a command leaves inside its group and names it as it does. It ends none of these, since nothing outside that group is the run's for certain. What a program that stood before the run started is that program's, and a unit that was stopped and started again is not named. A run that is stopped before its end asks montauk nothing on its way out, and holds no such line.
 
 `prism suite trace` runs the same steps with montauk recording which files each of them opens, and names what no file says: A step that reads what another step writes with no order between the two, a step that reads another project's files and never mentions that project, and steps that write one file in no order. It changes nothing: The missing word is yours to write.
 
@@ -247,10 +253,14 @@ box = "hold"
 
 | Where | What |
 |---|---|
-| `~/.cache/prism/` | Each run's report, a `.prom` file an iteration and the output of each scheduler PRISM loaded, under the scheduler's name. |
-| `/tmp/prism/` | Each run's log, what a suite's steps printed, the samples a run took of a scheduler's maps and montauk's recordings, which can run to gigabytes. |
-| `/tmp/NAME-old/` | A project's old tree and what was built in it, where `prism old make` made one. A boot clears it. |
+| `~/.cache/prism/` | Each run's report, a `.prom` file an iteration and the output of each scheduler PRISM loaded, under the scheduler's name. The box's lock and the line for it stand here too. |
 | `~/.cache/prism/old/` | The programs `--keep` held of old trees, each under its project and its tree's digest. |
+| `~/.cache/prism/vm/` | What a guest takes long to make: Its image and what was provisioned into it, a ticket's kernels, schedulers and image parts, and each ticket's runs and reports. |
+| `/tmp/prism/` | Each run's log, what a suite's steps printed, the samples a run took of a scheduler's maps and montauk's recordings, which can run to gigabytes. A boot clears it. |
+| `/tmp/prism/vm/` | Each boot's folder of logs and results, and what a ticket's builds work in, with their logs. |
+| `/tmp/NAME-old/` | A project's old tree and what was built in it, where `prism old make` made one. A boot clears it. |
+| `/run/prism/` | Root's, and a boot clears it: The scheduler `prism load` left running with its lock, and the journal and the workloads of a run that is root's. |
+| `/run/user/UID/prism/` | Yours, and gone with your last session: The journal and the workloads of a run that is yours, and the environment handed to a run under sudo. |
 | `/usr/local/bin/prism` | PRISM itself, owned by root. |
 
 Nothing else stays on the box. The last lines of a run name every file it wrote.

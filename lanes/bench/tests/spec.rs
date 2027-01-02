@@ -223,6 +223,17 @@ fn a_draw_runs_each_process_s_draw_words_in_place_of_its_run() {
 
 const PHASE: &str = "[[cell.phase]]\nname = \"p\"\nproc = [{ run = [\"true\"], series = \"s\" }]\n";
 
+/// A bench says whose work it stands on in one sentence, and media says
+/// whose its frame half does. One that says none has none.
+#[test]
+fn a_bench_says_whose_work_it_stands_on_in_one_sentence() {
+    let media = parse(MEDIA).expect("media parses");
+    assert_eq!(media.credit.as_deref(), Some("The frame half of PRISM's media bench is based off and adapted from work done by Devs at Igalia for scx_lavd."));
+    let said = parse(&one_cell("credit = \"After the work of others.\"", PHASE)).expect("a bench with a credit parses");
+    assert_eq!(said.credit.as_deref(), Some("After the work of others."));
+    assert_eq!(parse(&one_cell("", PHASE)).expect("a bench parses").credit, None);
+}
+
 #[test]
 fn a_run_reads_the_counters_the_stream_gates_only_while_it_plays() {
     let series = |cell: &Cell, playing: bool| -> Vec<String> { cell.counted(playing).iter().map(|c| c.series.clone()).collect() };
@@ -393,6 +404,64 @@ per = "frames"
 }
 
 #[test]
+fn a_cell_like_another_says_only_what_differs() {
+    let text = r#"name = "t"
+title = "T"
+[[reading]]
+name = "all"
+of = "s"
+stat = "count"
+[[cell]]
+name = "a"
+title = "A"
+governor = "performance"
+rest = 2.0
+least_width = 2
+primed = true
+background = [{ run = ["work", "burn"] }]
+[cell.trace]
+pattern = "x"
+[[cell.phase]]
+name = "p"
+proc = [{ run = ["true"], series = "s" }]
+[[cell.reading]]
+name = "r"
+of = "s"
+stat = "count"
+[[cell]]
+name = "b"
+title = "B"
+like = "a"
+[[cell.phase]]
+name = "q"
+proc = [{ run = ["false"], series = "s" }]
+[[cell]]
+name = "c"
+title = "C"
+like = "a"
+governor = "powersave"
+[[cell.reading]]
+name = "mine"
+of = "s"
+stat = "sum"
+"#;
+    let b = parse(text).expect("a cell like another");
+    let said = |c: &Cell| {
+        let phases: Vec<&str> = c.phases.iter().map(|p| p.name.as_str()).collect();
+        let readings: Vec<&str> = c.readings.iter().map(|r| r.name.as_str()).collect();
+        format!("{} {phases:?} {readings:?} {:?} {:?} {:?} {} {} {:?}", c.title, c.governor, c.rest, c.least_width, c.primed, c.background.len(), c.trace.as_ref().map(|t| t.pattern.as_str()))
+    };
+    assert_eq!(said(&b.cells[0]), r#"A ["p"] ["all", "r"] Some("performance") Some(2.0) Some(2) true 1 Some("x")"#);
+    assert_eq!(said(&b.cells[1]), r#"B ["q"] ["all", "r"] Some("performance") Some(2.0) Some(2) true 1 Some("x")"#, "its own phase, and the rest the other's");
+    assert_eq!(said(&b.cells[2]), r#"C ["p"] ["all", "mine"] Some("powersave") Some(2.0) Some(2) true 1 Some("x")"#, "its own readings whole and its own governor");
+    refused(&[
+        (text.replace("name = \"b\"\ntitle = \"B\"\nlike = \"a\"", "name = \"b\"\ntitle = \"B\"\nlike = \"zz\""), "cell 'b': like 'zz': the file holds no cell of that name"),
+        (text.replace("name = \"c\"\ntitle = \"C\"\nlike = \"a\"", "name = \"c\"\ntitle = \"C\"\nlike = \"b\""), "cell 'c': like 'b', which is like another itself: A cell is like one that says itself whole"),
+        (text.replace("name = \"b\"\ntitle = \"B\"\nlike = \"a\"", "name = \"b\"\ntitle = \"B\"\nlike = \"b\""), "cell 'b': like 'b', which is like another itself"),
+    ]);
+}
+
+#[test]
 fn a_bad_counter_is_refused_with_what_is_wrong() {
     let counter = |c: &str| one_cell("", &format!("{PHASE}[[cell.counter]]\n{c}\n"));
     let cases: Vec<(String, &str)> = vec![
@@ -506,6 +575,9 @@ fn a_bad_bench_is_refused_with_what_is_wrong() {
     let cases: Vec<(String, &str)> = vec![
         (format!("name = \"Bad\"\ntitle = \"T\"\n[[cell]]\nname = \"c\"\ntitle = \"C\"\n{PHASE}"), "name 'Bad'"),
         (one_cell("iterations = 0", PHASE), "iterations"),
+        (one_cell("credit = \"\"", PHASE), "credit: a sentence on one line"),
+        (one_cell("credit = \" \"", PHASE), "credit: a sentence on one line"),
+        (one_cell("credit = \"Its first line.\\nAnd a second.\"", PHASE), "credit: a sentence on one line"),
         (one_cell("widths = \"wide\"", PHASE), "widths 'wide'"),
         (one_cell("widths = [2, 0]", PHASE), "widths: a list"),
         (one_cell("settle = 601", PHASE), "settle"),
@@ -513,7 +585,7 @@ fn a_bad_bench_is_refused_with_what_is_wrong() {
         ("name = \"t\"\ntitle = \"T\"\ncell = []\n".into(), "no [[cell]]"),
         (format!("{}[[cell]]\nname = \"c\"\ntitle = \"D\"\n{PHASE}", one_cell("", PHASE)), "cell 'c' is named twice"),
         (one_cell("", &format!("colour = \"red\"\n{PHASE}")), "unknown field `colour`"),
-        (one_cell("", "needs = \"nope\"\n"), "missing field `phase`"),
+        (one_cell("", ""), "cell 'c': no [[cell.phase]]"),
         (one_cell("", &format!("needs = \"nope\"\n{PHASE}")), "needs 'nope'"),
         (one_cell("", &format!("background = [{{ run = [\"true\"], series = \"x\" }}]\n{PHASE}")), "takes no series"),
         (one_cell("", &format!("background = [{{ run = [\"true\"] }}, {{ run = [\"true\"], stop = true }}]\n{PHASE}")), "background 2: a worker runs the whole cell and takes no series"),

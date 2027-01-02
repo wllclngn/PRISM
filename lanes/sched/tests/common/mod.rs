@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use prism_sched::{LoadSpec, SchedExt};
-pub use shared::{Ends, SEEN, as_helper, fixture, program, role, seen_after, signal, until_ready, wait_for};
+pub use shared::{Ends, SEEN, as_helper, fixture, group_runs, program, role, seen_after, signal, until_ready, wait_for};
 
 /// A sched_ext tree as the kernel lays it out, holding no scheduler.
 pub fn fake_sched_ext(dir: &Path) -> SchedExt {

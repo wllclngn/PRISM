@@ -3,7 +3,7 @@
 //! It reads only what the runs' folders hold, so it is made again at any
 //! time against the ticket as it stands: A corrected expectation judges
 //! recorded runs again with nothing booted. The phases a run executed come
-//! from the spec.toml beside it and not from the ticket, so a run narrowed
+//! from the ticket.toml beside it and not from the ticket, so a run narrowed
 //! to some phases is judged on what it ran.
 //!
 //! A cell's verdict comes from its latest batch of reps, the newest run and
@@ -18,14 +18,16 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use prism_core::kmsg;
 use prism_core::log;
+use prism_core::table;
 use prism_core::user::User;
 use serde_json::{Map, Value};
 
 use crate::cells::{self, CellRun};
 use crate::records::Records;
 use crate::rig::{self, Rig};
-use crate::{Kernel, LOAD_PHASES, Scheduler, Ticket, kernel, phase_counts, schedulers, sha256, slug, table};
+use crate::{Kernel, LOAD_PHASES, Scheduler, Ticket, kernel, phase_counts, schedulers, sha256, slug};
 
 pub const MATCH: &str = "MATCH";
 pub const MISMATCH: &str = "MISMATCH";
@@ -38,7 +40,6 @@ const VERDICTS: [&str; 4] = [MATCH, MISMATCH, INCOMPLETE, NOT_RUN];
 /// attaches.
 const ERROR_SOURCES: [&str; 4] = ["veristat-v.log", "veristat-v.err", "veristat.err", "sched.log"];
 const NO_LOG: &str = "no verifier log: the program failed before the kernel verified it";
-const PANIC: &str = "Kernel panic - not syncing";
 /// How many of the kernel log's sched_ext lines a cell's section shows.
 const SCHED_EXT_CAP: usize = 60;
 /// The permutation p a pair is listed under, where a kernel's schedulers
@@ -50,22 +51,6 @@ const SUMMARY_PAIRS: usize = 12;
 /// other processes in the next, so a series one of them keys is left out
 /// where a kernel's schedulers are compared.
 pub const OF_ONE_BOOT: [&str; 2] = ["pid", "tid"];
-/// What a lockdep report's WARNING: goes on with.
-const LOCKDEP: [&str; 8] = ["possible circular", "possible recursive", "possible irq", "inconsistent lock", "suspicious RCU", "bad unlock", "held lock", "lock held"];
-/// How many times a text holds one thing.
-type Counted = fn(&str) -> usize;
-/// What the kernel prints when something is wrong with it, each by how
-/// many times a text holds it.
-const SIGNATURES: [(&str, Counted); 8] = [
-    ("WARNING", |text| text.matches("WARNING:").count()),
-    ("BUG", |text| text.matches("BUG:").count()),
-    ("Oops", oopses),
-    ("lockdep", lockdeps),
-    ("RCU stall", rcu_stalls),
-    ("soft lockup", |text| text.matches("soft lockup").count()),
-    ("hard LOCKUP", |text| text.matches("hard LOCKUP").count()),
-    ("Kernel panic", |text| text.matches(PANIC).count()),
-];
 /// The identity's keys the tables show already: The rest is what the build
 /// recorded.
 const KERNEL_SHOWN: [&str; 11] = ["label", "kind", "url", "sha", "ref", "mirrors", "image", "modules", "note", "release", "config_extra"];
@@ -74,34 +59,6 @@ const SCHEDULER_SHOWN: [&str; 18] =
 
 fn word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
-}
-
-/// Oops as a word of its own.
-fn oopses(text: &str) -> usize {
-    let alone = |(at, found): &(usize, &str)| !text[..*at].chars().next_back().is_some_and(word) && !text[at + found.len()..].chars().next().is_some_and(word);
-    text.match_indices("Oops").filter(alone).count()
-}
-
-fn lockdeps(text: &str) -> usize {
-    text.match_indices("WARNING: ").filter(|(at, found)| LOCKDEP.iter().any(|kind| text[at + found.len()..].starts_with(kind))).count()
-}
-
-/// rcu_NAME detected stall, or self-detected.
-fn rcu_stalls(text: &str) -> usize {
-    let (mut count, mut from) = (0, 0);
-    while let Some(at) = text[from..].find("rcu_").map(|at| from + at) {
-        let rest = &text[at + 4..];
-        let named: usize = rest.chars().take_while(|c| word(*c)).map(char::len_utf8).sum();
-        let said = rest[named..].strip_prefix(' ').filter(|_| named > 0).map(|said| said.strip_prefix("self-").unwrap_or(said));
-        match said.and_then(|said| said.strip_prefix("detected stall")) {
-            Some(after) => {
-                count += 1;
-                from = text.len() - after.len();
-            }
-            None => from = at + 4,
-        }
-    }
-    count
 }
 
 /// `text` with every run of 40 to 64 hex digits cut to its first twelve.
@@ -294,31 +251,6 @@ fn error_lines(vlog: &str, failing: &[String], want: &str, insns: &BTreeMap<Stri
     out
 }
 
-/// A line of /dev/kmsg past its head, with the microseconds the head
-/// stamps it at.
-fn kmsg_stamp(line: &str) -> Option<(u64, &str)> {
-    let digits = |text: &'_ str| -> Option<usize> {
-        let n = text.bytes().take_while(u8::is_ascii_digit).count();
-        (n > 0).then_some(n)
-    };
-    let level = digits(line)?;
-    let rest = line[level..].strip_prefix(',')?;
-    let rest = rest[digits(rest)?..].strip_prefix(',')?;
-    let stamp = digits(rest)?;
-    let (_, said) = rest[stamp..].strip_prefix(',')?.split_once(';')?;
-    Some((rest[..stamp].parse().ok()?, said))
-}
-
-/// The kernel log's lines that name sched_ext, each at the seconds it was
-/// logged.
-fn sched_ext_lines(kmsg: &str) -> Vec<String> {
-    let said = |line: &str| match kmsg_stamp(line) {
-        Some((micros, rest)) => format!("[{:12.6}] {rest}", micros as f64 / 1e6),
-        None => line.to_string(),
-    };
-    kmsg.lines().filter(|line| line.contains("sched_ext") && !line.starts_with(' ')).map(said).collect()
-}
-
 /// One field of a ticket's expectation, held to what a run did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Check {
@@ -361,6 +293,44 @@ pub struct Veristat {
     pub verbose_rc: String,
     pub programs: Vec<Program>,
 }
+
+/// What montauk's envelope of a run's capture holds, as plain values: The
+/// lane reads no envelope, and whoever judges a run hands it what the one
+/// in the run's folder held.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Captured {
+    pub events: u64,
+    /// The share of its events the capture kept, where its header says.
+    pub kept: Option<f64>,
+    pub dropped: u64,
+    pub reports: Vec<Found>,
+}
+
+/// One report of an envelope: Its name, montauk's class for what it found
+/// and the sentence it concludes with, each empty where montauk gave none.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Found {
+    pub name: String,
+    pub class: String,
+    pub verdict: String,
+    /// What it ranks as the causes, most first.
+    pub offenders: Vec<Offender>,
+}
+
+/// One cause a report ranks: montauk's own severity for it, 2 high, 1
+/// medium and 0 low, what it is and the metric that ranked it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Offender {
+    pub sev: i64,
+    pub kind: String,
+    pub id: String,
+    pub metric: String,
+    pub value: Option<f64>,
+}
+
+/// Who reads the envelope at a path for the lane: None where there is
+/// none, or none that reads.
+pub type Reads<'a> = &'a dyn Fn(&Path) -> Option<Captured>;
 
 /// What montauk's analysis of the run's capture says.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -413,15 +383,15 @@ pub struct Eval {
     pub verdict: &'static str,
 }
 
-/// The phases a run executed, by the spec.toml beside it.
+/// The phases a run executed, by the ticket.toml beside it.
 fn run_phases(dir: &Path, t: &Ticket) -> Vec<String> {
-    let read = fs::read_to_string(dir.join("spec.toml")).map_err(|e| e.to_string()).and_then(|text| text.parse::<toml::Table>().map_err(|e| e.to_string()));
-    let phases = read.and_then(|spec| {
-        let listed = spec.get("run").and_then(|run| run.get("phases")).and_then(toml::Value::as_array).ok_or("it names no run.phases")?;
+    let read = fs::read_to_string(dir.join("ticket.toml")).map_err(|e| e.to_string()).and_then(|text| text.parse::<toml::Table>().map_err(|e| e.to_string()));
+    let phases = read.and_then(|kept| {
+        let listed = kept.get("run").and_then(|run| run.get("phases")).and_then(toml::Value::as_array).ok_or("it names no run.phases")?;
         listed.iter().map(|phase| phase.as_str().map(String::from).ok_or_else(|| "run.phases holds what is no name".to_string())).collect::<Result<Vec<_>, _>>()
     });
     phases.unwrap_or_else(|why| {
-        log::warn(format!("{}: spec.toml is not read ({}); judging it against the ticket's phases {}", dir.display(), why.lines().next().unwrap_or_default(), t.run.phases.join(",")));
+        log::warn(format!("{}: ticket.toml is not read ({}); judging it against the ticket's phases {}", dir.display(), why.lines().next().unwrap_or_default(), t.run.phases.join(",")));
         t.run.phases.clone()
     })
 }
@@ -447,14 +417,14 @@ fn guest_montauk(rec: &Records) -> (Vec<String>, String) {
 }
 
 /// The run's analysis in a line and its reports' verdicts, from the
-/// document montauk wrote: Each report's severity is montauk's own call.
-fn montauk(run: &CellRun) -> Analysis {
+/// envelope montauk wrote as `read` hands it over: Each report's severity
+/// is montauk's own call.
+fn montauk(run: &CellRun, read: Reads) -> Analysis {
     let rec = &run.records;
     let (notes, why) = guest_montauk(rec);
     let logged = (!why.is_empty()).then(|| format!("montauk.log: {why}"));
-    let env = rig::read_json(&run.dir.join("analyze.json"));
     let error = text_of(&run.cell, "analyze_error");
-    if env.is_empty() {
+    let Some(env) = read(&run.dir.join(cells::ANALYSIS)) else {
         let head = if !error.is_empty() {
             format!("analysis failed: {}", error.trim().lines().next_back().unwrap_or(&error))
         } else if rec.get("montauk.capture") == "none" {
@@ -466,32 +436,25 @@ fn montauk(run: &CellRun) -> Analysis {
         };
         let parts: Vec<String> = std::iter::once(head).chain(notes).chain(logged).collect();
         return Analysis { headline: parts.join("; "), ..Analysis::default() };
+    };
+    let summary = env.reports.iter().find(|report| report.name == "summary").map(|report| report.verdict.clone()).filter(|verdict| !verdict.is_empty());
+    let mut parts = vec![summary.unwrap_or_else(|| format!("{} events", env.events))];
+    if let Some(kept) = env.kept {
+        parts.push(format!("{:.2}% of events kept, {} dropped", kept * 100.0, env.dropped));
     }
-    let trace = env.get("trace");
-    let field = |of: Option<&Value>, key: &str| of.and_then(|held| held.get(key)).map(shown);
-    let reports: Vec<&Value> = env.get("reports").and_then(Value::as_array).into_iter().flatten().collect();
-    let named = |report: &Value, key: &str| report.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
-    let summary = reports.iter().find(|report| named(report, "name") == "summary").map(|report| named(report, "verdict")).filter(|verdict| !verdict.is_empty());
-    let mut parts = vec![summary.unwrap_or_else(|| format!("{} events", field(trace, "events").unwrap_or_else(|| "0".into())))];
-    if let Some(kept) = trace.and_then(|trace| trace.get("capture_completeness")).and_then(Value::as_f64) {
-        parts.push(format!("{:.2}% of events kept, {} dropped", kept * 100.0, field(trace, "dropped_events").unwrap_or_else(|| "0".into())));
-    }
-    let offenders: Vec<(i64, String, &Value)> = reports
-        .iter()
-        .flat_map(|report| report.get("offenders").and_then(Value::as_array).into_iter().flatten().map(|o| (o.get("sev").and_then(Value::as_i64).unwrap_or(0), named(report, "name"), o)))
-        .collect();
-    match offenders.iter().map(|(sev, _, _)| *sev).max() {
+    let offenders: Vec<(&Found, &Offender)> = env.reports.iter().flat_map(|report| report.offenders.iter().map(move |o| (report, o))).collect();
+    match offenders.iter().map(|(_, o)| o.sev).max() {
         Some(top) => {
-            let tier = |sev: i64| offenders.iter().filter(|(s, _, _)| *s == sev).count();
-            let (sev, name, o) = offenders.iter().find(|(sev, _, _)| *sev == top).expect("the top severity is one of them");
-            let level = match sev {
+            let tier = |sev: i64| offenders.iter().filter(|(_, o)| o.sev == sev).count();
+            let (report, o) = offenders.iter().find(|(_, o)| o.sev == top).expect("the top severity is one of them");
+            let level = match o.sev {
                 2 => "high".to_string(),
                 1 => "med".to_string(),
                 0 => "low".to_string(),
                 other => other.to_string(),
             };
-            let of = |key: &str| field(Some(o), key).unwrap_or_default();
-            parts.push(format!("offenders {} high, {} med, {} low; first {level}: {name} {} {} {}={}", tier(2), tier(1), tier(0), of("kind"), of("id"), of("metric"), of("value")));
+            let value = o.value.map(|value| value.to_string()).unwrap_or_default();
+            parts.push(format!("offenders {} high, {} med, {} low; first {level}: {} {} {} {}={value}", tier(2), tier(1), tier(0), report.name, o.kind, o.id, o.metric));
         }
         None => parts.push("no offenders".to_string()),
     }
@@ -501,9 +464,8 @@ fn montauk(run: &CellRun) -> Analysis {
     let noted = !notes.is_empty();
     parts.extend(notes);
     parts.extend(logged.filter(|_| noted));
-    let reports = reports.iter().map(|report| [named(report, "name"), named(report, "class"), named(report, "verdict")]).collect();
-    let dropped = trace.and_then(|trace| trace.get("dropped_events")).and_then(Value::as_u64).unwrap_or(0);
-    Analysis { headline: parts.join("; "), reports, dropped }
+    let reports = env.reports.iter().map(|report| [report.name.clone(), report.class.clone(), report.verdict.clone()]).collect();
+    Analysis { headline: parts.join("; "), reports, dropped: env.dropped }
 }
 
 /// What `t` expects of a cell, each field it names.
@@ -513,8 +475,9 @@ fn expected(t: &Ticket, kernel: &str, scheduler: &str) -> Vec<(&'static str, Str
     fields.into_iter().filter(|(_, want)| !want.is_empty()).collect()
 }
 
-/// One run held to what `t` expects of its cell.
-pub fn evaluate(t: &Ticket, run: &CellRun) -> Eval {
+/// One run held to what `t` expects of its cell, its capture's analysis as
+/// `read` hands it over.
+pub fn evaluate(t: &Ticket, run: &CellRun, read: Reads) -> Eval {
     let rec = &run.records;
     let exp = t.expectation(&run.kernel, &run.scheduler);
     let ran = run_phases(&run.dir, t);
@@ -599,8 +562,8 @@ pub fn evaluate(t: &Ticket, run: &CellRun) -> Eval {
     }
 
     let console = fs::read(run.dir.join(crate::guest::CONSOLE)).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default();
-    let kmsg = rec.file("kmsg.txt").map(|sent| String::from_utf8_lossy(&sent.body).into_owned());
-    let signatures = SIGNATURES.iter().map(|(name, count)| (*name, count(&console), kmsg.as_deref().map(count))).collect();
+    let logged = rec.file("kmsg.txt").map(|sent| String::from_utf8_lossy(&sent.body).into_owned());
+    let signatures = kmsg::SIGNATURES.iter().map(|(name, count)| (*name, count(&console), logged.as_deref().map(count))).collect();
 
     let mut incomplete = Vec::new();
     if !rec.complete {
@@ -612,7 +575,7 @@ pub fn evaluate(t: &Ticket, run: &CellRun) -> Eval {
     } else if run.reason != kernel::CLEAN {
         incomplete.push(format!("reaped {}", if run.reason.is_empty() { "without a recorded reason" } else { &run.reason }));
     }
-    if console.contains(PANIC) {
+    if console.contains(kmsg::PANIC) {
         incomplete.push("kernel panic on the console".to_string());
     }
     let verdict = if !incomplete.is_empty() {
@@ -682,8 +645,8 @@ pub fn evaluate(t: &Ticket, run: &CellRun) -> Eval {
         },
         error_lines,
         signatures,
-        sched_ext: sched_ext_lines(kmsg.as_deref().unwrap_or_default()),
-        montauk: montauk(run),
+        sched_ext: kmsg::sched_ext_lines(logged.as_deref().unwrap_or_default()),
+        montauk: montauk(run, read),
         tails,
         expected: expected(t, &run.kernel, &run.scheduler),
         checks,
@@ -779,8 +742,9 @@ fn stale(k: &Kernel, s: &Scheduler, cell: &Map<String, Value>, hashes: &mut BTre
     why
 }
 
-/// Every cell of `t` judged on the runs the rig keeps of it.
-pub fn judged(t: &Ticket, rig: &Rig) -> Vec<Judged> {
+/// Every cell of `t` judged on the runs the rig keeps of it, each run's
+/// analysis as `read` hands it over.
+pub fn judged(t: &Ticket, rig: &Rig, read: Reads) -> Vec<Judged> {
     let mut hashes = BTreeMap::new();
     let judge = |((k, s), dirs): ((&Kernel, &Scheduler), Vec<PathBuf>)| {
         let (mut fresh, mut old) = (Vec::new(), Vec::new());
@@ -791,7 +755,7 @@ pub fn judged(t: &Ticket, rig: &Rig) -> Vec<Judged> {
                 false => old.push((dir.file_name().unwrap_or_default().to_string_lossy().into_owned(), why)),
             }
         }
-        let evals: Vec<Eval> = batch(&fresh).into_iter().map(|dir| evaluate(t, &cells::load(dir))).collect();
+        let evals: Vec<Eval> = batch(&fresh).into_iter().map(|dir| evaluate(t, &cells::read_run(dir), read)).collect();
         let rep = (!evals.is_empty()).then(|| evals.iter().position(|eval| eval.verdict != MATCH).unwrap_or(0));
         Judged {
             kernel: k.label.clone(),
@@ -924,7 +888,7 @@ fn across_text(across: &[Across]) -> Vec<String> {
         l.extend(a.said.iter().map(|said| format!("    compare: {said}")));
         l.extend(a.whole.iter().map(|whole| format!("    whole: {}", whole.display())));
         if !a.under.is_empty() {
-            l.extend(table(&ACROSS_HEADERS, &rows(a.under.iter().cloned()), "    "));
+            l.extend(table::plain(&ACROSS_HEADERS, &rows(a.under.iter().cloned()), 4));
         }
     }
     l
@@ -1131,12 +1095,12 @@ fn cell_section(c: &Judged, t: &Ticket, rig: &Rig) -> Vec<String> {
             Some(false) => MISMATCH,
             None => "not judged",
         };
-        l.extend(table(&["field", "expected", "got", "result"], &rows(e.checks.iter().map(|x| [x.field.to_string(), x.expected.clone(), x.got.clone(), judged(x.ok).to_string()])), "    "));
+        l.extend(table::plain(&["field", "expected", "got", "result"], &rows(e.checks.iter().map(|x| [x.field.to_string(), x.expected.clone(), x.got.clone(), judged(x.ok).to_string()])), 4));
     }
     if !e.phases.is_empty() {
         l.push("  phases".into());
         let or_dash = |ms: &str| if ms.is_empty() { "-".to_string() } else { ms.to_string() };
-        l.extend(table(&["phase", "result", "ms", "detail"], &rows(e.phases.iter().map(|p| [p.phase.clone(), p.result.clone(), or_dash(&p.ms), p.detail.clone()])), "    "));
+        l.extend(table::plain(&["phase", "result", "ms", "detail"], &rows(e.phases.iter().map(|p| [p.phase.clone(), p.result.clone(), or_dash(&p.ms), p.detail.clone()])), 4));
     }
     let facts = |name: &str, said: &[(&str, &str, &str)]| {
         let said: Vec<String> = said.iter().filter(|(_, value, _)| !value.is_empty()).map(|(before, value, after)| format!("{before}{value}{after}")).collect();
@@ -1148,7 +1112,7 @@ fn cell_section(c: &Judged, t: &Ticket, rig: &Rig) -> Vec<String> {
     l.extend(facts("detach", &[("state ", state, ""), ("", ms, " ms")]));
     if !e.health.is_empty() {
         l.push("  health after each load phase".into());
-        l.extend(table(&["phase", "state", "ops", "alive"], &rows(e.health.iter().cloned()), "    "));
+        l.extend(table::plain(&["phase", "state", "ops", "alive"], &rows(e.health.iter().cloned()), 4));
     }
 
     let v = &e.veristat;
@@ -1161,7 +1125,7 @@ fn cell_section(c: &Judged, t: &Ticket, rig: &Rig) -> Vec<String> {
             if p.preset.is_empty() { prog } else { format!("{prog} under {}", p.preset) }
         };
         let programs = v.programs.iter().map(|p| [named(p), p.verdict.clone(), p.insns.clone(), p.states.clone(), p.peak_states.clone()]);
-        l.extend(table(&["program", "verdict", "insns", "states", "peak_states"], &rows(programs), "    "));
+        l.extend(table::plain(&["program", "verdict", "insns", "states", "peak_states"], &rows(programs), 4));
     }
     if !e.error_lines.is_empty() {
         l.push("  verifier errors".into());
@@ -1183,7 +1147,7 @@ fn cell_section(c: &Judged, t: &Ticket, rig: &Rig) -> Vec<String> {
             l.push(format!("  kernel signatures: none on {scanned}"));
         } else {
             l.push(format!("  kernel signatures on {scanned}"));
-            l.extend(table(&["signature", "console", "kmsg"], &rows(hits), "    "));
+            l.extend(table::plain(&["signature", "console", "kmsg"], &rows(hits), 4));
         }
     }
     if !e.sched_ext.is_empty() {
@@ -1204,7 +1168,7 @@ fn cell_section(c: &Judged, t: &Ticket, rig: &Rig) -> Vec<String> {
     }
     if !e.montauk.reports.is_empty() {
         let or_dash = |class: &str| if class.is_empty() { "-".to_string() } else { class.to_string() };
-        l.extend(table(&["report", "class", "verdict"], &rows(e.montauk.reports.iter().map(|[name, class, verdict]| [name.clone(), or_dash(class), verdict.clone()])), "    "));
+        l.extend(table::plain(&["report", "class", "verdict"], &rows(e.montauk.reports.iter().map(|[name, class, verdict]| [name.clone(), or_dash(class), verdict.clone()])), 4));
     }
     l.extend(e.tails.iter().map(|tail| format!("  truncated: {tail}")));
     let others: Vec<[String; 4]> = c
@@ -1216,7 +1180,7 @@ fn cell_section(c: &Judged, t: &Ticket, rig: &Rig) -> Vec<String> {
         .collect();
     if !others.is_empty() {
         l.push("  other reps in the batch".into());
-        l.extend(table(&["run", "verdict", "reaped", "notes"], &rows(others), "    "));
+        l.extend(table::plain(&["run", "verdict", "reaped", "notes"], &rows(others), 4));
     }
     l
 }
@@ -1225,8 +1189,8 @@ fn cell_section(c: &Judged, t: &Ticket, rig: &Rig) -> Vec<String> {
 /// `across` read of each kernel's schedulers compared and a section a cell.
 /// `note` says what a narrowed report was narrowed to, and `generated` when
 /// it was made.
-pub fn text(t: &Ticket, cells: &[Judged], across: &[Across], note: &str, generated: &str, rig: &Rig) -> String {
-    let mut l = vec![format!("vm-matrix report for {}", t.id)];
+pub fn ticket_text(t: &Ticket, cells: &[Judged], across: &[Across], note: &str, generated: &str, rig: &Rig) -> String {
+    let mut l = vec![format!("PRISM report for {}", t.id)];
     l.extend([("title", &t.title), ("url", &t.url)].into_iter().filter(|(_, said)| !said.is_empty()).map(|(key, said)| format!("{key}: {said}")));
     l.push(format!("source: {}", t.source));
     if !note.is_empty() {
@@ -1237,17 +1201,17 @@ pub fn text(t: &Ticket, cells: &[Judged], across: &[Across], note: &str, generat
     let matrix = cells.iter().map(|c| {
         let e = c.judged();
         let ran = [c.kernel.clone(), c.scheduler.clone(), c.verdict.to_string(), reps(c), e.map_or_else(|| "-".to_string(), |e| e.reason.clone())];
-        ran.into_iter().chain(fields.iter().map(|field| phase_cell(e, field))).chain([cell_notes(c)]).collect()
+        ran.into_iter().chain(fields.iter().map(|field| phase_cell(e, field))).chain([cell_notes(c)]).collect::<Vec<String>>()
     });
-    l.extend(table(&[&["kernel", "scheduler", "verdict", "reps", "reaped"], fields.as_slice(), &["notes"]].concat(), &matrix.collect::<Vec<_>>(), "  "));
+    l.extend(table::plain(&[&["kernel", "scheduler", "verdict", "reps", "reaped"], fields.as_slice(), &["notes"]].concat(), &matrix.collect::<Vec<_>>(), 2));
     l.extend([String::new(), "KERNELS".into()]);
     let kernels = t.kernels.iter().map(|k| [k.label.clone(), k.kind.clone(), releases(&k.label, cells), kernel_commit(k, cells), kernel_source(k), k.note.clone()]);
-    l.extend(table(&["label", "kind", "release", "commit", "source", "note"], &rows(kernels), "  "));
+    l.extend(table::plain(&["label", "kind", "release", "commit", "source", "note"], &rows(kernels), 2));
     l.extend(t.kernels.iter().map(|k| (k, identity(&k.label, cells, true))).filter(|(_, more)| !more.is_empty()).map(|(k, more)| format!("  {}: {more}", k.label)));
     l.extend([String::new(), "SCHEDULERS".into()]);
     let or = |said: String, otherwise: &str| if said.is_empty() { otherwise.to_string() } else { said };
     let schedulers = t.schedulers.iter().map(|s| [s.label.clone(), s.kind.clone(), sched_source(s), or(s.ops.clone(), "any"), or(s.args.join(" "), "-"), s.note.clone()]);
-    l.extend(table(&["label", "kind", "source", "ops", "args", "note"], &rows(schedulers), "  "));
+    l.extend(table::plain(&["label", "kind", "source", "ops", "args", "note"], &rows(schedulers), 2));
     for s in &t.schedulers {
         let more = identity(&s.label, cells, false);
         if !more.is_empty() {
@@ -1272,7 +1236,7 @@ fn md_table(headers: &[&str], rows: &[Vec<String>]) -> Vec<String> {
 
 /// The report's summary as Markdown, to post where the ticket lives.
 pub fn markdown(t: &Ticket, cells: &[Judged], across: &[Across], note: &str) -> String {
-    let mut l = vec![format!("### vm-matrix: {}", if t.url.is_empty() { t.id.clone() } else { format!("[{}]({})", t.id, t.url) }), String::new()];
+    let mut l = vec![format!("### PRISM: {}", if t.url.is_empty() { t.id.clone() } else { format!("[{}]({})", t.id, t.url) }), String::new()];
     if !t.title.is_empty() {
         l.extend([t.title.clone(), String::new()]);
     }
@@ -1354,11 +1318,11 @@ impl Written {
 /// Judge every cell of `t` on the runs the rig keeps and write the report
 /// and its summary beside them, each kernel's schedulers that left
 /// recordings compared by `compare`.
-pub fn build(t: &Ticket, tag: &str, note: &str, rig: &Rig, me: &User, compare: &dyn Fn(&Recorded) -> Across) -> io::Result<Written> {
-    let cells = judged(t, rig);
+pub fn build(t: &Ticket, tag: &str, note: &str, rig: &Rig, me: &User, read: Reads, compare: &dyn Fn(&Recorded) -> Across) -> io::Result<Written> {
+    let cells = judged(t, rig, read);
     let across: Vec<Across> = recorded(&cells).iter().map(compare).collect();
     let (text_at, summary_at) = files(t, tag, rig);
-    let report = text(t, &cells, &across, note, &log::dated(), rig);
+    let report = ticket_text(t, &cells, &across, note, &log::dated(), rig);
     rig::write_whole(&text_at, report.as_bytes(), me)?;
     rig::write_whole(&summary_at, markdown(t, &cells, &across, note).as_bytes(), me)?;
     Ok(Written { text: text_at, summary: summary_at, overview: overview(&report), cells })

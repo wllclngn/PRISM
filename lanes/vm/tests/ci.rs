@@ -193,13 +193,13 @@ fn a_ticket_names_its_ci_with_a_ref_for_each_kernel_and_a_narrowed_one_is_still_
     let url = "ci = { workflow = \"https://example.org/ci.yml\", jobs = \"verify\" }";
     assert_eq!(ticket(url, refs).unwrap().ci.unwrap().jobs, ["verify"], "one job as one word");
     for (head, refs, says) in [
-        ("ci = \"ci.yml\"", refs, "ticket.ci = \"ci.yml\": expected a table"),
+        ("ci = \"ci.yml\"", refs, "[ticket] ci = \"ci.yml\": write it as a table"),
         ("ci = { workflow = \"ci.yml\", jobs = [\"verify\"] }", refs, "ticket.ci.workflow 'ci.yml': an https:// URL, or a path from / or ~"),
         ("ci = { workflow = \"http://example.org/ci.yml\", jobs = [\"verify\"] }", refs, "ticket.ci.workflow 'http:/example.org/ci.yml': an https:// URL"),
         ("ci = { workflow = \"/ci.yml\" }", refs, "ticket.ci.jobs names the jobs whose matrices hold the kernels"),
         ("ci = { workflow = \"/ci.yml\", jobs = [\"\"] }", refs, "ticket.ci.jobs names the jobs"),
         ("ci = { workflow = \"/ci.yml\", jobs = [\"verify\", \"\"] }", refs, "ticket.ci.jobs names the jobs"),
-        ("ci = { workflow = \"/ci.yml\", jobs = [\"verify\"], branch = \"main\" }", refs, "ticket.ci: unknown keys ['branch']"),
+        ("ci = { workflow = \"/ci.yml\", jobs = [\"verify\"], branch = \"main\" }", refs, "[ticket.ci] holds a key no ticket has, branch: Its keys are workflow, jobs"),
         (url, [refs[0], ""], "kernel two: a ticket held to its CI names each kernel's ref, the tag the CI's matrix gives it"),
     ] {
         let e = ticket(head, refs).expect_err(head);

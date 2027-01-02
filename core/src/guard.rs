@@ -41,12 +41,9 @@ pub enum Stage {
     /// loaded scheduler can start out by itself at any moment and one that
     /// is gone cannot, so the stage ends only once the scheduler's cgroup
     /// holds nothing, however long that takes, and no CPU comes back while
-    /// a disable runs. vm-matrix's narrow and flap phases run both cases in
-    /// a guest, where a freeze costs nothing. On 7.3.9 under scx_panda an
-    /// unload with half the CPUs offline ended clean and every CPU came
-    /// back, and so did a disable with 132 writes to a CPU's online file
-    /// run across it, one run of each. One run does not clear a race, so
-    /// the order stays.
+    /// a disable runs. A ticket's narrow and flap phases run both cases in
+    /// a guest, where a freeze costs nothing. A run that ends clean does
+    /// not clear a race, so the order stays.
     Scheduler,
     /// Host settings a run changed, such as a CPU taken offline.
     Host,
@@ -280,7 +277,7 @@ pub fn take(cleanup: Cleanup) -> Option<Undo> {
 }
 
 /// Run one undo now and drop it from the guard.
-pub fn run(cleanup: Cleanup) {
+pub fn undo_now(cleanup: Cleanup) {
     if let Some(undo) = take(cleanup) {
         undo();
     }
@@ -324,17 +321,6 @@ pub fn pause(length: Duration) -> bool {
             !exiting()
         }
     }
-}
-
-/// The registered undos, by stage and label, in the order an exit runs them.
-pub fn pending() -> Vec<(Stage, String)> {
-    let st = state();
-    ORDER
-        .iter()
-        .flat_map(|&stage| {
-            st.entries.iter().rev().filter(move |e| e.stage == stage).map(|e| (e.stage, e.label.clone()))
-        })
-        .collect()
 }
 
 fn run_all() {

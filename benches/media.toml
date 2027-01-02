@@ -1,7 +1,9 @@
 # THE MEDIA BENCH: Frame pacing and audio under a synthetic game, at the
-# box's own width. framebench runs the task graph Igalia measured on Proton
-# games under sched_ext (LPC 2024, "Using sched_ext to improve frame rates on
-# the SteamDeck", and LPC 2025, "Steps Towards a Gaming-Optimized Scheduler"):
+# box's own width. Its frame half is based off and adapted from work done by
+# the developers at Igalia for scx_lavd: framebench runs the task graph they
+# measured on Proton games under sched_ext (LPC 2024, "Using sched_ext to
+# improve frame rates on the SteamDeck", and LPC 2025, "Steps Towards a
+# Gaming-Optimized Scheduler"):
 # A main thread fanning jobs out to a worker pool and joining them by futex, a
 # render thread one frame behind it, a submit thread and a GPU thread chained
 # by futex_wait, a wineserver-style epoll hub every thread round-trips to over
@@ -37,6 +39,7 @@
 
 name = "media"
 title = "MEDIA"
+credit = "The frame half of PRISM's media bench is based off and adapted from work done by Devs at Igalia for scx_lavd."
 iterations = 1
 widths = "max"
 order = "rotate"
@@ -382,32 +385,12 @@ help = "share of frames later than 110% of the 144 Hz period"
 [[cell]]
 name = "sleep_spin"
 title = "SLEEP-SPIN"
+like = "paced"
 opt_in = true
-
-[cell.trace]
-pattern = "prism-game,{scheduler}"
-sched_detail = true
-probes = ["storm", "dsq"]
-syscalls = "futex"
-drain = true
 
 [[cell.phase]]
 name = "run"
 proc = [{ run = ["game", "--ipu", "{ipu}", "--duration", "15", "--warmup", "3", "--workers", "{workers}", "--jobs", "{jobs}", "--cap-hz", "144", "--cap-spin-us", "2000", "--out", "{series:frames}", "--wake-out", "{series:wakes}", "--audio-out", "{series:audio}"], summary = ["measured_s", "stutters", "audio_rt"], timeout = 78 }]
-
-[[cell.reading]]
-name = "late_pct"
-label = "LATE FRAMES"
-of = "frames"
-stat = "above"
-over = 7638888.889
-per = "frames"
-scale = 100
-pool = "mean"
-unit = "%"
-digits = 2
-better = "lower"
-help = "share of frames later than 110% of the 144 Hz period"
 
 # The wake modes: The cells above release the workers by one broadcast wake,
 # fsync's shape. These run the same graph under the other release

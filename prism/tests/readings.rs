@@ -95,7 +95,7 @@ fn every_report_a_bench_s_draw_prints_or_concludes_with_is_one_montauk_gives() {
     let (mut verdicts, mut printed) = (0, 0);
     for bench in benches() {
         for v in &bench.draw_verdicts {
-            assert!(envelope.verdict(&v.report).is_some(), "{}: {} concludes with montauk's {} report, which gives no verdict", bench.name, v.label, v.report);
+            assert!(envelope.report(&v.report).is_some_and(|r| !r.verdict.is_empty()), "{}: {} concludes with montauk's {} report, which gives no verdict", bench.name, v.label, v.report);
             if v.offenders > 0 {
                 let ranked = envelope.report(&v.report).map_or(0, |r| r.offenders.len());
                 assert!(ranked > 0, "{}: {} prints the causes montauk's {} report ranks, and it ranks none", bench.name, v.label, v.report);
@@ -169,6 +169,8 @@ fn the_profile_s_comparison_holds_two_arms_to_the_capture_lane_s_like_completene
     let arms = [arm("eevdf", [(1730.0, 0.086), (800.0, 0.995)]), arm("scx_panda", [(1515.0, 0.154), (400.0, 0.950)])];
     let meta = Meta {
         version: "0.1.0",
+        head: &[],
+        kernel: "",
         iterations: 1,
         max_cpus: 12,
         cells: &cells,

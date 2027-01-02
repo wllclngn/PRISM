@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use prism_bench::engine::{expand, fill};
-use prism_bench::{Context, Holds, Proc, Value, rest, run_cell, take};
+use prism_bench::{Context, Holds, Proc, Value, rest, run_cell, take_readings};
 use prism_core::child::Left;
 
 use common::{bench, ctx, fixture, gone, one_cell, values};
@@ -247,7 +247,7 @@ stat = "hist"
         assert_eq!(values(file), [1.0, 2.0, 3.0]);
     }
     assert!(!dir.join("count.stderr").exists(), "a phase that held keeps no stderr file");
-    let readings = take(&b.cells[0], &run.series, &b.hist_edges).expect("readings").readings;
+    let readings = take_readings(&b.cells[0], &run.series, &b.hist_edges).expect("readings").readings;
     let got: Vec<(&str, &Value)> = readings.iter().map(|(n, v)| (n.as_str(), v)).collect();
     let num = |x: f64| Value::Num(x);
     assert_eq!(got[..8], [
@@ -515,11 +515,11 @@ at_most = 5
     ));
     let run = run_cell(&b.cells[0], &ctx(&[0], &[]), &fixture("ceiling"), &mut Stays);
     assert!(run.failures.is_empty(), "{:?}", run.failures);
-    let over = take(&b.cells[0], &run.series, &[]).expect("what it read");
+    let over = take_readings(&b.cells[0], &run.series, &[]).expect("what it read");
     assert_eq!(over.past, ["most: 7 is over its ceiling of 5"]);
     assert_eq!(over.readings, [("most".to_string(), Value::Num(7.0)), ("least".to_string(), Value::Num(3.0))], "it keeps what it read");
     assert_eq!(
-        take(&b.cells[0], &BTreeMap::new(), &[]).expect("what it read").past,
+        take_readings(&b.cells[0], &BTreeMap::new(), &[]).expect("what it read").past,
         ["most: read nothing, and its ceiling is 5", "least: read nothing, and its ceiling is 5"]
     );
 }

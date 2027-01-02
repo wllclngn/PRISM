@@ -1,5 +1,5 @@
-# THE CONTENTION BENCH: Six loads at each width, each written against one of
-# PANDEMONIUM's adaptive mechanisms and run alike under every arm: The regime
+# THE CONTENTION BENCH: Six loads at each width, each one pressure a
+# scheduler adapts to and run alike under every arm: The regime
 # sweep, the deficit storm, the sojourn pressure, the long-runners beside the
 # probe, a burst and its recovery, and the mixed storm. The bench's verdict is
 # whether each arm held through them, and an arm ejected in one ends its pass
@@ -13,9 +13,8 @@
 # The probe wakes every millisecond and prints how late each wake ran, a wake
 # a stall swallowed counted as its own. The batch loads, the long-runners,
 # the bursts and the sleepers each run --startup 0.014 first, as scale's do,
-# and none is pinned: Each stands for one of the Python harness's python3 -c
-# children. A sleeper wakes every millisecond beside the probe for the wake
-# pressure alone, and no reading reads it.
+# and none is pinned. A sleeper wakes every millisecond beside the probe for
+# the wake pressure alone, and no reading reads it.
 #
 # The deficit storm and the sojourn pressure take a recorded draw with the
 # probe alone traced, its load on every CPU of the width but the last and
@@ -71,8 +70,7 @@ proc = [
 
 # DEFICIT STORM: After 2s idle, two CPU-bound tasks a CPU and one sleeper a
 # CPU but one beside the probe, for 20s. The probe ends on its own at its
-# 16,384th sample, about 16.4s in, as the Python's did, and the phase waits
-# for it.
+# 16,384th sample, about 16.4s in, and the phase waits for it.
 
 [[cell]]
 name = "deficit_storm"

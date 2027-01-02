@@ -162,7 +162,7 @@ impl Case {
     }
 
     fn line(&self) -> Vec<Place> {
-        line::read(&self.lock)
+        line::places_of(&self.lock)
     }
 
     /// Each of `runs` in the log's order told to pass as it has the box, and
@@ -528,9 +528,9 @@ fn a_process_takes_the_box_twice() {
     for _ in 0..2 {
         let held = BoxLock::take(&lock, None).expect("it is free");
         assert!(matches!(held, Hold::Own(_)));
-        assert_eq!(line::read(&lock).iter().filter(|place| place.stands == Stands::Has).count(), 1);
+        assert_eq!(line::places_of(&lock).iter().filter(|place| place.stands == Stands::Has).count(), 1);
         drop(held);
     }
-    assert!(line::read(&lock).iter().all(|place| place.stands == Stands::Leaves));
+    assert!(line::places_of(&lock).iter().all(|place| place.stands == Stands::Leaves));
     assert!(Path::new(&lock.with_extension("line")).is_dir());
 }

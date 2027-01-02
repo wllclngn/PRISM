@@ -3,44 +3,14 @@
 //! PRISM keeps its guests and the box's lock in one folder of the user's and
 //! its runs in another, so each case puts folders of its own over the two, in
 //! a mount namespace nothing else sees.
-#[path = "../../lanes/vm/tests/common/mod.rs"]
 mod common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
 
 use common::booted::staged;
-use common::{kept, stand_in};
-use prism_core::user::User;
+use common::{kept, stand_in, text, vm};
 use prism_vm::{guest, recording};
-
-/// What puts the case's folders in place, each named with the place it
-/// takes, and starts the rest of its words as the user again.
-const APART: &str = r#"u=$1; g=$2; shift 2
-while [ "$1" != -- ]; do mkdir -p "$1" "$2" && mount --bind "$1" "$2" || exit 99; shift 2; done
-shift
-exec unshare -U --map-user="$u" --map-group="$g" "$@""#;
-
-/// prism vm for the case in `dir`.
-fn vm(dir: &Path, words: &[&str]) -> Output {
-    let me = User::invoking().expect("the invoking user");
-    let (uid, gid) = (me.uid.to_string(), me.gid.to_string());
-    let path = format!("{}:{}", dir.join("bin").display(), std::env::var("PATH").unwrap_or_default());
-    let mut cmd = Command::new("unshare");
-    cmd.args(["-Urm", "sh", "-c", APART, "sh", &uid, &gid]);
-    for (own, place) in [("cache", me.home.join(".cache/prism")), ("tmp", "/tmp/prism".into())] {
-        cmd.arg(dir.join(own)).arg(place);
-    }
-    cmd.arg("--").arg(env!("CARGO_BIN_EXE_prism")).arg("vm").args(words);
-    cmd.env("PATH", path).env("XDG_RUNTIME_DIR", dir).env("GIT_CONFIG_GLOBAL", "/dev/null");
-    cmd.env_remove("PRISM_CHILD").env_remove("PRISM_FLOOR").env_remove("PRISM_LOG");
-    cmd.output().expect("unshare, of util-linux")
-}
-
-fn text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
-}
 
 /// The run's folder, as its log names it.
 fn folder(log: &str) -> String {

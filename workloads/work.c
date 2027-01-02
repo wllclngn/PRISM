@@ -1,55 +1,56 @@
-// THE BENCHES' OWN PROCESSES, ONE BINARY WITH A MODE A PROCESS. PRISM BUILDS
-// IT AND CARRIES THE BINARY, AS IT DOES probe.c, SO A BENCH FILE NAMES ITS
-// PROCESSES AND RUNS NO SCRIPT.
+// The benches' own processes, one binary with a mode a process. PRISM builds
+// it and carries the binary, as it does probe.c, so a bench file names its
+// processes and runs no script.
 //
 //   burn [--startup C] --seconds S [--count | --late]
-//       CPU WORK FOR S SECONDS, A UNIT AT A TIME. --count PRINTS THE UNITS DONE
-//       ONCE IT ENDS: A LONG-RUNNER'S THROUGHPUT, ZERO WHEN IT STARVED. --late
-//       PRINTS HOW FAR PAST ITS DEADLINE IT FIRST SAW THE CLOCK, IN
-//       MICROSECONDS: A STORM TASK'S WAIT FOR THE CPU ACROSS ITS END, AND
-//       NOTHING WHEN A SIGNAL ENDED IT FIRST.
+//       CPU work for S seconds, a unit at a time. --count prints the units done
+//       once it ends: A long-runner's throughput, zero when it starved. --late
+//       prints how far past its deadline it first saw the clock, in
+//       microseconds: A storm task's wait for the CPU across its end, and
+//       nothing when a signal ended it first.
 //   bytes --cpu C --count N
-//       ONE BYTE READ FROM /dev/urandom AND WRITTEN TO /dev/null, N TIMES,
-//       PINNED TO CPU C: dd bs=1's TWO SYSCALLS A BYTE, A TASK THAT NEVER
-//       SLEEPS. IT PRINTS NOTHING, AND ITS SPAWN-TO-EXIT TIME IS ITS READING.
+//       One byte read from /dev/urandom and written to /dev/null, N times,
+//       pinned to CPU C: dd bs=1's two syscalls a byte, a task that never
+//       sleeps. It prints nothing, and its spawn-to-exit time is its reading.
 //   frames [--startup C] --fps F --seconds S --units U
-//       A FRAME LOOP ON AN ABSOLUTE CLOCK_MONOTONIC DEADLINE EVERY 1/F SECONDS,
-//       U WORK UNITS A FRAME, FOR S SECONDS. EACH FRAME'S LATENESS IN
-//       MICROSECONDS, ONE LINE A FRAME, PRINTED ONCE IT ENDS.
+//       A frame loop on an absolute CLOCK_MONOTONIC deadline every 1/F seconds,
+//       U work units a frame, for S seconds. Each frame's lateness in
+//       microseconds, one line a frame, printed once it ends.
 //   launch (--count N | --seconds S) -- PROGRAM [ARG...]
-//       PROGRAM SPAWNED AND WAITED FOR, ONE AFTER ANOTHER, N TIMES OR FOR S
-//       SECONDS. EACH LAUNCH'S SPAWN-TO-EXIT TIME IN MICROSECONDS, ONE LINE A
-//       LAUNCH.
+//       PROGRAM spawned and waited for, one after another, N times or for S
+//       seconds. Each launch's spawn-to-exit time in microseconds, one line a
+//       launch.
 //   ipc --primitive pipe|socket|eventfd|sem --rounds N
-//       ONE PARENT AND ONE CHILD PASSING A TOKEN BACK AND FORTH OVER THE
-//       PRIMITIVE, N ROUND TRIPS. EACH ROUND TRIP IN MICROSECONDS. THE PAIR
-//       NAMES ITSELF prism-ipc-pipe, prism-ipc-sock, prism-ipc-evfd OR
+//       One parent and one child passing a token back and forth over the
+//       primitive, N round trips. Each round trip in microseconds. The pair
+//       names itself prism-ipc-pipe, prism-ipc-sock, prism-ipc-evfd or
 //       prism-ipc-sem.
 //   fanout --children K --rounds N
-//       ONE PARENT WAKING K CHILDREN OVER A PIPE EACH AND WAITING FOR ALL K TO
-//       ANSWER, N ROUNDS. EACH ROUND IN MICROSECONDS. EVERY TASK OF IT NAMES
-//       ITSELF prism-ipc-fan.
+//       One parent waking K children over a pipe each and waiting for all K to
+//       answer, N rounds. Each round in microseconds. Every task of it names
+//       itself prism-ipc-fan.
 //   messaging --groups G --loops L [--threads]
-//       RUSTY RUSSELL'S HACKBENCH AS perf bench sched messaging RUNS IT: G
-//       GROUPS OF 20 RECEIVERS, EACH ON A SOCKETPAIR OF ITS OWN, AND 20 SENDERS,
-//       EACH WRITING L 100-BYTE MESSAGES TO EVERY RECEIVER OF ITS GROUP IN TURN,
-//       AS PROCESSES OR, WITH --threads, THREADS OF ONE. ITS WALL TIME IN
-//       MICROSECONDS, ONE LINE, FROM THE ONE WAKE THAT STARTS EVERY WORKER TO
-//       THE LAST ONE REAPED.
+//       Rusty Russell's hackbench as perf bench sched messaging runs it: G
+//       groups of 20 receivers, each on a socketpair of its own, and 20 senders,
+//       each writing L 100-byte messages to every receiver of its group in turn,
+//       as processes or, with --threads, threads of one. Its wall time in
+//       microseconds, one line, from the one wake that starts every worker to
+//       the last one reaped.
 //
-// --startup C IS AN APPLICATION'S START AHEAD OF burn OR frames: WORK UNITS
-// UNTIL THE PROCESS HAS RUN C SECONDS OF CPU TIME, ITS EXEC INCLUDED. THE
-// MODE'S CLOCK STARTS AFTER IT AND --count LEAVES ITS UNITS OUT. C IS CPU TIME,
-// NOT WALL TIME, SO UNDER CONTENTION A START TAKES AS LONG AS THE SCHEDULER
-// MAKES IT.
+// --startup C is an application's start ahead of burn or frames: Work units
+// until the process has run C seconds of CPU time, its exec included. The
+// mode's clock starts after it and --count leaves its units out. C is CPU time,
+// not wall time, so under contention a start takes as long as the scheduler
+// makes it.
 //
-// A WORK UNIT IS ONE FNV-1a PASS OVER 4 KiB. TIMINGS SIT IN MEMORY UNTIL THE
-// MODE ENDS, SO NO WRITE LANDS INSIDE A TIMED STRETCH. SIGINT AND SIGTERM END
-// A MODE EARLY AND IT PRINTS WHAT IT HAS, BUT messaging HAS NOTHING UNTIL ITS
-// LAST WORKER ENDS, SO A SIGNAL ENDS IT AT ONCE, ITS PROCESSES WITH IT. EVERY
-// PROCESS NAMES ITSELF prism-*, SO A CAPTURE TELLS THEM APART.
+// A work unit is one FNV-1a pass over 4 KiB. Timings sit in memory until the
+// mode ends, so no write lands inside a timed stretch. SIGINT and SIGTERM end
+// a mode early and it prints what it has, but messaging has nothing until its
+// last worker ends, so a signal ends it at once, its processes with it. Every
+// process names itself prism-*, so a capture tells them apart.
 
 #define _GNU_SOURCE
+#include "common.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -82,35 +83,6 @@
 
 extern char **environ;
 
-static atomic_bool running = true;
-
-static void on_signal(int)
-{
-	atomic_store_explicit(&running, false, memory_order_relaxed);
-}
-
-static void install_signals(void)
-{
-	// NO SA_RESTART: A SIGNAL ENDS A SLEEP SO THE LOOP SEES running AT ONCE.
-	struct sigaction sa = {0};
-	sa.sa_handler = on_signal;
-	sigemptyset(&sa.sa_mask);
-	sigaction(SIGINT, &sa, nullptr);
-	sigaction(SIGTERM, &sa, nullptr);
-}
-
-static bool keep_going(void)
-{
-	return atomic_load_explicit(&running, memory_order_relaxed);
-}
-
-static int64_t now_ns(void)
-{
-	struct timespec t;
-	clock_gettime(CLOCK_MONOTONIC, &t);
-	return (int64_t)t.tv_sec * NSEC_PER_SEC + t.tv_nsec;
-}
-
 static int64_t cpu_ns(void)
 {
 	struct timespec t;
@@ -118,15 +90,10 @@ static int64_t cpu_ns(void)
 	return (int64_t)t.tv_sec * NSEC_PER_SEC + t.tv_nsec;
 }
 
-static void name_self(const char *name)
-{
-	prctl(PR_SET_NAME, name, 0, 0, 0);
-}
-
 static uint8_t unit_buf[UNIT_BYTES];
 static uint64_t unit_state = 0xcbf29ce484222325ULL;
 
-// EACH UNIT STARTS FROM THE LAST ONE'S HASH, SO NO PASS CAN BE FOLDED AWAY.
+// Each unit starts from the last one's hash, so no pass can be folded away.
 static void work_unit(void)
 {
 	uint64_t h = unit_state;
@@ -143,8 +110,8 @@ static void print_values(const int64_t *v, size_t n)
 		printf("%lld\n", (long long)v[i]);
 }
 
-// THE BUFFER IS WRITTEN ONCE HERE SO NO PAGE IS FIRST TOUCHED INSIDE A TIMED
-// STRETCH.
+// The buffer is written once here so no page is first touched inside a timed
+// stretch.
 static int64_t *alloc_values(size_t n)
 {
 	int64_t *v = malloc(sizeof(int64_t) * (n ? n : 1));
@@ -180,18 +147,8 @@ static int run_burn(double startup_s, double seconds, bool count, bool late)
 	return 0;
 }
 
-static void sleep_until(int64_t deadline)
-{
-	struct timespec dl = {
-		.tv_sec = deadline / NSEC_PER_SEC,
-		.tv_nsec = deadline % NSEC_PER_SEC,
-	};
-	while (keep_going() && clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &dl, nullptr) == EINTR)
-		;
-}
-
-// THE FRAME LOOP'S TIMER SLACK IS 1NS, AS THE PROBE'S IS: A FRAME'S LATENESS IS
-// THE SCHEDULER'S, NOT THE 50US DEFAULT SLACK'S.
+// The frame loop's timer slack is 1ns, as the probe's is: A frame's lateness is
+// the scheduler's, not the 50us default slack's.
 static int run_frames(double startup_s, long fps, double seconds, long units)
 {
 	install_signals();
@@ -207,7 +164,7 @@ static int run_frames(double startup_s, long fps, double seconds, long units)
 	int64_t now = now_ns();
 	int64_t end = now + (int64_t)(seconds * (double)NSEC_PER_SEC);
 	int64_t next = now + period;
-	while (keep_going() && now_ns() < end && n < cap) {
+	while (keep_going() && (int64_t)now_ns() < end && n < cap) {
 		sleep_until(next);
 		if (!keep_going())
 			break;
@@ -236,7 +193,7 @@ static int run_launch(long count, double seconds, char **argv)
 	size_t n = 0;
 	int64_t end = count > 0 ? 0 : now_ns() + (int64_t)(seconds * (double)NSEC_PER_SEC);
 	while (keep_going()) {
-		if (count > 0 ? n >= (size_t)count : now_ns() >= end)
+		if (count > 0 ? n >= (size_t)count : (int64_t)now_ns() >= end)
 			break;
 		if (n == cap) {
 			int64_t *grown = realloc(lat, sizeof(int64_t) * cap * 2);
@@ -262,7 +219,7 @@ static int run_launch(long count, double seconds, char **argv)
 	return 0;
 }
 
-// ONE DIRECTION OF A PAIR: A WAKE SENDS ONE TOKEN AND A WAIT TAKES ONE.
+// One direction of a pair: A wake sends one token and a wait takes one.
 enum prim { PIPE, SOCKET, EVENTFD, SEM };
 
 struct chan {
@@ -353,8 +310,8 @@ static bool parse_prim(const char *s, enum prim *out)
 	return false;
 }
 
-// EACH PRIMITIVE'S PAIR HAS A NAME OF ITS OWN UNDER prism-ipc, IN THE 15 BYTES
-// A TASK'S NAME HOLDS, SO A CAPTURE OF EVERY PAIR TELLS EACH ONE APART.
+// Each primitive's pair has a name of its own under prism-ipc, in the 15 bytes
+// a task's name holds, so a capture of every pair tells each one apart.
 static const char *prim_comm(enum prim prim)
 {
 	switch (prim) {
@@ -370,7 +327,7 @@ static const char *prim_comm(enum prim prim)
 	return "prism-ipc";
 }
 
-// THE CHILD ENDS WITH ITS PARENT, SO A STOPPED PAIR LEAVES NOTHING WAITING.
+// The child ends with its parent, so a stopped pair leaves nothing waiting.
 static void child_of_parent(pid_t parent)
 {
 	prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
@@ -408,8 +365,8 @@ static int run_ipc(enum prim prim, long rounds)
 		return 1;
 	if (pid == 0) {
 		child_of_parent(parent);
-		// THE CHILD NAMES ITSELF THE NAME IT INHERITS: montauk RECORDS EVERY
-		// RENAME, SO ITS RENAMES HOLD BOTH SIDES OF THE PAIR.
+		// The child names itself the name it inherits: montauk records every
+		// rename, so its renames hold both sides of the pair.
 		name_self(prim_comm(prim));
 		for (long i = 0; i < rounds; i++)
 			if (!chan_wait(&down) || !chan_wake(&up))
@@ -498,8 +455,8 @@ static int run_fanout(long children, long rounds)
 	return n == (size_t)rounds ? 0 : 1;
 }
 
-// A RECEIVER READS ITS OWN SOCKETPAIR, AND EVERY SENDER OF A GROUP HOLDS THE
-// WRITE END OF EACH OF ITS GROUP'S PAIRS.
+// A receiver reads its own socketpair, and every sender of a group holds the
+// write end of each of its group's pairs.
 struct msg_receiver {
 	int fds[2];
 	long packets;
@@ -524,7 +481,7 @@ static bool msg_threads;
 	_exit(1);
 }
 
-// ONE MESSAGE WHOLE, OVER AS MANY CALLS AS THE SOCKET TAKES.
+// One message whole, over as many calls as the socket takes.
 static void msg_move(int fd, char *data, bool reading)
 {
 	size_t done = 0;
@@ -541,8 +498,8 @@ static void msg_move(int fd, char *data, bool reading)
 	}
 }
 
-// A WORKER SAYS IT IS READY, THEN WAITS FOR THE ONE BYTE THAT STARTS THEM ALL.
-// NO ONE READS THE BYTE, SO EVERY WORKER'S POLL SEES IT.
+// A worker says it is ready, then waits for the one byte that starts them all.
+// No one reads the byte, so every worker's poll sees it.
 static void msg_ready(void)
 {
 	char ready = 'R';
@@ -578,9 +535,9 @@ static void *msg_send(void *arg)
 	return nullptr;
 }
 
-// A THREAD TAKES THE LEAST STACK A THREAD CAN HAVE, AS perf's DO. A PROCESS
-// ENDS WITH ITS PARENT, SO A STORM THAT FAILS OR IS STOPPED LEAVES NOTHING
-// WAITING.
+// A thread takes the least stack a thread can have, as perf's do. A process
+// ends with its parent, so a storm that fails or is stopped leaves nothing
+// waiting.
 static bool msg_start(union msg_worker *w, void *(*fn)(void *), void *arg, pid_t parent)
 {
 	if (msg_threads) {
@@ -608,9 +565,9 @@ static bool msg_start(union msg_worker *w, void *(*fn)(void *), void *arg, pid_t
 	return true;
 }
 
-// ONE GROUP: ITS RECEIVERS, EACH ON A SOCKETPAIR OF ITS OWN, THEN ITS SENDERS.
-// A PROCESS KEEPS ONLY THE ENDS IT USES; THREADS SHARE ONE FILE TABLE, SO THEY
-// KEEP EVERY END.
+// One group: Its receivers, each on a socketpair of its own, then its senders.
+// A process keeps only the ends it uses; threads share one file table, so they
+// keep every end.
 static bool msg_group(union msg_worker *w, struct msg_receiver *rx, struct msg_sender *tx, pid_t parent)
 {
 	for (int i = 0; i < MSG_FDS; i++) {
@@ -632,8 +589,8 @@ static bool msg_group(union msg_worker *w, struct msg_receiver *rx, struct msg_s
 	return true;
 }
 
-// A STORM OF THREADS HOLDS EVERY SOCKET IN ONE FILE TABLE: THE SOFT LIMIT RISES
-// TO WHAT IT NEEDS, AS FAR AS THE HARD ONE LETS IT.
+// A storm of threads holds every socket in one file table: The soft limit rises
+// to what it needs, as far as the hard one lets it.
 static bool msg_files(long need)
 {
 	struct rlimit lim;
@@ -656,10 +613,7 @@ static int run_bytes(long cpu, long count)
 {
 	install_signals();
 	name_self("prism-bytes");
-	cpu_set_t set;
-	CPU_ZERO(&set);
-	CPU_SET((int)cpu, &set);
-	if (sched_setaffinity(0, sizeof(set), &set)) {
+	if (!pin_to((int)cpu)) {
 		perror("work bytes: cpu");
 		return 1;
 	}
@@ -707,8 +661,8 @@ static int run_messaging(long groups, long loops, bool threads)
 		else if (n == 0 || errno != EINTR)
 			msg_fail("the workers' ready");
 	}
-	// THE CLOCK RUNS FROM THE WAKE TO THE LAST WORKER REAPED, AS perf's DOES,
-	// ON CLOCK_MONOTONIC IN PLACE OF ITS WALL CLOCK.
+	// The clock runs from the wake to the last worker reaped, as perf's does,
+	// on CLOCK_MONOTONIC in place of its wall clock.
 	int64_t start = now_ns();
 	char go = 'G';
 	if (!full_io(wake[1], &go, 1, false))
@@ -745,17 +699,6 @@ static int usage(void)
 		"       work fanout --children K --rounds N\n"
 		"       work messaging --groups G --loops L [--threads]\n");
 	return 2;
-}
-
-static bool parse_long(const char *s, long lo, long hi, long *out)
-{
-	char *end = nullptr;
-	errno = 0;
-	long v = strtol(s, &end, 10);
-	if (errno || !end || *end || v < lo || v > hi)
-		return false;
-	*out = v;
-	return true;
 }
 
 static bool parse_seconds(const char *s, double *out)

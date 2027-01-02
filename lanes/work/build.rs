@@ -9,10 +9,10 @@ use std::process::Command;
 /// The game is framebench's core and PRISM's side of it, which runs the hub
 /// and the spawner.
 const WORKLOADS: [(&str, &[&str], &[&str]); 4] = [
-    ("probe", &["probe.c"], &[]),
-    ("work", &["work.c"], &[]),
+    ("probe", &["probe.c", "common.c"], &[]),
+    ("work", &["work.c", "common.c"], &[]),
     ("game", &["framebench.c", "framebench_core.c"], &["-DFB_HUB", "-DFB_BG_SPAWN"]),
-    ("load", &["loadgen.c", "loadgen_common.c"], &[]),
+    ("load", &["loadgen.c", "common.c"], &[]),
 ];
 const FLAGS: [&str; 6] = ["-std=c23", "-O2", "-march=native", "-pthread", "-Wall", "-Wextra"];
 

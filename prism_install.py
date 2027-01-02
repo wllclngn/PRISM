@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""PRISM's install for a root run, the one copy every root entry runs ahead of PRISM.
+"""PRISM's install, run as `sudo python3 -I prism_install.py` once a release is built.
 
-Under sudo, pandemonium.py's prism entry and panda.py's prism and measure
-entries run this with `/usr/bin/python3 -I` before they start PRISM. It copies PRISM's release build
-over the root-owned binary at /usr/local/bin/prism when the two differ, and
-only when no one but the invoking user or root could have written the build.
+It copies PRISM's release build over the root-owned binary at /usr/local/bin/prism
+when the two differ, and only when no one but the invoking user or root could
+have written the build.
 
 Exit 0 when the binary is current, was installed, or this ran without root or
-with no build to install. Exit 1 when the build is refused, which the entry
-logs and goes on past with whatever is installed.
+with no build to install. Exit 1 when the build is refused, and what is
+installed stays.
 """
 
 import filecmp

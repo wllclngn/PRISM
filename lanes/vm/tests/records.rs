@@ -3,7 +3,7 @@ mod common;
 use std::fs;
 
 use common::fixture;
-use prism_vm::records::{Records, TREE, Unlaid, extract, extract_tree, host_name, parse};
+use prism_vm::records::{Records, TREE, Unlaid, extract, extract_tree, host_name, records_of};
 
 /// A file record as the guest writes it.
 fn file(name: &str, body: &[u8], flag: &str) -> Vec<u8> {
@@ -24,7 +24,7 @@ fn a_whole_stream_reads_its_keys_its_files_and_its_end() {
     data.extend(b"noise the kernel wrote between two records\n@@KV phase.attach.result=ok\n");
     data.extend(file("kmsg.txt", b"6,1,0,-;Linux version\n", "tail"));
     data.extend(b"@@END\n@@KV late=1\n");
-    let rec = parse(&data);
+    let rec = records_of(&data);
     assert!(rec.complete && !rec.truncated, "{rec:?}");
     assert_eq!((rec.get("uname.release"), rec.get("phase.attach.result")), ("7.4.0-rc1-vmm", "ok"));
     assert_eq!((rec.get("late"), rec.get("absent"), rec.kvs), ("", "", 2), "nothing past the end is read, and a key not written reads empty");
@@ -40,12 +40,12 @@ fn a_payload_is_taken_by_its_count_and_never_scanned() {
     let body = b"@@KV forged=1\n@@END\n\x00\xff@@FILE x 3 full\nabc\n";
     let mut data = file("events.bin", body, "full");
     data.extend(b"@@KV real=1\n@@END\n");
-    let rec = parse(&data);
+    let rec = records_of(&data);
     assert_eq!(rec.file("events.bin").unwrap().body, body, "bytes and all");
     assert_eq!((rec.get("forged"), rec.get("real"), rec.files.len()), ("", "1", 1), "a header inside a payload is no header");
     assert!(rec.complete && !rec.truncated);
 
-    let empty = parse(&[file("empty", b"", "full"), b"@@END\n".to_vec()].concat());
+    let empty = records_of(&[file("empty", b"", "full"), b"@@END\n".to_vec()].concat());
     assert_eq!((empty.file("empty").unwrap().body.len(), empty.complete), (0, true), "a file of no bytes is a file");
 }
 
@@ -64,14 +64,14 @@ fn a_stream_cut_short_keeps_what_arrived_whole_and_says_it_was_cut() {
         (b"", "after a whole record, with no end", false, 1),
     ];
     for (rest, what, cut, files) in cases {
-        let rec = parse(&[whole.as_slice(), rest].concat());
+        let rec = records_of(&[whole.as_slice(), rest].concat());
         assert_eq!(rec.truncated, cut, "{what}: {rec:?}");
         assert!(!rec.complete, "{what}: no end arrived");
         assert_eq!((rec.get("a"), rec.files.len()), ("1", files), "{what}: what arrived whole stands");
         assert_eq!(rec.get("b"), "", "{what}: a key cut short is not kept");
     }
-    assert_eq!(parse(b""), Records::default(), "nothing is nothing, and not cut");
-    let only = parse(b"@@END\n");
+    assert_eq!(records_of(b""), Records::default(), "nothing is nothing, and not cut");
+    let only = records_of(b"@@END\n");
     assert!(only.complete && !only.truncated && only.kvs == 0);
 }
 
@@ -83,7 +83,7 @@ fn a_line_that_is_no_record_is_passed_over() {
     }
     data.extend(b"@@KV k=v=w\r\n@@KV k=last\r\r\n@@KV e=\n");
     data.extend(b"@@FILE a name with spaces 3 full\r\nxyz\n@@FILE again 1 full\n1\n@@FILE a name with spaces 2 tail\nzz\n@@END\n");
-    let rec = parse(&data);
+    let rec = records_of(&data);
     assert!(rec.complete && !rec.truncated, "{rec:?}");
     assert_eq!(rec.kv.keys().collect::<Vec<_>>(), ["e", "k"], "a key takes a name and a sign: {rec:?}");
     assert_eq!((rec.get("k"), rec.get("e"), rec.kvs), ("last", "", 3), "the last value under a key, each record counted, a carriage return no part of it");
@@ -99,7 +99,7 @@ fn a_sent_file_lands_under_files_by_a_name_that_cannot_leave_it() {
     }
     let at = fixture("extract");
     let data = [file("kmsg.txt", b"one\n", "full"), file("../escape", b"two", "tail"), file("..", b"three", "full"), b"@@END\n".to_vec()].concat();
-    extract(&parse(&data), &at).unwrap();
+    extract(&records_of(&data), &at).unwrap();
     let mut found: Vec<(String, Vec<u8>)> =
         fs::read_dir(at.join("files")).unwrap().flatten().map(|e| (e.file_name().into_string().unwrap(), fs::read(e.path()).unwrap())).collect();
     found.sort();
@@ -131,7 +131,7 @@ fn a_pass_is_laid_at_its_files_own_paths_and_no_name_steps_outside_it() {
         b"@@END\n".to_vec(),
     ]
     .concat();
-    let rec = parse(&data);
+    let rec = records_of(&data);
     assert!(rec.complete && rec.files.len() == 12, "{rec:?}");
     let pass = at.join("passes/a cell");
     let (laid, unlaid) = extract_tree(&rec, &pass).unwrap();
@@ -161,6 +161,6 @@ fn a_pass_is_laid_at_its_files_own_paths_and_no_name_steps_outside_it() {
 
     // A stream with no file of a pass lays nothing and makes no folder.
     let none = at.join("none");
-    assert_eq!(extract_tree(&parse(&[file("kmsg.txt", b"x", "full"), b"@@END\n".to_vec()].concat()), &none).unwrap(), (0, Unlaid::default()));
+    assert_eq!(extract_tree(&records_of(&[file("kmsg.txt", b"x", "full"), b"@@END\n".to_vec()].concat()), &none).unwrap(), (0, Unlaid::default()));
     assert!(!none.exists());
 }

@@ -3,6 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use prism_core::montauk::{INTERSECT, JSON, SELECT, STATS, SUBTRACT};
+use prism_core::tools::identifier;
 use serde::Deserialize;
 
 /// What a process's words may name beside {cpu} and {cpus}: What the
@@ -19,6 +21,10 @@ pub struct Bench {
     pub name: String,
     /// The report's heading.
     pub title: String,
+    /// Whose work the bench stands on, in one sentence: Its run says it as
+    /// it starts, and its plan and its report under their headings.
+    #[serde(default)]
+    pub credit: Option<String>,
     #[serde(default = "one")]
     pub iterations: usize,
     #[serde(default)]
@@ -337,6 +343,10 @@ pub struct Counter {
 pub struct Cell {
     pub name: String,
     pub title: String,
+    /// The cell this one is like: What that cell says and this one does
+    /// not is this one's too.
+    #[serde(default)]
+    pub like: Option<String>,
     /// A variable the cell runs only with.
     #[serde(default)]
     pub needs: Option<String>,
@@ -367,7 +377,7 @@ pub struct Cell {
     /// Workers up from before the first phase until after the last.
     #[serde(default)]
     pub background: Vec<Proc>,
-    #[serde(rename = "phase")]
+    #[serde(default, rename = "phase")]
     pub phases: Vec<Phase>,
     #[serde(default, rename = "reading")]
     pub readings: Vec<Reading>,
@@ -824,6 +834,7 @@ impl Better {
 /// counters ahead of its own.
 pub fn parse(text: &str) -> Result<Bench, String> {
     let mut bench: Bench = toml::from_str(text).map_err(|e| e.to_string().trim_end().to_string())?;
+    liken(&mut bench.cells)?;
     let (readings, counters) = (std::mem::take(&mut bench.readings), std::mem::take(&mut bench.counters));
     for cell in &mut bench.cells {
         cell.readings.splice(0..0, readings.iter().cloned());
@@ -831,6 +842,39 @@ pub fn parse(text: &str) -> Result<Bench, String> {
     }
     bench.check()?;
     Ok(bench)
+}
+
+/// Each cell that is like another given what that one says and it does
+/// not: Its workers, phases, readings, counters, recorded draw and the
+/// rest, each whole. A flag the other sets is set, so no cell takes a word
+/// of the other's away.
+fn liken(cells: &mut [Cell]) -> Result<(), String> {
+    fn or_theirs<T>(own: &mut Vec<T>, theirs: Vec<T>) {
+        if own.is_empty() {
+            *own = theirs;
+        }
+    }
+    for i in 0..cells.len() {
+        let Some(name) = cells[i].like.clone() else { continue };
+        let from = match cells.iter().find(|c| c.name == name) {
+            Some(c) if c.like.is_none() => c.clone(),
+            Some(_) => return Err(format!("cell '{}': like '{name}', which is like another itself: A cell is like one that says itself whole", cells[i].name)),
+            None => return Err(format!("cell '{}': like '{name}': the file holds no cell of that name", cells[i].name)),
+        };
+        let cell = &mut cells[i];
+        cell.needs = cell.needs.take().or(from.needs);
+        cell.least_width = cell.least_width.or(from.least_width);
+        cell.rest = cell.rest.or(from.rest);
+        cell.governor = cell.governor.take().or(from.governor);
+        cell.trace = cell.trace.take().or(from.trace);
+        (cell.opt_in, cell.draw_only, cell.primed) = (cell.opt_in || from.opt_in, cell.draw_only || from.draw_only, cell.primed || from.primed);
+        or_theirs(&mut cell.background, from.background);
+        or_theirs(&mut cell.phases, from.phases);
+        or_theirs(&mut cell.readings, from.readings);
+        or_theirs(&mut cell.counters, from.counters);
+        or_theirs(&mut cell.maps, from.maps);
+    }
+    Ok(())
 }
 
 fn positive(x: f64) -> bool {
@@ -865,16 +909,10 @@ fn metric_safe(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
-/// A Prometheus label name: Letters, digits and '_', no digit first.
-fn label_safe(s: &str) -> bool {
-    let mut chars = s.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
 /// Why `word` names no field of a map: None for MAP or MAP.FIELD, each
 /// dotted name one the scheduler's source could give.
 fn not_a_map_word(word: &str) -> Option<String> {
-    (!word.split('.').all(label_safe)).then(|| format!("'{word}': a map's field is MAP or MAP.FIELD, as the scheduler's source names them"))
+    (!word.split('.').all(identifier)).then(|| format!("'{word}': a map's field is MAP or MAP.FIELD, as the scheduler's source names them"))
 }
 
 /// The fields of a loaded scheduler's maps `list` names, with commas
@@ -965,6 +1003,9 @@ impl Bench {
     fn check(&self) -> Result<(), String> {
         if !metric_safe(&self.name) {
             return Err(format!("name '{}': lowercase letters, digits and '_', a letter first", self.name));
+        }
+        if self.credit.as_ref().is_some_and(|c| c.trim().is_empty() || c.contains(['\n', '\r'])) {
+            return Err("credit: a sentence on one line".into());
         }
         if self.iterations == 0 {
             return Err("iterations: at least 1".into());
@@ -1335,11 +1376,11 @@ impl Counter {
             return Err(format!("family '{}': a montauk metric family's name", self.family));
         }
         for (label, value) in &self.labels {
-            if !label_safe(label) {
+            if !identifier(label) {
                 return Err(format!("label '{label}': letters, digits and '_', opening with no digit"));
             }
             for name in placeholders(value)? {
-                let follows = name.split_once('.').is_some_and(|(series, l)| earlier.contains(&series) && label_safe(l));
+                let follows = name.split_once('.').is_some_and(|(series, l)| earlier.contains(&series) && identifier(l));
                 if !follows {
                     return Err(format!("label '{label}' names {{{name}}}: {{SERIES.LABEL}}, SERIES an earlier counter's"));
                 }
@@ -1353,7 +1394,7 @@ impl Counter {
             (None, Some(_)) => return Err("label: a counter has a line of its own only with each".into()),
             (Some(_), None) => return Err("each: its line under the cell's table takes a label".into()),
             (Some(each), Some(label)) => {
-                if !label_safe(each) {
+                if !identifier(each) {
                     return Err(format!("each '{each}': a label's name, letters, digits and '_', opening with no digit"));
                 }
                 if self.labels.contains_key(each) {
@@ -1443,14 +1484,14 @@ impl Trace {
 
 impl DrawReading {
     fn check_query(&self) -> Result<(), String> {
-        if self.query.first().map(String::as_str) != Some("--select") || self.query.iter().any(String::is_empty) {
-            return Err("a query opens with --select, and no word of it is empty".into());
+        if self.query.first().map(String::as_str) != Some(SELECT) || self.query.iter().any(String::is_empty) {
+            return Err(format!("a query opens with {SELECT}, and no word of it is empty"));
         }
-        if let Some(w) = self.query.iter().find(|w| ["--stats", "--json"].contains(&w.as_str())) {
+        if let Some(w) = self.query.iter().find(|w| [STATS, JSON].contains(&w.as_str())) {
             return Err(format!("the query takes no {w}: PRISM gives it one"));
         }
         if self.per_pid
-            && let Some(w) = self.query.iter().find(|w| ["--intersect", "--subtract"].contains(&w.as_str()))
+            && let Some(w) = self.query.iter().find(|w| [INTERSECT, SUBTRACT].contains(&w.as_str()))
         {
             return Err(format!("a per-process query takes no {w}: Its narrowing is montauk's one set operator"));
         }
