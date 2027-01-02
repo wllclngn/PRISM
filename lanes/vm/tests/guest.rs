@@ -41,6 +41,7 @@ bound = 7200
 env = { B = "two words", A = "1" }
 into = "/opt/"
 push = ["..", "~/vector", "/abs/tree"]
+keep = ["/var/tmp/build/", "/opt/vector/out"]
 pull = ["/var/tmp/results/", "/var/log/pacman.log"]
 qemu = ["-device", "vfio-pci,host=06:00.0,multifunction=on", "-device", "vfio-pci,host=0000:06:00.1", "-monitor", "unix:{run}/hmp.sock,server=on,wait=off"]
 "#;
@@ -151,6 +152,7 @@ fn a_whole_file_reads_as_the_guest_it_writes() {
     assert_eq!(r.env, [("A".to_string(), "1".to_string()), ("B".to_string(), "two words".to_string())], "by name");
     // A relative tree is under the file's own folder, and ~ is the user's.
     assert_eq!(r.push, ["/proj/tests/..", "/home/tester/vector", "/abs/tree"].map(PathBuf::from));
+    assert_eq!(r.keep, ["/var/tmp/build", "/opt/vector/out"]);
     assert_eq!(r.pull, ["/var/tmp/results", "/var/log/pacman.log"]);
     assert_eq!(r.qemu[1..3], ["vfio-pci,host=06:00.0,multifunction=on", "-device"], "as the file writes them");
     // The host's devices among a run's options, each as sysfs names it, and
@@ -167,7 +169,7 @@ fn the_least_file_takes_a_guests_defaults() {
     assert!(g.machine.ports.is_empty() && g.machine.qemu.is_empty() && g.disks.is_empty());
     let r = &g.run;
     assert_eq!((r.root, r.network, r.bound, r.into.as_str()), (false, false, 3600, ""));
-    assert!(r.env.is_empty() && r.push.is_empty() && r.pull.is_empty() && r.qemu.is_empty() && r.given.is_empty());
+    assert!(r.env.is_empty() && r.push.is_empty() && r.keep.is_empty() && r.pull.is_empty() && r.qemu.is_empty() && r.given.is_empty());
     assert_eq!(g.locked(), None, "a run that gives the guest nothing of the host's locks nothing");
     let plain = read(&least_with("[run]\nqemu = [\"-device\", \"qemu-xhci\", \"-device\", \"usb-host,vendorid=0x045e\"]"));
     assert!(plain.run.given.is_empty() && plain.locked().is_none(), "a device QEMU makes, and one that is no PCI device");
@@ -229,6 +231,10 @@ fn each_broken_rule_is_refused_by_what_it_breaks() {
     for (text, want) in cases {
         let said = refusal(&text);
         assert!(said.contains(want), "{said:?} does not say {want:?} of:\n{text}");
+    }
+    for path in ["build", "/", "", "/a/../b", "/a//b", "/./a"] {
+        let said = refusal(&least_with(&format!("[run]\nkeep = [\"/fine\", \"{path}\"]")));
+        assert!(said.contains(&format!("[run] keep holds \"{path}\": A folder of the guest, by its path from the root")), "{said}");
     }
     let relative = refusal(&least_with("[run]\npull = [\"results\"]"));
     assert!(relative.contains("[run] pull holds \"results\": A path in the guest, from its root"), "{relative}");
@@ -309,8 +315,8 @@ fn a_kernel_guests_broken_rules_are_refused_by_what_they_break() {
         (fresh("fresh = true\nfs = \"btrfs\""), "[[disk]] d fs = \"btrfs\": The file systems PRISM makes on a disk are ext4 and xfs"),
         (fresh("fresh = true\niops = 0"), "[[disk]] d iops = 0: The operations a second it is throttled to, 1 or more"),
         (
-            with("[run]\nroot = true\npush = [\"x\"]"),
-            "[run] names root and push: Nothing reaches into a guest that boots a kernel, and its [run] names bound and stall alone",
+            with("[run]\nroot = true\npush = [\"x\"]\nkeep = [\"/x\"]"),
+            "[run] names root, push and keep: Nothing reaches into a guest that boots a kernel, and its [run] names bound and stall alone",
         ),
         (with("[run]\nstall = 0"), "[run] stall = 0: The seconds no port's file may go without growing, 1 or more"),
         (with("[run]\nbound = 0"), "[run] bound = 0: The seconds the boot gets, 1 or more"),
@@ -481,6 +487,7 @@ fn the_digest_moves_with_what_goes_into_the_image_and_with_nothing_else() {
         WHOLE.replace("bound = 7200", "bound = 60"),
         WHOLE.replace("into = \"/opt/\"", "into = \"/srv\""),
         WHOLE.replace("\"/abs/tree\"", "\"/abs/other\""),
+        WHOLE.replace("keep = [\"/var/tmp/build/\", \"/opt/vector/out\"]\n", ""),
         WHOLE.replace("\"/var/log/pacman.log\"", "\"/var/log/other.log\""),
         WHOLE.replace("host=0000:06:00.1", "host=0000:06:00.3"),
         WHOLE.replace("\"-monitor\", \"unix:{run}/hmp.sock,server=on,wait=off\"", "\"-s\""),
@@ -494,7 +501,7 @@ fn the_digest_moves_with_what_goes_into_the_image_and_with_nothing_else() {
 fn a_boots_qemu_is_kvm_its_disks_one_forwarded_port_its_serial_ports_and_the_port_it_says_up_on() {
     let g = read(WHOLE);
     let kept = [PathBuf::from("/c/cache.qcow2")];
-    let boot = Boot { disk: Path::new("/c/run.qcow2"), kept: &kept, folder: Path::new("/r"), ssh_port: 2222, ready_fd: 7, seed_port: Some(8000), run: false };
+    let boot = Boot { disk: Path::new("/c/run.qcow2"), kept: &kept, keep: None, folder: Path::new("/r"), ssh_port: 2222, ready_fd: 7, seed_port: Some(8000), run: false };
     let want = [
         "qemu-system-x86_64", "-enable-kvm", "-cpu", "host", "-m", "8G", "-smp", "8,sockets=2,cores=4,threads=1",
         "-drive", "file=/c/run.qcow2,if=virtio,format=qcow2",
@@ -521,6 +528,10 @@ fn a_boots_qemu_is_kvm_its_disks_one_forwarded_port_its_serial_ports_and_the_por
     assert_eq!(line[seeded..seeded + 4], want[own..], "the machine's own first");
     let runs = ["-device", "vfio-pci,host=06:00.0,multifunction=on", "-device", "vfio-pci,host=0000:06:00.1", "-monitor", "unix:/r/hmp.sock,server=on,wait=off"];
     assert_eq!(line[seeded + 4..], runs);
+    // The disk a run keeps things on is the last, so each of the file's own
+    // is where its steps found it.
+    let keeps = words(&g.qemu(&Boot { keep: Some(Path::new("/c/a,b.ext4")), ..run }));
+    assert_eq!((&keeps[..12], &keeps[12..14], &keeps[14..]), (&line[..12], &["-drive", "file=/c/a,,b.ext4,if=virtio,format=raw,discard=unmap"].map(String::from)[..], &line[12..]));
 
     // A machine that names its own display keeps it, as a run that names
     // one does, and a comma in a path is doubled for QEMU's own reader.
@@ -529,7 +540,7 @@ fn a_boots_qemu_is_kvm_its_disks_one_forwarded_port_its_serial_ports_and_the_por
     assert!(built.windows(2).any(|pair| pair == ["-vga", "none"]) && !built.contains(&"virtio".to_string()), "{built:?}");
     assert_eq!((ran.iter().filter(|word| *word == "-vga").count(), &ran[ran.len() - 2..]), (1, &["-vga".to_string(), "virtio".to_string()][..]), "{ran:?}");
     let own = read(&least_with("qemu = [\"-vga\", \"std\"]"));
-    let boot = Boot { disk: Path::new("/c,d/run.qcow2"), kept: &[], folder: Path::new("/r,s"), ssh_port: 1, ready_fd: 3, seed_port: None, run: true };
+    let boot = Boot { disk: Path::new("/c,d/run.qcow2"), kept: &[], keep: None, folder: Path::new("/r,s"), ssh_port: 1, ready_fd: 3, seed_port: None, run: true };
     let line = words(&own.qemu(&boot));
     assert_eq!(line[4..8], ["-m", "2G", "-smp", "2"]);
     assert!(line.contains(&"file=/c,,d/run.qcow2,if=virtio,format=qcow2".to_string()), "{line:?}");
@@ -591,14 +602,16 @@ fn the_seed_carries_the_key_and_the_unit_that_says_the_guest_is_up() {
 
 #[test]
 fn ssh_reaches_the_guest_by_prisms_key_with_nothing_of_the_users_own() {
-    let line = words(&guest::ssh(Path::new("/k/id_ed25519"), 2222, false));
+    let line = words(&guest::ssh(Path::new("/k/id_ed25519"), 2222, None, false));
     assert_eq!(line[..7], ["ssh", "-F", "/dev/null", "-i", "/k/id_ed25519", "-p", "2222"]);
     for option in ["StrictHostKeyChecking=no", "UserKnownHostsFile=/dev/null", "IdentitiesOnly=yes", "BatchMode=yes", "ConnectTimeout=10"] {
         assert!(line.windows(2).any(|pair| pair[0] == "-o" && pair[1] == option), "{option}: {line:?}");
     }
     assert_eq!(line.last().map(String::as_str), Some("arch@127.0.0.1"));
-    let session = words(&guest::ssh(Path::new("/k/id_ed25519"), 2222, true));
+    assert!(!line.contains(&"-R".to_string()), "{line:?}");
+    let session = words(&guest::ssh(Path::new("/k/id_ed25519"), 2222, Some(8080), true));
     assert!(session.contains(&"-t".to_string()) && !session.contains(&"BatchMode=yes".to_string()), "{session:?}");
+    assert!(session.windows(4).any(|words| words == ["-o", "ExitOnForwardFailure=yes", "-R", "127.0.0.1:8080:127.0.0.1:8080"]), "{session:?}");
 }
 
 #[test]

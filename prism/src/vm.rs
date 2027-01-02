@@ -13,7 +13,7 @@ use prism_core::paths;
 use prism_core::tools::{self, SUBLIMATION};
 use prism_core::user::{self, User};
 use prism_records::Layout;
-use prism_vm::boot::{self, Ask, Fault, Places, Provision};
+use prism_vm::boot::{self, Ask, Fault, Places, Provision, Sent};
 use prism_vm::guest::{self, Guest};
 use prism_vm::report::{self, Judged};
 use prism_vm::rig::{self, Rig};
@@ -76,8 +76,11 @@ the guest file:
                               open, where the guest's own firewall otherwise refuses what the
                               guest sends; bound = SECS, 3600 unless given; env = { NAME = \"v\" };
                               into = \"/opt\" lands each tree there under its own name, each at
-                              its host path otherwise; push = [...], the trees; pull = [...],
-                              the guest's paths that come back to the run's folder;
+                              its host path otherwise; push = [...], the trees; keep = [...],
+                              the guest's folders that are kept from run to run, a build's
+                              among them, on a disk PRISM makes: With any, each tree is kept
+                              too, and a push sends what changed since the one before it;
+                              pull = [...], the guest's paths that come back to the run's folder;
                               qemu = [...], the options run, drive and shell give QEMU after
                               the machine's own and a build's two boots never take, {run}
                               as there. A -device vfio-pci,host=ADDR among them gives the
@@ -153,9 +156,11 @@ a ticket may also say:
   [bench]                     name = \"NAME\", a bench PRISM carries or a bench file's path, with
                               cells = [...], iterations = N, probes = [...], maps = [...] and
                               trace = false, each as its option below
-  [run]                       sockets = N, as --sockets, and attach_hold_s = N, which holds the
-                              thread that loads a scheduler still for N seconds in its load,
-                              every other thread of its program running on
+  [run]                       sockets = N, as --sockets; attach_hold_s = N, which holds the thread
+                              that loads a scheduler still for N seconds in its load, every
+                              other thread of its program running on; and sysrq_after_ms = N, how
+                              long after a scheduler's attach the phase sysrq puts it out: At
+                              once unless given, and where the phases between took longer
   [[expect]]                  exit = \"0\", how the scheduler's program ends, however it was
                               ended: A status, nonzero for any but 0, or a signal, sig6
 
@@ -165,13 +170,14 @@ const USAGE_TAIL: &str = "
 exit status: 0 when every part held: check where a run can go ahead, build where the guest is
 provisioned, run and drive where CMD exited 0, a kernel's run where its guest powered itself
 off, and a ticket's run and report where every cell matches what the ticket expects and its
-bench held in every guest. 1 where one did not: A lack, a guest that was started and failed, at
-its boot, in a step of a build or ahead of CMD, a CMD that exited otherwise or ran past its
-bound, a kernel's boot that ended any other way, a ticket's build that failed, a cell that does
-not match, did not finish or has no run, and a bench with an arm that did not hold.
+bench held in every guest. 1 where one did not: A lack, a guest that failed at its boot or in a
+step of its build, a CMD that exited otherwise or ran past its bound, a kernel's boot that ended
+any other way, a ticket's build that failed, a cell that does not match, did not finish or has
+no run, and a bench with an arm that did not hold.
 2 where nothing was booted: A usage error, a file or a ticket that breaks one of its rules, a
 box that cannot boot the guest or build the ticket, or a guest with no provision built from
-what its file says now. 77 where what the run was to go after did not pass. A CMD's own 77 or
+what its file says now. 2 is run's and drive's end too where the guest failed ahead of CMD, so
+that 1 is always CMD's own. 77 where what the run was to go after did not pass. A CMD's own 77 or
 78, a test's word that nothing ran and that it passed with a part it could not run, is what
 run and drive end with too.";
 
@@ -206,6 +212,10 @@ struct Asked {
     file: PathBuf,
     command: Vec<String>,
     push: Vec<PathBuf>,
+    /// The folders of the guest kept beside its file's.
+    keep: Vec<String>,
+    /// The one port of this box's the guest reaches.
+    reach: Option<u16>,
     out: Option<PathBuf>,
     montauk: Option<Vec<String>>,
     /// What --probes puts in the environment of the recording's montauk.
@@ -225,8 +235,17 @@ const BUILDS: Forms = &["build", "run"];
 /// Every option of a guest file's forms, in the usage text's order, with
 /// the forms that take it: None for one every form takes.
 const GUEST: &[Flag<Asked, Forms>] = &[
-    Flag::valued(&["--push"], &["run", "drive", "shell"], |a, v| words::add(&mut a.push, PathBuf::from(v)), "      --push DIR              one more tree to push, after the file's; repeatable (run, drive,
-                              shell)"),
+    Flag::valued(&["--push"], &["run", "drive", "shell"], |a, v| words::add(&mut a.push, PathBuf::from(v)), "      --push PATH             one more tree to push, after the file's; repeatable. A folder goes
+                              in as git sees it, uncommitted work included, and a file alone,
+                              each as it stands when the command is sent, whatever is written
+                              there while it waits for the box. One git ignores or does not
+                              know, such as a build's, goes in whole, as it stands at the push
+                              (run, drive, shell)"),
+    Flag::valued(&["--keep"], &["run", "drive", "shell"], |a, v| guest::kept_folder(&v).map(|folder| a.keep.push(folder)).map_err(|why| format!("--keep {why}")), "      --keep PATH             one more folder of the guest kept from run to run, as [run] keep
+                              says; repeatable (run, drive, shell)"),
+    Flag::valued(&["--reach"], &["run", "shell"], |a, v| words::set(&mut a.reach, port(&v)?), "      --reach PORT            the guest reaches port PORT of this box at its own 127.0.0.1:PORT,
+                              and nothing else of it; prism arm --background starts what serves
+                              there and ends it with the run (run, shell)"),
     Flag::valued(&["--out"], RUNS, |a, v| words::set(&mut a.out, PathBuf::from(v)), "      --out DIR               the run's folder, in place of /tmp/prism/vm/NAME/STAMP (run, drive)"),
     Flag::valued(&["--montauk"], RUNS, montauk, "      --montauk ARGS          CMD recorded in the guest by this box's montauk, from ahead of CMD's
                               start to its end: ARGS is montauk's own, --trace PATTERN among it,
@@ -332,6 +351,12 @@ fn labels(value: &str) -> Vec<String> {
 fn more(into: &mut Vec<String>, value: &str) -> Result<(), String> {
     into.extend(labels(value));
     Ok(())
+}
+
+/// A port of this box's for a guest to reach. One below 1024 is root's to
+/// open, and the guest's end is opened by its image's own user.
+fn port(v: &str) -> Result<u16, String> {
+    v.parse().ok().filter(|port| *port >= 1024).ok_or_else(|| format!("--reach {v}: a port from 1024 to 65535"))
 }
 
 fn count(flag: &str, v: &str) -> Result<i64, String> {
@@ -805,7 +830,8 @@ fn served(a: &Asked) -> Ends {
     crate::intro(&format!("vm {}", a.form), None);
     let me = crate::invoking()?;
     // A file that breaks a rule is refused with nothing written.
-    let g = guest::guest_at(&a.file, &me.home).map_err(crate::setup_error)?;
+    let mut g = guest::guest_at(&a.file, &me.home).map_err(crate::setup_error)?;
+    g.run.keep.extend(a.keep.iter().cloned());
     let layout = Layout::for_user(&me);
     if let Some(why) = user::refused(&layout.tmp, Some(&me)) {
         return Err(crate::setup_error(why));
@@ -824,11 +850,13 @@ fn served(a: &Asked) -> Ends {
             log::info(format!("{} boots a kernel as it is: There is nothing to provision", g.name));
             Ok(0)
         }
-        ("run", true) if a.push.is_empty() && a.montauk.is_none() => kernel_run(a, &g, &places, &me),
+        ("run", true) if a.push.is_empty() && a.keep.is_empty() && a.reach.is_none() && a.montauk.is_none() => kernel_run(a, &g, &places, &me),
         (form, true) => {
             let asked = match form {
-                "run" if a.push.is_empty() => "--montauk",
-                "run" => "--push",
+                "run" if !a.push.is_empty() => "--push",
+                "run" if !a.keep.is_empty() => "--keep",
+                "run" if a.reach.is_some() => "--reach",
+                "run" => "--montauk",
                 form => form,
             };
             Err(crate::setup_error(format!("{asked} goes with a guest that boots an image: Nothing reaches into {}, which boots a kernel", g.name)))
@@ -854,7 +882,7 @@ fn guest_lacks(g: &Guest, places: &Places, me: &User) -> Vec<String> {
     if g.kernel.is_some() {
         return kernel::lacks(g, places, me);
     }
-    let mut lacks = [boot::lacks(g, places, me), boot::absent(g, &[]), boot::given_lacks(g, me)].concat();
+    let mut lacks = [boot::lacks(g, places, me), boot::absent(&g.run.push), boot::given_lacks(g, me)].concat();
     lacks.extend(boot::provision(g, places).lack(g));
     lacks
 }
@@ -922,7 +950,7 @@ fn build(g: &Guest, places: &Places, me: &User) -> Ends {
         said(&boot::Built { digest, kernel, fresh: true });
         return Ok(0);
     }
-    boot::able(g, places, me, None).map_err(|e| fault(&e))?;
+    boot::able(g, places, me, Vec::new()).map_err(|e| fault(&e))?;
     let _lock = crate::take_box(me)?;
     let built = boot::build(g, places, me).map_err(|e| fault(&e))?;
     log::blank();
@@ -931,9 +959,10 @@ fn build(g: &Guest, places: &Places, me: &User) -> Ends {
 }
 
 fn shell(a: &Asked, g: &Guest, places: &Places, me: &User) -> Ends {
-    boot::bootable(g, places, me, &a.push).map_err(|e| fault(&e))?;
+    boot::bootable(g, places, me, g.run.push.iter().chain(&a.push)).map_err(|e| fault(&e))?;
+    let sent = Sent::take(g, me, &a.push, &crate::sent(me)).map_err(|e| fault(&e))?;
     let _lock = crate::take_box(me)?;
-    boot::shell(g, places, me, &a.push).map_err(|e| fault(&e))?;
+    boot::shell(g, places, me, &sent, a.reach).map_err(|e| fault(&e))?;
     Ok(0)
 }
 
@@ -975,13 +1004,14 @@ fn kernel_run(a: &Asked, g: &Guest, places: &Places, me: &User) -> Ends {
 /// that booted nothing.
 fn command(a: &Asked, g: &Guest, places: &Places, me: &User) -> Ends {
     // What can be refused is refused before the wait on the box.
-    boot::bootable(g, places, me, &a.push).map_err(|e| fault(&e))?;
+    boot::bootable(g, places, me, g.run.push.iter().chain(&a.push)).map_err(crate::setup_error)?;
     if let Some(lack) = a.montauk.as_ref().and_then(|_| recording::lack()) {
-        return Err(fault(&Fault::Setup(lack)));
+        return Err(crate::setup_error(lack));
     }
+    let sent = Sent::take(g, me, &a.push, &crate::sent(me)).map_err(crate::setup_error)?;
     let _lock = crate::take_box(me)?;
-    let ask = Ask { command: &a.command, beside: a.form == "drive", push: &a.push, out: a.out.as_deref(), montauk: a.montauk.as_deref(), armed: &a.armed };
-    let ran = boot::run(g, places, me, &ask).map_err(|e| fault(&e))?;
+    let ask = Ask { command: &a.command, beside: a.form == "drive", push: &sent, reach: a.reach, out: a.out.as_deref(), montauk: a.montauk.as_deref(), armed: &a.armed };
+    let ran = boot::run(g, places, me, &ask).map_err(crate::setup_error)?;
     match ran.timed_out {
         true => log::error(format!("COMMAND: {}, past its bound of {} s", ran.ended, g.run.bound)),
         false => log::info(format!("COMMAND: {}", ran.ended)),

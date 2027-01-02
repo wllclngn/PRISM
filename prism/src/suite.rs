@@ -9,26 +9,27 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use prism_capture::left::LeftBehind;
 use prism_core::boxlock::{self, BoxLock};
+use prism_core::child::Laid;
 use prism_core::guard::{self, Stage};
 use prism_core::line::{self, Asks, Own};
 use prism_core::log::{self, Level};
 use prism_core::paths;
 use prism_core::table;
+use prism_core::tree::{self, Frozen};
 use prism_core::user::{self, User};
 use prism_records::{Layout, file_safe};
 use prism_sched::SchedExt;
-use prism_suite::file::{self, Hold, Kept, Need};
+use prism_suite::file::{self, Hold, Kept, Need, Project, Scratch, Step};
 use prism_suite::graph::{self, Picked, Suite};
-use prism_suite::needs;
+use prism_suite::{needs, scratch};
 use prism_suite::report::{self, Outcome, Run};
-use prism_suite::run::{self, End, Stand, Verdict};
+use prism_suite::run::{self, End, Given, Stand, Verdict};
 
-use crate::Ends;
+use crate::{Ends, Stop};
 use crate::beside::{self, Beside, Edge};
 use crate::json::Json;
-use crate::left::{self, Stood};
+use crate::left::{self, Left, Stood};
 use crate::trace::Tracer;
 use crate::words::{self, Flag, Forms};
 
@@ -55,16 +56,23 @@ forms:
   trace                       run, with montauk recording the files each step opens, renames and
                               removes, then what that shows that no file says: A step that reads
                               what another writes with no order between them, one that reads
-                              another project's files and names nothing of that project, and
-                              steps that write one file in no order. It changes no file, and
-                              what a project leans on stays the project's to write
+                              another project's files and names nothing of that project, steps
+                              that write one file in no order, and a step that leaves files
+                              outside its project's tree its file does not declare. It changes no
+                              file, and what one lacks stays the project's to write
 
 options:";
 
 const USAGE_TAIL: &str = "
 the file:
   project = \"NAME\"            what its steps are reported under
+  freeze = [\"FOLDER\"]         folders every step finds as they stood when the run was sent, as
+                              prism arm --freeze has it: [\".\"] for the project's own
   env = { NAME = \"value\" }    what every step starts with
+  writes = { \"PATH\" = \"STEP\" }
+                              what the project writes under /tmp, /var/tmp or ~/.cache, each with
+                              the step that makes it again, or false where none does. A PATH that
+                              ends with * is every one that opens so
   [[step]]                    one step, and a suite holds one or more
     name = \"NAME\"             once in the file
     run = [\"PROGRAM\", ...]    the command, a list of words and never a shell line
@@ -81,7 +89,10 @@ the file:
     box = \"hold\"              PRISM holds the box for it, and a prism it starts goes under that
                               hold; \"wait\" where its command takes the box itself, and what it
                               waits for the box is no part of its limit
-    scratch = true            a fresh TMPDIR, which goes with the step
+    scratch = true            a fresh TMPDIR, which goes with the step; \"all\" where all it writes
+                              does: It has a fresh HOME and TMPDIR, reads its caller's home and
+                              writes nothing there, has nothing of its caller's session, and what
+                              it writes in the project's folder is gone with it
     env = { NAME = \"value\" }  what this step starts with beside the file's own
     bench = \"WHY\"             it loads the box, so it runs only where it is named, once the user
                               has approved its command and its time
@@ -255,7 +266,9 @@ fn check(suite: &Suite, me: &User) -> i32 {
                 file::timed(bound)
             ));
         }
-        let lacks = needs::unmet(suite.project(at), step, me, &|guest| crate::vm::lacks(guest, me));
+        let unseen = |folder: &PathBuf| tree::seen(folder, me).err().map(|why| format!("freeze: {why}"));
+        let mut lacks: Vec<String> = suite.project(at).freeze.iter().filter_map(unseen).collect();
+        lacks.extend(needs::unmet(suite.project(at), step, me, &|guest| crate::vm::lacks(guest, me)));
         lacking += usize::from(!lacks.is_empty());
         for lack in lacks {
             log::error(format!("LACK: {}: {lack}", suite.name(at)));
@@ -305,15 +318,44 @@ fn list(suite: &Suite, picked: &Picked) -> i32 {
     section("AFTER", picked.steps.iter().filter(|at| !leans(**at).is_empty()).map(|&at| format!("{}: {}", suite.name(at), leans(at).join(", "))).collect());
     let kept = |at: usize| suite.step(at).kept.as_ref().map(|kept: &Kept| format!("{}: {}, {}", suite.name(at), kept.word(), kept.why()));
     section("RUNS ONLY WHERE NAMED", picked.steps.iter().filter_map(|&at| kept(at)).collect());
+    let mut writes = Vec::new();
+    for project in picked.steps.iter().map(|&at| suite.project(at)) {
+        for written in &project.writes {
+            let again = written.by.as_ref().map_or("which no step makes again".into(), |step| format!("made again by {step}"));
+            let line = format!("{}: {}, {again}", project.name, written.path.display());
+            if !writes.contains(&line) {
+                writes.push(line);
+            }
+        }
+    }
+    section("WRITES", writes);
     crate::print_out(&out.join("\n"));
     0
 }
 
+/// What a step finds laid over the box's files, asked as it starts.
+pub type View = Box<dyn Fn(&Step) -> Result<Vec<Laid>, String> + Send + Sync>;
+
+/// What the steps of each project find laid, by the project's name.
+pub type Views = Vec<(String, View)>;
+
+/// A run of steps as a command asks for it.
+pub struct Asked {
+    pub suite: Suite,
+    pub picked: Picked,
+    pub views: Views,
+    /// The report over what ran, and the name it is kept under.
+    pub text: Box<dyn Fn(&Run) -> String + Send + Sync>,
+    pub kept: &'static str,
+    /// The project whose steps may fail with nothing wrong: None for a run
+    /// that looks for no failure.
+    pub wanted: Option<&'static str>,
+}
+
 /// A run's outcomes as they come, which the exit guard reports over where
 /// the run is stopped.
-struct Course {
-    suite: Suite,
-    picked: Picked,
+pub struct Course {
+    pub asked: Asked,
     outcomes: Mutex<Vec<Outcome>>,
     began: Instant,
     /// How long it has waited for the box, and since when it does now.
@@ -325,12 +367,22 @@ struct Course {
     /// left behind is read against.
     stood: Mutex<Option<Stood>>,
     /// Where the report goes, and whose it is.
-    to: PathBuf,
+    pub to: PathBuf,
     me: User,
 }
 
+/// A run that came to its end: What else took the CPUs beside its steps and
+/// what they left behind, which its report holds, and what watched them where
+/// the run was asked to.
+pub struct Over {
+    pub course: Arc<Course>,
+    pub beside: Option<Beside>,
+    pub left: Option<Left>,
+    tracer: Option<Tracer>,
+}
+
 impl Course {
-    fn outcomes(&self) -> MutexGuard<'_, Vec<Outcome>> {
+    pub fn outcomes(&self) -> MutexGuard<'_, Vec<Outcome>> {
         self.outcomes.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -359,26 +411,25 @@ impl Course {
     /// Write the report over what ran, and print it: What else took the
     /// CPUs beside the steps and what the steps left behind, which it
     /// holds, are the answer.
-    fn report(&self) -> (Option<Beside>, Option<Vec<LeftBehind>>) {
+    fn report(&self) -> (Option<Beside>, Option<Left>) {
         let outcomes = self.outcomes();
         let beside = self.edge().as_ref().and_then(|edge| edge.until_now("suite"));
-        let said = beside.as_ref().map(Beside::said);
         let left = self.stood().as_ref().and_then(|stood| stood.until_now(&paths::box_lock(&self.me.home)));
-        let left_said = left.as_deref().map(left::said);
+        let mut facts: Vec<(&str, String)> = beside.iter().map(|beside| ("OTHER WORK", beside.said())).collect();
+        facts.extend(left.iter().flat_map(Left::facts).map(|(name, said, _)| (name, said)));
         let waited = {
             let waits = self.waits();
             waits.0 + waits.1.map_or(Duration::ZERO, |since| since.elapsed())
         };
-        let text = report::run_text(&Run {
+        let text = (self.asked.text)(&Run {
             version: crate::VERSION,
             made: &log::dated(),
-            suite: &self.suite,
-            picked: &self.picked,
+            suite: &self.asked.suite,
+            picked: &self.asked.picked,
             outcomes: &outcomes,
             took: self.began.elapsed().saturating_sub(waited),
             waited,
-            beside: said.as_deref(),
-            left: left_said.as_deref(),
+            facts: &facts,
         });
         log::report(&text);
         let written = user::new_file(&self.to, Some(&self.me)).and_then(|mut file| file.write_all(text.as_bytes()));
@@ -420,12 +471,13 @@ fn own_folder(layout: &Layout, me: &User) -> io::Result<PathBuf> {
 /// after a step of it: None where none of its steps asks for the box, or
 /// where the process that started the run holds it.
 fn placed(course: &Course, path: &Path, me: &User) -> io::Result<Option<Own>> {
-    let runs = |at: &&usize| course.suite.step(**at).kept.is_none() || course.picked.released.contains(at);
-    let steps: Vec<&usize> = course.picked.steps.iter().filter(runs).collect();
-    if !steps.iter().any(|at| course.suite.step(**at).hold == Hold::Hold) || boxlock::under(path).is_some() {
+    let Asked { suite, picked, .. } = &course.asked;
+    let runs = |at: &&usize| suite.step(**at).kept.is_none() || picked.released.contains(at);
+    let steps: Vec<&usize> = picked.steps.iter().filter(runs).collect();
+    if !steps.iter().any(|at| suite.step(**at).hold == Hold::Hold) || boxlock::under(path).is_some() {
         return Ok(None);
     }
-    Own::join(path, Some(me), &line::asked(), steps.into_iter().map(|at| course.suite.name(*at)).collect()).map(Some)
+    Own::join(path, Some(me), &line::asked(), steps.into_iter().map(|at| suite.name(*at)).collect()).map(Some)
 }
 
 /// The box as a step asks for it: The hold it runs under, or why it cannot
@@ -473,24 +525,62 @@ fn boxed(hold: Hold, project: &str, over: bool, place: Option<&Own>, kept: &mut 
     }
 }
 
-/// The run: Every step picked in its turn, each judged as it ends.
+/// A suite's run, and what comes of it: Each project that freezes folders
+/// runs on them as they stand now.
 fn steps(o: &Opts, suite: Suite, picked: Picked, me: &User, layout: &Layout) -> Ends {
+    let runs = |project: &&Project| picked.steps.iter().any(|&at| suite.project(at).name == project.name);
+    let freezes: Vec<&Project> = suite.projects.iter().filter(runs).filter(|project| !project.freeze.is_empty()).collect();
+    let folders: Vec<PathBuf> = freezes.iter().flat_map(|project| project.freeze.iter().cloned()).collect();
+    let mut taken = crate::frozen(&folders, me).map_err(|e| crate::setup_error(format!("freeze: {e}")))?.into_iter();
+    let view = |project: &&Project| {
+        let (own, me): (Vec<Frozen>, User) = (taken.by_ref().take(project.freeze.len()).collect(), me.clone());
+        (project.name.clone(), Box::new(move |_: &Step| crate::laid(&own, &me).map_err(|e| format!("freeze: {e}"))) as View)
+    };
+    let views = freezes.iter().map(view).collect();
+    let asked = Asked { suite, picked, views, text: Box::new(report::run_text), kept: "prism-suite", wanted: None };
+    let Over { course, beside, left, tracer } = over(asked, o.form == "trace", me, layout)?;
+    let (outcomes, suite) = (course.outcomes(), &course.asked.suite);
+    let told = match tracer.as_ref().map(|tracer| tracer.told(suite)).transpose() {
+        Ok(told) => told,
+        Err(e) => {
+            log::error(format!("what the steps did with files could not be read: {e}"));
+            Some((Json::Null, false))
+        }
+    };
+    let said = told.as_ref().is_none_or(|(_, said)| *said);
+    if o.json {
+        crate::print_json(document(&course, &outcomes, beside.as_ref(), left.as_ref(), told.map(|(doc, _)| doc)));
+    }
+    Ok(match (report::held(&outcomes), outcomes.iter().any(|o| o.verdict.failed())) {
+        (true, _) => i32::from(!said),
+        (false, true) => 1,
+        (false, false) => {
+            log::error("no step ran: Each was skipped or held");
+            2
+        }
+    })
+}
+
+/// Every step picked run in its turn, each judged as it ends, and the report
+/// over them: With montauk watching what each does with files where the run is
+/// `traced`.
+pub fn over(asked: Asked, traced: bool, me: &User, layout: &Layout) -> Result<Over, Stop> {
     let folder = own_folder(layout, me).map(Folder).map_err(|e| crate::setup_error(format!("no folder for what the steps print: {e}")))?;
     let folder = &folder.0;
     log::debug(format!("the steps print under {}", folder.display()));
-    let tracer = (o.form == "trace").then(|| Tracer::new(folder, me)).transpose().map_err(crate::setup_error)?;
+    let tracer = traced.then(|| Tracer::new(folder, me)).transpose().map_err(crate::setup_error)?;
     let stamp = folder.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
     let course = Arc::new(Course {
-        suite,
-        picked,
+        to: layout.cache.join(format!("{}-{stamp}.log", asked.kept)),
+        asked,
         outcomes: Mutex::new(Vec::new()),
         began: Instant::now(),
         waits: Mutex::new((Duration::ZERO, None)),
         edge: Mutex::new(None),
         stood: Mutex::new(None),
-        to: layout.cache.join(format!("prism-suite-{stamp}.log")),
         me: me.clone(),
     });
+    let Asked { suite, picked, wanted, .. } = &course.asked;
     // A run that is stopped still says what ran, and leaves no folder
     // that holds nothing.
     let (stopped, left) = (Arc::clone(&course), folder.clone());
@@ -511,32 +601,33 @@ fn steps(o: &Opts, suite: Suite, picked: Picked, me: &User, layout: &Layout) -> 
     };
     // A run that goes after others starts no step ahead of them, one that
     // needs no box included.
-    if let Some(place) = place.as_ref().filter(|_| !o.line.after.is_empty()) {
+    if let Some(place) = place.as_ref().filter(|_| !line::asked().after.is_empty()) {
         place.again();
         match course.waiting(|| BoxLock::take_from(place, &path, Some(me))) {
             Ok(boxlock::Hold::Never(name)) => {
                 drop(guard::take(owed));
                 return Err(crate::never(&name));
             }
-            Ok(taken) => kept = course.picked.steps.first().map(|at| (course.suite.project(*at).name.clone(), taken.own())),
+            Ok(taken) => kept = picked.steps.first().map(|at| (suite.project(*at).name.clone(), taken.own())),
             Err(e) => {
                 drop(guard::take(owed));
                 return Err(crate::setup_error(format!("the box lock {}: {e}", path.display())));
             }
         }
     }
-    for (nth, &at) in course.picked.steps.iter().enumerate() {
-        let name = course.suite.name(at);
+    for (nth, &at) in picked.steps.iter().enumerate() {
+        let name = suite.name(at);
         let out = unrun(&course, at, me).unwrap_or_else(|| {
-            let step = course.suite.step(at);
+            let step = suite.step(at);
             log::section(&name, "run");
-            if let Err(why) = course.waiting(|| boxed(step.hold, &course.suite.project(at).name, course.suite.keeps_over(&course.picked, nth), place.as_ref(), &mut kept, me)) {
+            if let Err(why) = course.waiting(|| boxed(step.hold, &suite.project(at).name, suite.keeps_over(picked, nth), place.as_ref(), &mut kept, me)) {
                 return Outcome::unrun(at, Verdict::Error, why);
             }
             // Read with the lock let go: A thread that asks montauk while
             // PRISM exits halts, and the report the exit owes takes it.
             if course.stood().is_none() {
-                let stood = Stood::now();
+                let writes = picked.steps.iter().flat_map(|at| suite.project(*at).writes.clone()).collect();
+                let stood = Stood::now(writes, me);
                 *course.stood() = Some(stood);
             }
             course.edge().get_or_insert_with(Edge::now);
@@ -552,7 +643,7 @@ fn steps(o: &Opts, suite: Suite, picked: Picked, me: &User, layout: &Layout) -> 
             }
             out
         });
-        say(&name, &out);
+        say(&name, &out, *wanted == Some(suite.project(at).name.as_str()));
         if let Some(place) = &place {
             place.ended(&name, out.verdict.passed());
         }
@@ -566,34 +657,16 @@ fn steps(o: &Opts, suite: Suite, picked: Picked, me: &User, layout: &Layout) -> 
         None => guard::halt(),
     }
     let (beside, left) = course.report();
-    let outcomes = course.outcomes();
-    let told = match tracer.as_ref().map(|tracer| tracer.told(&course.suite)).transpose() {
-        Ok(told) => told,
-        Err(e) => {
-            log::error(format!("what the steps did with files could not be read: {e}"));
-            Some((Json::Null, false))
-        }
-    };
-    let said = told.as_ref().is_none_or(|(_, said)| *said);
-    if o.json {
-        crate::print_json(document(&course, &outcomes, beside.as_ref(), left.as_deref(), told.map(|(doc, _)| doc)));
-    }
-    Ok(match (report::held(&outcomes), outcomes.iter().any(|o| o.verdict.failed())) {
-        (true, _) => i32::from(!said),
-        (false, true) => 1,
-        (false, false) => {
-            log::error("no step ran: Each was skipped or held");
-            2
-        }
-    })
+    Ok(Over { course, beside, left, tracer })
 }
 
 /// Why the step at `at` does not run, where it does not: Its file keeps it
 /// until it is named, a step it is after did not pass, or the box lacks
 /// something it needs.
 fn unrun(course: &Course, at: usize, me: &User) -> Option<Outcome> {
-    let (suite, step) = (&course.suite, course.suite.step(at));
-    if let Some(kept) = step.kept.as_ref().filter(|_| !course.picked.released.contains(&at)) {
+    let Asked { suite, picked, .. } = &course.asked;
+    let step = suite.step(at);
+    if let Some(kept) = step.kept.as_ref().filter(|_| !picked.released.contains(&at)) {
         let why = match kept {
             Kept::Bench(why) => format!("a bench, {why}"),
             Kept::Held(why) => why.clone(),
@@ -611,24 +684,32 @@ fn unrun(course: &Course, at: usize, me: &User) -> Option<Outcome> {
 /// `folder` and what it does with files kept by `tracer` where one watches,
 /// and judge its end.
 fn ran(course: &Course, at: usize, me: &User, layout: &Layout, folder: &Path, stand: Option<Stand>, tracer: Option<&Tracer>) -> Outcome {
-    let (project, step) = (course.suite.project(at), course.suite.step(at));
-    let printed = folder.join(format!("{}.log", file_safe(&course.suite.name(at).replace(':', "-"))));
+    let Asked { suite, views, .. } = &course.asked;
+    let (project, step) = (suite.project(at), suite.step(at));
+    let printed = folder.join(format!("{}.log", file_safe(&suite.name(at).replace([':', ' '], "-"))));
     log::info(format!("limit {}, printed to {}", file::timed(step.limit), printed.display()));
-    let scratch = match step.scratch.then(|| crate::scratch_dir(me, layout)) {
-        Some(Ok(made)) => Some(made),
-        Some(Err(e)) => return Outcome::unrun(at, Verdict::Error, e),
-        None => None,
+    let (folder, cleanup) = match (step.scratch != Scratch::None).then(|| crate::scratch_dir(me, layout)).transpose() {
+        Ok(made) => made.unzip(),
+        Err(e) => return Outcome::unrun(at, Verdict::Error, e),
     };
-    let run = |through: Option<&Path>| run::run_step(project, step, me, &printed, scratch.as_ref().map(|(dir, _)| dir.as_path()), stand, through);
-    let ran = match tracer {
-        Some(tracer) => tracer.over(at, &project.root, run),
-        None => run(None),
-    };
-    course.waits().0 += ran.waited;
-    // The step and what it left are gone, and its directory goes now.
-    if let Some((_, cleanup)) = scratch {
+    let found = views.iter().find(|(whose, _)| *whose == project.name).map_or_else(|| Ok(Vec::new()), |(_, laid)| laid(step));
+    let ended = found.and_then(|laid| scratch::own(step.scratch, folder.as_deref(), &project.root, laid, me)).map(|own| {
+        let given = Given { own: &own.env, laid: &own.laid, stand, through: None };
+        let run = |through: Option<&Path>| run::run_step(project, step, me, &printed, &Given { through, ..given });
+        match tracer {
+            Some(tracer) => tracer.over(at, &project.root, &own.goes, run),
+            None => run(None),
+        }
+    });
+    // The step and what it left are gone, and its folder goes now.
+    if let Some(cleanup) = cleanup {
         guard::undo_now(cleanup);
     }
+    let ran = match ended {
+        Ok(ran) => ran,
+        Err(e) => return Outcome::unrun(at, Verdict::Error, e),
+    };
+    course.waits().0 += ran.waited;
     let (verdict, note) = run::verdict(step, &ran);
     let ended = match ran.end {
         End::Exited(ended) | End::TimedOut(ended) => Some(ended),
@@ -638,8 +719,8 @@ fn ran(course: &Course, at: usize, me: &User, layout: &Layout, folder: &Path, st
 }
 
 /// A step's one line, by its verdict, with its last lines ahead of it where
-/// it failed.
-fn say(name: &str, out: &Outcome) {
+/// it failed: No error where its failure is `wanted`.
+fn say(name: &str, out: &Outcome, wanted: bool) {
     if out.verdict.failed()
         && let Some(log) = &out.log
     {
@@ -652,30 +733,33 @@ fn say(name: &str, out: &Outcome) {
     let note = if out.note.is_empty() { String::new() } else { format!(", {}", out.note) };
     let level = match out.verdict {
         Verdict::Pass | Verdict::Held => Level::Info,
+        Verdict::Fail | Verdict::Error if wanted => Level::Info,
         Verdict::Warn | Verdict::Skip => Level::Warn,
         Verdict::Fail | Verdict::Error => Level::Error,
     };
     log::emit(level, format!("{}: {name}{took}{note}", out.verdict));
 }
 
-fn document(course: &Course, outcomes: &[Outcome], beside: Option<&Beside>, left: Option<&[LeftBehind]>, told: Option<Json>) -> Json {
-    let suite = &course.suite;
-    let step = |o: &Outcome| {
-        Json::obj([
-            ("project", Json::str(&suite.project(o.step).name)),
-            ("step", Json::str(&suite.step(o.step).name)),
-            ("verdict", Json::str(o.verdict.to_string())),
-            ("note", Json::str(&o.note)),
-            ("seconds", o.took.map_or(Json::Null, |took| Json::Num(took.as_secs_f64()))),
-            ("exit", o.ended.as_ref().map_or(Json::Null, crate::ended_json)),
-            ("cause", Json::opt_str(o.cause.map(|cause| suite.name(cause)))),
-            ("log", Json::opt_str(o.log.as_ref().map(|log| log.to_string_lossy()))),
-        ])
-    };
-    let passed = |at: usize| suite.after(at).iter().filter(|lean| course.picked.passed.contains(lean)).map(|lean| suite.name(*lean));
+/// A step as a document holds it.
+pub fn step_json(suite: &Suite, o: &Outcome) -> Json {
+    Json::obj([
+        ("project", Json::str(&suite.project(o.step).name)),
+        ("step", Json::str(&suite.step(o.step).name)),
+        ("verdict", Json::str(o.verdict.to_string())),
+        ("note", Json::str(&o.note)),
+        ("seconds", o.took.map_or(Json::Null, |took| Json::Num(took.as_secs_f64()))),
+        ("exit", o.ended.as_ref().map_or(Json::Null, crate::ended_json)),
+        ("cause", Json::opt_str(o.cause.map(|cause| suite.name(cause)))),
+        ("log", Json::opt_str(o.log.as_ref().map(|log| log.to_string_lossy()))),
+    ])
+}
+
+fn document(course: &Course, outcomes: &[Outcome], beside: Option<&Beside>, left: Option<&Left>, told: Option<Json>) -> Json {
+    let Asked { suite, picked, .. } = &course.asked;
+    let passed = |at: usize| suite.after(at).iter().filter(|lean| picked.passed.contains(lean)).map(|lean| suite.name(*lean));
     let untested = outcomes.iter().filter(|o| o.verdict.ran()).flat_map(|o| suite.outside(o.step).iter().cloned().chain(passed(o.step)));
     let mut doc = vec![
-        ("steps", Json::Arr(outcomes.iter().map(step).collect())),
+        ("steps", Json::Arr(outcomes.iter().map(|o| step_json(suite, o)).collect())),
         ("untested", Json::Arr(untested.map(Json::str).collect())),
         ("report", Json::str(course.to.to_string_lossy())),
         ("held", Json::Bool(report::held(outcomes))),

@@ -5,7 +5,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use super::{QEMU_IMG, STAT, fixture, stand_in};
+use super::{MKFS, QEMU_IMG, STAT, fixture, program, stand_in};
 
 /// What stands in for QEMU: It keeps its words, reads cloud-init's seed
 /// where it is given one, says the guest is up on the descriptor it was
@@ -67,6 +67,9 @@ def said(name, default=""):
         return default
 with open(os.path.join(state, "ssh.log"), "a") as f:
     f.write(command.replace("\n", "\\n") + "\n")
+if "-R" in sys.argv:
+    with open(os.path.join(state, "reach.log"), "a") as f:
+        f.write(sys.argv[sys.argv.index("-R") + 1] + " " + command.split(" ", 1)[0] + "\n")
 inside = os.path.join(state, "guest")
 if said("fail-step") and said("fail-step") in command:
     print("the step's own complaint", file=sys.stderr)
@@ -90,7 +93,7 @@ elif command.startswith("sudo tar -C "):
     words = command.split()
     code = subprocess.call(["tar", "-C", inside + words[3], "-cf", "-", words[6]])
     sys.exit(int(said("pack-exit", str(code))))
-elif command.startswith("sudo env XDG_RUNTIME_DIR="):
+elif command.startswith("sudo env ") and "exec /var/tmp/prism-montauk/montauk " in command:
     # montauk's own session: It attaches, runs until it is told to stop and
     # writes its capture then, or ends as the case has it.
     plays = said("montauk", "attaches")
@@ -160,11 +163,122 @@ pub const IMAGE: &[u8] = b"the published image, as the stand-in mirror sends it\
 /// PRISM's two places and the guest's file.
 pub fn staged(name: &str, guest: &str) -> PathBuf {
     let dir = fixture(&format!("vm-{name}"));
-    for (tool, body) in [("qemu-system-x86_64", QEMU), ("ssh", SSH), ("qemu-img", QEMU_IMG), ("curl", CURL), ("stat", STAT)] {
+    for (tool, body) in [("qemu-system-x86_64", QEMU), ("ssh", SSH), ("qemu-img", QEMU_IMG), ("mkfs.ext4", MKFS), ("curl", CURL), ("stat", STAT)] {
         stand_in(&dir, tool, body);
     }
     fs::create_dir_all(dir.join("state/guest")).unwrap();
     fs::write(dir.join("state/image"), IMAGE).unwrap();
     fs::write(dir.join("guest.toml"), guest).unwrap();
+    dir
+}
+
+/// What a run's boot of a rooted guest starts: A root of the guest's own,
+/// made afresh, which QEMU's process holds in a mount namespace nothing else
+/// sees, and a network of its own that reaches nothing. Of the box it has
+/// /usr to read, /proc and /dev/null, so whatever a command removes there is
+/// the case's. The disk PRISM keeps things on is a folder that stands for as
+/// long as the disk's file does.
+const ROOT: &str = r#"#!/bin/sh -e
+S=$1; R=$1/root; shift
+rm -rf "$R"
+for dir in usr proc dev etc root tmp opt own disk var/tmp var/lib; do mkdir -p "$R/$dir"; done
+for link in bin:usr/bin sbin:usr/bin lib:usr/lib lib64:usr/lib; do ln -s "${link#*:}" "$R/${link%:*}"; done
+printf 'root:x:0:0::/root:/bin/sh\narch:x:0:0::/home/arch:/bin/sh\n' > "$R/etc/passwd"
+printf 'root:x:0:\narch:x:0:\n' > "$R/etc/group"
+printf '#!/bin/sh\nexec "$@"\n' > "$R/own/sudo"
+cat > "$R/own/mount" <<'MOUNT'
+#!/bin/sh
+case "$*" in *LABEL=*)
+  [ ! -e /own/refuses ] || { echo "mount: wrong fs type, bad option, bad superblock" >&2; exit 32; }
+  for at; do :; done
+  exec /usr/bin/mount --bind /disk "$at" ;;
+esac
+exec /usr/bin/mount "$@"
+MOUNT
+chmod 755 "$R/own/sudo" "$R/own/mount"
+[ ! -e "$S/disk-refuses" ] || : > "$R/own/refuses"
+: > "$R/dev/null"
+mount --rbind /usr "$R/usr"
+mount -o remount,bind,ro "$R/usr"
+mount --rbind /proc "$R/proc"
+mount --bind /dev/null "$R/dev/null"
+ip link set lo up
+rm -f "$S/disk"
+for word; do
+  case "$word" in file=*.ext4,*)
+    file=${word#file=}; file=${file%%,*}; held=$S/disks/$(/usr/bin/stat -c %i "$file")
+    mkdir -p "$held"; mount --bind "$held" "$R/disk"; printf '%s' "$file" > "$S/disk" ;;
+  esac
+done
+exec "$S/qemu" "$@"
+"#;
+
+const ROOTED_QEMU: &str = r#"#!/bin/sh
+case "$*" in */run.qcow2,*) : > '@STATE@/rooted'; exec unshare -Urmn '@STATE@/boot' '@STATE@' "$@" ;; esac
+rm -f '@STATE@/rooted'
+exec '@STATE@/qemu' "$@"
+"#;
+
+/// ssh -R to a rooted guest, as ssh has it: The port is opened in the
+/// guest's network ahead of the command, which does not start where it is
+/// taken there, and each connection to it is the box's port's to answer.
+const ROOTED_REACH: &str = r#"#!/usr/bin/python3 -I
+import socket, subprocess, sys, threading
+inside, reach, command = sys.argv[1:3], sys.argv[3].split(":"), sys.argv[4:]
+OPENS = """import socket, sys
+port = socket.socket()
+port.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+port.bind((sys.argv[1], int(sys.argv[2])))
+port.listen()
+socket.send_fds(socket.socket(fileno=int(sys.argv[3])), [b"x"], [port.fileno()])"""
+ours, theirs = socket.socketpair()
+enters = ["nsenter", "-U", "-n", "--preserve-credentials", *inside]
+opened = subprocess.run([*enters, "python3", "-I", "-c", OPENS, *reach[:2], str(theirs.fileno())], pass_fds=[theirs.fileno()], capture_output=True)
+if opened.returncode:
+    sys.exit("Error: remote port forwarding failed for listen port " + reach[1])
+guests = socket.socket(fileno=socket.recv_fds(ours, 1, 1)[1][0])
+def passed(one, other):
+    while data := one.recv(65536):
+        other.sendall(data)
+    other.shutdown(socket.SHUT_WR)
+def answers():
+    while True:
+        there = guests.accept()[0]
+        try:
+            here = socket.create_connection((reach[2], int(reach[3])))
+        except OSError:
+            there.close()
+            continue
+        for pair in ((there, here), (here, there)):
+            threading.Thread(target=passed, args=pair, daemon=True).start()
+threading.Thread(target=answers, daemon=True).start()
+sys.exit(subprocess.call(command))
+"#;
+
+/// ssh to a rooted guest: What a machine alone answers is as the other
+/// stand-in has it, and every other command runs in the guest's root. The
+/// guest writes to its disk until it is down.
+const ROOTED_SSH: &str = r#"#!/bin/sh
+S='@STATE@' reach=
+for last; do [ "$before" != -R ] || reach=$last; before=$last; done
+[ -e "$S/rooted" ] || exec "$S/ssh" "$@"
+[ ! -e "$S/disk" ] || touch "$(cat "$S/disk")"
+case "$last" in "python3 -c 'import socket"*|"sudo systemctl poweroff"|"uname -r"|"pacman -Q"|"sudo journalctl "*) exec "$S/ssh" "$@" ;; esac
+printf '%s\n' "$(printf '%s' "$last" | tr '\n' ' ')" >> "$S/ssh.log"
+pid=$(cat "$S/qemu.pid")
+set -- nsenter -U -m -n --preserve-credentials -t "$pid" chroot "$S/root" /usr/bin/env -i PATH=/own:/usr/bin HOME=/root /bin/sh -c "$last"
+[ -z "$reach" ] || set -- "$S/reach" -t "$pid" "$reach" "$@"
+exec "$@"
+"#;
+
+/// The same for a guest that runs what it is told.
+pub fn rooted(name: &str, guest: &str) -> PathBuf {
+    let dir = staged(name, guest);
+    let state = dir.join("state");
+    for (file, body) in [("qemu", QEMU), ("ssh", SSH), ("boot", ROOT), ("reach", ROOTED_REACH)] {
+        program(&state.join(file), &body.replace("@STATE@", state.to_str().unwrap()));
+    }
+    stand_in(&dir, "qemu-system-x86_64", ROOTED_QEMU);
+    stand_in(&dir, "ssh", ROOTED_SSH);
     dir
 }

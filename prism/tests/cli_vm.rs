@@ -63,7 +63,7 @@ fn vm_refuses_a_usage_error_with_its_own_usage_and_a_broken_ticket_on_stderr() {
 
 #[test]
 fn vm_refuses_a_guest_forms_usage_error_with_its_own_usage() {
-    let cases: [(&[&str], &str); 21] = [
+    let cases: [(&[&str], &str); 25] = [
         (&["vm", "run"], "run takes a guest file: prism vm run [OPTIONS] GUEST.toml CMD..."),
         (&["vm", "check"], "check takes a guest file: prism vm check [OPTIONS] GUEST.toml\n"),
         (&["vm", "run", "g.toml"], "run takes the command to run, after the guest file"),
@@ -71,6 +71,10 @@ fn vm_refuses_a_guest_forms_usage_error_with_its_own_usage() {
         (&["vm", "build", "g.toml", "make"], "build takes no command: make is one"),
         (&["vm", "check", "--json", "g.toml"], "--json goes with run and drive, not check"),
         (&["vm", "check", "--push", "x", "g.toml"], "--push goes with run, drive and shell, not check"),
+        (&["vm", "build", "--keep", "/x", "g.toml"], "--keep goes with run, drive and shell, not build"),
+        (&["vm", "run", "--keep", "x", "g.toml", "true"], "--keep \"x\": A folder of the guest, by its path from the root"),
+        (&["vm", "drive", "--reach", "8080", "g.toml", "true"], "--reach goes with run and shell, not drive"),
+        (&["vm", "run", "--reach", "80", "g.toml", "true"], "--reach 80: a port from 1024 to 65535"),
         (&["vm", "shell", "--out", "x", "g.toml"], "--out goes with run and drive, not shell"),
         (&["vm", "build", "--out=x", "g.toml"], "--out goes with run and drive, not build"),
         (&["vm", "check", "--later", "g.toml"], "--later goes with build, run, drive and shell, not check"),
@@ -242,11 +246,13 @@ fn vm_boots_a_kernels_guest_with_no_command_and_reaches_into_it_with_nothing() {
     assert!(err.starts_with("prism vm: run takes no command with a guest that boots a kernel: true is one\n\nusage: prism vm FORM"), "{err}");
 
     // The forms that reach into a guest refuse it, with a command or without.
-    let cases: [(&[&str], &str); 5] = [
+    let cases: [(&[&str], &str); 7] = [
         (&["vm", "drive", &file, "true"], "drive goes with a guest that boots an image"),
         (&["vm", "drive", &file], "drive goes with a guest that boots an image"),
         (&["vm", "shell", &file], "shell goes with a guest that boots an image"),
         (&["vm", "run", "--push", "/tmp", &file], "--push goes with a guest that boots an image"),
+        (&["vm", "run", "--keep", "/var/tmp/build", &file], "--keep goes with a guest that boots an image"),
+        (&["vm", "run", "--reach", "8080", &file], "--reach goes with a guest that boots an image"),
         (&["vm", "run", "--montauk", "--trace make", &file], "--montauk goes with a guest that boots an image"),
     ];
     for (args, says) in cases {
@@ -547,7 +553,7 @@ fn vm_plans_the_run_a_tickets_bench_would_make_and_builds_none_of_it() {
                 {\"kernel\":\"stock\",\"scheduler\":\"new\",\"primed\":0,\"draws\":1,\"timed\":3,\"least_s\":47,\"most_s\":127,\"bound_s\":1800}],\
                 \"least_s\":94,\"most_s\":254,\"bound_s\":3600,\"not_counted\":[";
     assert!(doc.contains(rows), "{doc}");
-    assert!(doc.contains("\"at\":[{\"cores\":4,\"not_run\":null,\"no_draw\":null,\"run\":{\"least_s\":11,\"most_s\":31},\"draw\":{\"least_s\":14,\"most_s\":34}}]"), "{doc}");
+    assert!(doc.contains("\"at\":[{\"cores\":4,\"not_run\":null,\"no_draw\":null,\"run\":{\"least_s\":11,\"most_s\":31,\"about_s\":null},\"draw\":{\"least_s\":14,\"most_s\":34,\"about_s\":null}}]"), "{doc}");
 
     // A pass runs on the CPUs the narrow phase leaves online, and one that
     // may outlast the cell's bound is said to: It would be stopped unread.

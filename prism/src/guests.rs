@@ -4,11 +4,11 @@
 //! reads nothing: Every reading is taken here as a pass of the box's is, by
 //! sublimation and the box's montauk.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use prism_bench::plan::{Ask, Plan, Span};
 use prism_bench::report::{Meta, head};
@@ -116,6 +116,10 @@ fn width(t: &Ticket) -> usize {
     if t.run.phases.iter().any(|phase| phase == "narrow") { smp.div_ceil(2) } else { smp }
 }
 
+/// The label every row of a guest's run carries its machine under, as `lay`
+/// says it.
+pub(crate) const TOPOLOGY: &str = "topology";
+
 /// The ticket's machine as it asks QEMU for it: Sockets, cores a socket and
 /// threads a core.
 fn lay(t: &Ticket) -> String {
@@ -201,6 +205,7 @@ impl Given {
             settle: 0.0,
             draws: self.trace,
             quiet: pc::QUIET.as_secs_f64(),
+            took: &BTreeMap::new(),
         })
     }
 
@@ -454,7 +459,7 @@ impl Given {
         let head = [("DATE".to_string(), log::date_zone(self.began)), ("KERNEL".to_string(), k.label.clone())];
         let kernel = machines.first().map_or("", |(_, first)| first.release.as_str());
         // The machine each guest's kernel showed: One line where they agree.
-        let mut info = vec![("ticket".to_string(), t.id.clone()), ("topology".to_string(), lay.clone())];
+        let mut info = vec![("ticket".to_string(), t.id.clone()), (TOPOLOGY.to_string(), lay.clone())];
         let mut notes: Vec<(String, String)> = Vec::new();
         if let Some((_, first)) = machines.first() {
             info.push(("guest".to_string(), first.said()));
@@ -463,7 +468,7 @@ impl Given {
                 notes.push((format!("GUEST OF {}", label.to_uppercase()), other.said()));
             }
         }
-        let rows = vec![("kernel".to_string(), k.label.clone()), ("topology".to_string(), lay)];
+        let rows = vec![("kernel".to_string(), k.label.clone()), (TOPOLOGY.to_string(), lay)];
         let meta = Meta { head: &head, kernel, notes: &notes, info: &info, rows: &rows, ..bench::meta(self.iterations, arms.iter().map(|a| a.cores).max().unwrap_or(0), &cells, self.subset) };
         let files = Files { bench: &self.bench, meta: &meta, arms: &arms, stem: layout.cache.join(&run), me };
         let (report_path, reported) = files.report();
@@ -476,9 +481,11 @@ impl Given {
 
     /// One timed run a guest kept, read as the box reads its own.
     fn iteration(&self, cell: &Cell, kept: &Kept, root: &Path, title: &str, label: &str) -> Iteration {
+        let began = Instant::now();
         let run = kept.run(root).unwrap_or_else(|e| pb::Run { failures: vec![e], ..pb::Run::default() });
         let mut iteration = Iteration { failures: run.failures, series: run.series, statuses: run.statuses, outputs: run.outputs, mapped: maps::said(kept.maps(root), title), ..Iteration::default() };
         bench::read_timed(&self.bench, cell, &mut iteration, kept.gone.as_deref(), label, title, "");
+        iteration.took = took(kept, began);
         iteration
     }
 
@@ -487,6 +494,7 @@ impl Given {
     /// is whether its arm is a scheduler the cell attached.
     #[allow(clippy::too_many_arguments)]
     fn draw(&self, cell: &Cell, ud: &UnreadDraw, root: &Path, montauk: &Path, title: &str, label: &str, loaded: bool, me: &User) -> Draw {
+        let began = Instant::now();
         let at = ud.ran.dir(root).unwrap_or_else(|_| root.to_path_buf());
         let mut d = Draw { load: ud.load, drain: ud.drain, pinned: ud.pinned, dir: at.clone(), not_recorded: ud.not_recorded.clone(), ..Draw::default() };
         d.mapped = maps::said(ud.ran.maps(root), title);
@@ -517,6 +525,13 @@ impl Given {
             Reader { bench: &self.bench, montauk, me, label }.read(cell, t, run, &events, &before, ejected, title, &mut d);
         }
         draw::close(&mut d, ud.ran.gone.as_deref(), label, title);
+        d.took = took(&ud.ran, began);
         d
     }
+}
+
+/// How many seconds a run took, in its guest and since `began` on the box
+/// that read it.
+fn took(kept: &Kept, began: Instant) -> Option<f64> {
+    kept.took_ms.map(|ms| bench::seconds_since(began, Duration::from_millis(ms)))
 }

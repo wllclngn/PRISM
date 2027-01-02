@@ -81,6 +81,21 @@ fn a_run_past_its_bound_ends_1() {
     assert!(text(&out.stdout).lines().any(|line| line.contains("[ERROR]  COMMAND: ") && line.ends_with(", past its bound of 1 s")), "{}", text(&out.stdout));
 }
 
+/// A guest that fails ahead of its command ends 2, which no end of the
+/// command's does: Nothing of it ran.
+#[test]
+fn a_run_whose_command_never_started_ends_2() {
+    let dir = staged("binary-never", GUEST);
+    let file = dir.join("guest.toml").display().to_string();
+    assert!(vm(&dir, &["build", &file]).status.success());
+    fs::write(dir.join("state/exit"), "2").unwrap();
+    assert_eq!(vm(&dir, &["run", &file, "make", "test"]).status.code(), Some(1), "the command's own 2 is a failure of it");
+    fs::write(dir.join("state/probe"), "open").unwrap();
+    let out = vm(&dir, &["run", &file, "make", "test"]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stdout));
+    assert!(text(&out.stdout).contains("[ERROR]  the guest's firewall is not up (open): "), "{}", text(&out.stdout));
+}
+
 /// --montauk hands the guest this box's montauk with words of its own, and
 /// the document names the capture.
 #[test]

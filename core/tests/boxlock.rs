@@ -1,9 +1,10 @@
 mod common;
 
 use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -146,6 +147,7 @@ fn a_holder_asks_who_waits_as_the_locks_file_is_opened_and_on_no_clock() {
     assert_eq!(waiting.among(|| panic!("no table is read, so no one is asked who is inside")), None);
     assert_eq!(waiting.ask(), Duration::MAX, "no other process has the lock's file open");
 
+    let start = Instant::now();
     let opener = {
         let path = path.clone();
         thread::spawn(move || {
@@ -153,7 +155,6 @@ fn a_holder_asks_who_waits_as_the_locks_file_is_opened_and_on_no_clock() {
             fs::File::open(path).expect("the lock's file opens")
         })
     };
-    let start = Instant::now();
     child::wait_any([], waiting.event().as_slice(), Duration::from_secs(5));
     let woke = start.elapsed();
     assert!(woke >= Duration::from_millis(130) && woke < Duration::from_millis(175), "{woke:?}");
@@ -358,3 +359,39 @@ fn a_hold_taken_beside_a_holders_outlives_the_holder() {
     assert!(BoxLock::beside(&absent, std::process::id()).unwrap().is_none(), "no file, no hold");
 }
 
+
+/// The kernel hands its table of locks out a page a read, and a lock let go
+/// of between two reads moves each one after it up a place, past the reader.
+/// A lock that is held has its holder all the same. The table lists the locks
+/// each CPU took in the CPUs' order, so this one is taken on the last of them
+/// and those that come and go are ahead of it.
+#[test]
+fn a_holder_is_named_while_other_locks_come_and_go() {
+    let dir = fixture("lock-table");
+    let path = dir.join("box.lock");
+    let status = fs::read_to_string("/proc/self/status").expect("this process's status");
+    let cpus = status.lines().find_map(|line| line.strip_prefix("Cpus_allowed_list:")).expect("the CPUs it may run on").trim();
+    let last = cpus.rsplit(['-', ',']).next().unwrap();
+    let mut held = Command::new("taskset");
+    held.args(["-c", last, "flock", "--no-fork"]).arg(&path).args(["sh", "-c", "echo READY; exec sleep 60"]).stdout(Stdio::piped());
+    let mut held = held.spawn().expect("taskset and flock, of util-linux");
+    until_ready(held.stdout.take().expect("its stdout is piped"));
+    let stop = AtomicBool::new(false);
+    let missed = thread::scope(|scope| {
+        for at in 0..3 {
+            let files: Vec<File> = (0..40).map(|n| File::create(dir.join(format!("passes-{at}-{n}"))).unwrap()).collect();
+            let stop = &stop;
+            scope.spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    files.iter().for_each(|file| file.lock().unwrap());
+                    files.iter().for_each(|file| file.unlock().unwrap());
+                }
+            });
+        }
+        let missed = (0..1500).filter(|_| boxlock::holder(&path).is_none_or(|by| by.pid != held.id())).count();
+        stop.store(true, Ordering::Relaxed);
+        missed
+    });
+    held.kill().and_then(|()| held.wait()).expect("it ends");
+    assert_eq!(missed, 0, "of 1500 asks");
+}

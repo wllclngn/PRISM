@@ -99,6 +99,25 @@ static int hold(char *self, char *ms, char *object, char *dies) {
     return 0;
 }
 
+// after MS AGO LIVES: A wait until MS after an attach seen AGO ms ago, beside a
+// program that ends by itself LIVES ms in: How many ms after the attach it
+// ended and how often this process slept in it.
+static int after(char *self, char *ms, char *ago, char *lives) {
+    char *argv[] = {self, "lives", lives, NULL};
+    int e;
+    g_schedc = spawn(argv, 1, 2, &e);
+    if (!g_schedc)
+        return 1;
+    g_attached_at = now_ms() - strtol(ago, NULL, 10);
+    struct rusage before, then;
+    getrusage(RUSAGE_SELF, &before);
+    long since = wait_since_attach(strtol(ms, NULL, 10));
+    getrusage(RUSAGE_SELF, &then);
+    stop_child(g_schedc, SIGKILL, KILL_REAP_MS);
+    dprintf(1, "SINCE %ld\nSLEPT %ld\n", since, then.ru_nvcsw - before.ru_nvcsw);
+    return 0;
+}
+
 // reason FILE: Why the kernel last put a scheduler out, by the log in FILE.
 static int reason(const char *file) {
     char *log = slurp(file, 65536, NULL), why[128];
@@ -131,6 +150,12 @@ int main(int argc, char **argv) {
         return program(argv[2], strtol(argv[3], NULL, 10));
     if (argc == 5 && !strcmp(argv[1], "hold"))
         return hold(argv[0], argv[2], argv[3], argv[4]);
+    if (argc == 3 && !strcmp(argv[1], "lives")) {
+        sleep_ms(strtol(argv[2], NULL, 10));
+        return 0;
+    }
+    if (argc == 5 && !strcmp(argv[1], "after"))
+        return after(argv[0], argv[2], argv[3], argv[4]);
     if (argc == 3 && !strcmp(argv[1], "reason"))
         return reason(argv[2]);
     return 2;

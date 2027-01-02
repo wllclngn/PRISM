@@ -1,12 +1,17 @@
 mod common;
 
-use prism_bench::plan::{Ask, Span, plan};
+use std::collections::BTreeMap;
+
+use prism_bench::plan::{Ask, Span, Took, plan};
 use prism_bench::{Bench, Order, parse};
 
 use common::{bench, one_cell};
 
 /// What a command line gives a bench's words.
 type Vars = [(String, String)];
+
+/// A bench no run of which is on disk.
+static NO_RUN: BTreeMap<(String, usize), Took> = BTreeMap::new();
 
 fn vars(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
     pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
@@ -66,7 +71,7 @@ fn a_cell_sits_out_the_width_a_run_would_skip_it_at() {
         let b = bench(&one_cell("", &body));
         let cells: Vec<_> = b.cells.iter().collect();
         let arms = [("a".to_string(), true)];
-        let p = plan(&Ask { bench: &b, cells: &cells, vars: &[], arms: &arms, widths: &[cores], iterations: 1, order: Order::Arm, settle: 0.0, draws, quiet: 3.0 });
+        let p = plan(&Ask { bench: &b, cells: &cells, vars: &[], arms: &arms, widths: &[cores], iterations: 1, order: Order::Arm, settle: 0.0, draws, quiet: 3.0, took: &NO_RUN });
         assert_eq!(p.widths[0].1[0].sits_out.as_deref(), want, "{what}");
         let ran = p.rows[0].draws + p.rows[0].timed;
         assert_eq!(ran == 0, want.is_some(), "{what}: a cell that sits out runs nothing, and one that does not runs");
@@ -91,7 +96,7 @@ fn a_plan_counts_each_load_draw_and_run_as_the_run_makes_them() {
     let b = two_cells("");
     let cells: Vec<_> = b.cells.iter().collect();
     let arms = [("eevdf".to_string(), false), ("s/new".to_string(), true)];
-    let ask = |order, draws| Ask { bench: &b, cells: &cells, vars: &[], arms: &arms, widths: &[2, 4], iterations: 3, order, settle: 5.0, draws, quiet: 3.0 };
+    let ask = |order, draws| Ask { bench: &b, cells: &cells, vars: &[], arms: &arms, widths: &[2, 4], iterations: 3, order, settle: 5.0, draws, quiet: 3.0, took: &NO_RUN };
     // In the arms' order a scheduler is loaded once a width. At 2 CPUs the
     // draw is too narrow and the timed runs go on; at 4 each arm draws once,
     // its rest, its 10s and the recording's 3s more.
@@ -123,18 +128,55 @@ fn a_plan_counts_each_load_draw_and_run_as_the_run_makes_them() {
     assert_eq!(bare.rows[3].span.least, 5.0 + 3.0 * 11.0 + 3.0 * 4.0);
 }
 
+/// ABOUT is what each run took as its cell last ran at the width, or the
+/// length its file fixes, and is not known while either is of no run.
+#[test]
+fn a_plan_says_about_how_long_a_run_lasts_by_what_each_cell_last_took() {
+    let b = two_cells("");
+    let cells: Vec<_> = b.cells.iter().collect();
+    let arms = [("eevdf".to_string(), false), ("s/new".to_string(), true)];
+    let took = BTreeMap::from([(("timed".to_string(), 4), Took { timed: Some(12.5), draw: Some(20.0) })]);
+    let ask = |took, arms| plan(&Ask { bench: &b, cells: &cells, vars: &[], arms, widths: &[2, 4], iterations: 3, order: Order::Arm, settle: 5.0, draws: true, quiet: 3.0, took });
+    let p = ask(&took, &arms);
+    let fixed = 3.0 * 11.0 + 3.0 * 4.0;
+    let last = 20.0 + 3.0 * 12.5 + 3.0 * 4.0;
+    assert_eq!(p.rows.iter().map(|r| r.about).collect::<Vec<_>>(), [Some(4.0 + fixed), Some(5.0 + fixed), Some(last), Some(5.0 + last)]);
+    assert_eq!(p.about(), Some(4.0 + 5.0 + 5.0 + 2.0 * fixed + 2.0 * last));
+    // One that ended sooner than the file now allows was of another length.
+    let took = BTreeMap::from([(("timed".to_string(), 4), Took { timed: Some(10.5), draw: Some(6.0) })]);
+    assert_eq!(ask(&took, &arms).rows.iter().map(|r| r.about).collect::<Vec<_>>()[2..], [Some(14.0 + fixed), Some(5.0 + 14.0 + fixed)]);
+    let none = ask(&NO_RUN, &arms);
+    assert!(none.rows.iter().all(|r| r.about.is_none()) && none.about().is_none(), "no run on disk says how long any takes");
+
+    // Work that runs to its end has no length until it has run at the width,
+    // and the command line's own work none from another line's.
+    let work = "[[cell.phase]]\nname = \"p\"\nproc = [{ run = [\"x\"], timeout = 30 }]\n";
+    let took = BTreeMap::from([(("c".to_string(), 4), Took { timed: Some(7.0), draw: None })]);
+    for (body, want) in [(work.to_string(), [None, Some(2.0 * 7.0)]), (format!("needs = \"cmd\"\n{work}"), [None, None])] {
+        let b = bench(&one_cell("", &body));
+        let cells: Vec<_> = b.cells.iter().collect();
+        let p = plan(&Ask { bench: &b, cells: &cells, vars: &vars(&[("cmd", "make")]), arms: &arms[..1], widths: &[2, 4], iterations: 2, order: Order::Rotate, settle: 5.0, draws: false, quiet: 3.0, took: &took });
+        assert_eq!(p.rows.iter().map(|r| r.about).collect::<Vec<_>>(), want, "{body}");
+        assert_eq!(p.about(), None, "{body}");
+    }
+}
+
 #[test]
 fn a_load_lasts_as_long_as_its_bench_holds_one() {
     let held = parse("name = \"t\"\ntitle = \"T\"\nsettle = 2\n[arm]\nhold = 30\n").expect("a bench of loads alone");
     let arms = [("s".to_string(), true)];
-    let p = plan(&Ask { bench: &held, cells: &[], vars: &[], arms: &arms, widths: &[4, 12], iterations: 1, order: Order::Arm, settle: 2.0, draws: false, quiet: 3.0 });
+    let p = plan(&Ask { bench: &held, cells: &[], vars: &[], arms: &arms, widths: &[4, 12], iterations: 1, order: Order::Arm, settle: 2.0, draws: false, quiet: 3.0, took: &NO_RUN });
     assert_eq!(p.rows.iter().map(|r| (r.loads, r.span)).collect::<Vec<_>>(), [(1, span(30.0, Some(30.0))), (1, span(30.0, Some(30.0)))]);
     assert_eq!(p.span(), span(60.0, Some(60.0)));
     // Cells that outlast the hold are the load's length.
     let long = two_cells("[arm]\nhold = 30");
     let cells: Vec<_> = long.cells.iter().collect();
-    let p = plan(&Ask { bench: &long, cells: &cells, vars: &[], arms: &arms, widths: &[4], iterations: 3, order: Order::Arm, settle: 5.0, draws: false, quiet: 3.0 });
+    let p = plan(&Ask { bench: &long, cells: &cells, vars: &[], arms: &arms, widths: &[4], iterations: 3, order: Order::Arm, settle: 5.0, draws: false, quiet: 3.0, took: &NO_RUN });
     assert_eq!(p.rows[0].span.least, 5.0 + 4.0 + 3.0 * 11.0 + 3.0 * 4.0);
+    // A run shorter than the hold lasts as long as it, by ABOUT too.
+    let took = BTreeMap::from([(("timed".to_string(), 4), Took { timed: Some(11.5), draw: None })]);
+    let p = plan(&Ask { bench: &long, cells: &cells[..1], vars: &[], arms: &arms, widths: &[4], iterations: 1, order: Order::Arm, settle: 5.0, draws: false, quiet: 3.0, took: &took });
+    assert_eq!((p.rows[0].span, p.rows[0].about), (span(30.0, Some(30.0)), Some(30.0)));
 }
 
 #[test]
@@ -158,7 +200,7 @@ fn every_bench_prism_carries_plans_to_a_length() {
     for text in carried {
         let b = bench(text);
         let cells: Vec<_> = b.cells.iter().collect();
-        let p = plan(&Ask { bench: &b, cells: &cells, vars: &given, arms: &arms, widths: &[2, 12], iterations: b.iterations, order: b.order, settle: b.settle, draws: true, quiet: 3.0 });
+        let p = plan(&Ask { bench: &b, cells: &cells, vars: &given, arms: &arms, widths: &[2, 12], iterations: b.iterations, order: b.order, settle: b.settle, draws: true, quiet: 3.0, took: &NO_RUN });
         assert_eq!(p.rows.len(), 4, "{}", b.name);
         let whole = p.span();
         assert!(whole.least > 0.0, "{}: a run takes time", b.name);

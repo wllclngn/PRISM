@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use prism_bench::stats::{FILES, count_by_first, mean_and_spread};
+use prism_bench::stats::{FILES, count_by_first, mean_and_spread, medians};
 use prism_bench::{Bench, Iteration, Value, most_disturbed, pool, pool_counted, take_readings};
 
 use common::{as_helper, bench, fixture, one_cell, program, role, write};
@@ -181,6 +181,15 @@ fn a_count_by_the_first_column_is_sublimation_s_group_count_of_the_lines_a_test_
     let empty = dir.join("lone.txt");
     std::fs::write(&empty, "").unwrap();
     assert!(count_by_first(&empty, None).unwrap().is_empty(), "no line, no key");
+}
+
+#[test]
+fn each_group_s_median_is_sublimation_s_in_the_groups_own_order() {
+    let eleven: Vec<Vec<f64>> = (0..11).map(|at| vec![f64::from(at), f64::from(at) + 0.5, 900.0]).collect();
+    assert_eq!(medians(&eleven).unwrap(), (0..11).map(|at| f64::from(at) + 0.5).collect::<Vec<_>>());
+    assert_eq!(medians(&[vec![3.25], vec![4.0, 2.0, 1.0, 9.0]]).unwrap(), [3.25, 3.0], "the middle two's mean of an even count");
+    assert!(medians(&[]).unwrap().is_empty());
+    assert!(medians(&[vec![1.0], Vec::new()]).unwrap_err().ends_with("a group of no value has no median"));
 }
 
 #[test]
@@ -557,6 +566,9 @@ fn a_power_run_reads_its_energy_over_the_wall_and_a_paced_one_per_frame_beside_i
         assert!((got - want).abs() <= want.abs() * 1e-12, "{what}: {got} against {want}");
     };
     let names = |r: &[(String, Value)]| r.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(" ");
+
+    let recorded: Vec<&str> = b.cells.iter().filter(|c| c.trace.is_some()).map(|c| c.name.as_str()).collect();
+    assert_eq!(recorded, ["idle_floor"], "what a recording costs is in the energy of a box that works");
 
     let idle = take_readings(cell("idle_floor"), &run("idle", 30.05, 300.5, &[]), &b.hist_edges).expect("readings").readings;
     assert_eq!(names(&idle), "wall_s j_pkg avg_w pkg_temp");

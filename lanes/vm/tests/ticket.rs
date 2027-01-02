@@ -107,7 +107,7 @@ fn a_ticket_file_is_refused_where_it_breaks_a_rule() {
     let kernel = format!("[[kernel]]\nlabel = \"k\"\nkind = \"git\"\nurl = \"u\"\nsha = \"{SHA}\"\n[[scheduler]]");
     let cases: Vec<(String, String)> = vec![
         (b.replace("kind = \"git\"", "kind = \"git\"\nzeta = 1\nalpha = 2"), "kernel k holds keys no ticket has, alpha, zeta: Its keys are label, kind, url, sha, ref, mirrors, config, cc, env, image, modules, note".into()),
-        (b.clone() + "[run]\nsmpp = 4\n", "[run] holds a key no ticket has, smpp: Its keys are smp, threads, sockets, numa, mem, duration, reps, phases, attach_hold_s, timeout, stall_s, pin_vcpus, append, scratch".into()),
+        (b.clone() + "[run]\nsmpp = 4\n", "[run] holds a key no ticket has, smpp: Its keys are smp, threads, sockets, numa, mem, duration, reps, phases, attach_hold_s, sysrq_after_ms, timeout, stall_s, pin_vcpus, append, scratch".into()),
         (b.clone() + "[run]\nsmp = 4.5\n", "[run] smp = 4.5: write it as a whole number".into()),
         (b.clone() + "[run]\npin_vcpus = 1\n", "[run] pin_vcpus = 1: write it as true or false".into()),
         (b.replace("id = \"t\"", ""), "ticket.id is required".into()),
@@ -391,6 +391,22 @@ fn a_ticket_s_hold_on_a_load_is_its_own_seconds_and_shows_only_where_it_names_th
         assert_eq!(refusal(read(run)), format!("run.attach_hold_s {held} is the seconds a scheduler's load is held still, 0 for none and under run.timeout {timeout}"));
     }
     assert_eq!(refusal(read("phases = [\"veristat\"]\nattach_hold_s = 5\n")), "run.attach_hold_s holds a scheduler's load still in its attach: Add attach");
+}
+
+#[test]
+fn a_ticket_says_how_long_after_its_attach_a_scheduler_is_put_out() {
+    let read = |run: &str| ticket_of((base() + "[run]\n" + run).as_bytes(), Path::new("/w/t.toml"), home());
+    let t = read("phases = [\"attach\", \"sysrq\"]\n").unwrap();
+    assert!(t.run.sysrq_after_ms == 0 && !to_toml(&t).contains("sysrq_after_ms"), "at once where it says nothing: {}", to_toml(&t));
+    let t = read("phases = [\"attach\", \"sysrq\"]\nsysrq_after_ms = 100\n").unwrap();
+    assert!(to_toml(&t).contains("phases = [\"attach\", \"sysrq\"]\nsysrq_after_ms = 100\ntimeout = 1800\n"), "{}", to_toml(&t));
+    assert_eq!((t.run.sysrq_after_ms, ticket_of(shown(&t).as_bytes(), Path::new("/w/t.toml"), home()).unwrap()), (100, t.clone()), "the effective ticket is the ticket");
+    for (ms, timeout) in [(-1, 1800), (90_000, 90), (i64::MAX, 1800)] {
+        let run = format!("phases = [\"attach\", \"sysrq\"]\nsysrq_after_ms = {ms}\ntimeout = {timeout}\n");
+        assert_eq!(refusal(read(&run)), format!("run.sysrq_after_ms {ms} is the ms from a scheduler's attach to its SysRq-S, 0 for at once and under run.timeout {timeout} s"));
+    }
+    assert!(read("phases = [\"attach\", \"sysrq\"]\nsysrq_after_ms = 89999\ntimeout = 90\n").is_ok());
+    assert_eq!(refusal(read("phases = [\"attach\", \"detach\"]\nsysrq_after_ms = 10\n")), "run.sysrq_after_ms is when the phase sysrq sends SysRq-S: Add sysrq");
 }
 
 #[test]

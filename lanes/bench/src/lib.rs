@@ -17,7 +17,7 @@ pub mod unread;
 
 pub use engine::{Context, Holds, Run, rest, run_cell};
 pub use plan::{Plan, Span, plan};
-pub use report::{BUILD, Meta, PairCount, captured, info_label, kept_families, paired_table, prom, text};
+pub use report::{BUILD, Info, Meta, PairCount, captured, info_label, kept_families, labels_on, paired_table, prom, text, took_families};
 pub use results::{
     ArmResult, Build, CellResult, Counted, Draw, Held, Iteration, Load, Mapped, Offender, Outside, Readings, Served, Spread, Taken, Tree, Turn, Verdict, busiest, label,
     most_disturbed, pool, pool_counted, pool_mapped, risen, still, take_readings,

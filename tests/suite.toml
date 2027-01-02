@@ -1,5 +1,6 @@
 # PRISM's suite, which `prism suite run` runs from this folder. `prism suite --help` has every word of the file.
 project = "prism"
+writes = { "/tmp/prism-build" = "tests", "/tmp/prism-build/release" = "release", "/tmp/prism-tests" = "tests" }
 
 [[step]]
 name = "lint"

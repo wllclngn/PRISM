@@ -2,9 +2,11 @@
 //! and leaves the box as it found it.
 #![forbid(unsafe_code)]
 
+mod against;
 mod background;
 mod bench;
 mod beside;
+mod builds;
 mod compare;
 mod draw;
 mod guests;
@@ -24,26 +26,27 @@ mod vm;
 mod words;
 
 use std::ffi::OsString;
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::fd::AsFd;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use beside::Edge;
-use left::Stood;
+use builds::Builds;
 use json::Json;
+use left::Stood;
 use prism_core::boxlock::{self, BoxLock, Hold, Holder};
 use prism_core::carry;
-use prism_core::child::{self, Ended, Output, Spawn};
-use prism_core::guard::{self, Cleanup, Replay, Stage};
+use prism_core::child::{self, Ended, Laid, Output, Spawn};
+use prism_core::guard::{self, Cleanup};
 use prism_core::journal;
 use prism_core::line::{self, Asks};
 use prism_core::log::{self, Level};
 use prism_core::paths;
 use prism_core::tools;
+use prism_core::tree::{self, Frozen};
 use prism_core::user::{self, User};
 use prism_records::{Layout, file_safe};
 use prism_sched::{Eevdf, LoadError, LoadSpec, Loaded, Record, SchedExt, Unloaded, Watch, unit};
@@ -175,7 +178,7 @@ struct Opts {
     cmd: Option<String>,
     clean_cmd: Option<String>,
     duration: Option<String>,
-    info: Vec<(String, String)>,
+    info: Vec<prism_bench::Info>,
     no_trace: bool,
     bpf_lines: bool,
     probes: Vec<String>,
@@ -183,6 +186,9 @@ struct Opts {
     plan: bool,
     no_lock: bool,
     scratch: bool,
+    core_files: bool,
+    freeze: Vec<PathBuf>,
+    builds: Vec<PathBuf>,
     background: Vec<String>,
     trace: bool,
     attach: Option<String>,
@@ -218,6 +224,21 @@ const FLAGS: &[Flag<Opts, Takes>] = &[
                               the lock itself (arm, with no --scheduler)"),
     Flag::alone(&["--scratch"], Takes::Arm, |o| o.scratch = true, "      --scratch               a fresh directory handed to CMD as TMPDIR and removed with
                               all it holds when the arm ends, however it ends (arm)"),
+    Flag::alone(&["--core-files"], Takes::Arm, |o| o.core_files = true, "      --core-files            what the arm starts may leave core files: Without it a crash
+                              leaves its record in the journal and no file (arm)"),
+    Flag::valued(&["--freeze"], Takes::Arm, |o, v| words::add(&mut o.freeze, PathBuf::from(v)), "      --freeze FOLDER         CMD and each load find FOLDER as it stands now, at its own path,
+                              whatever is written there while the arm waits and runs: every
+                              file git sees, uncommitted work included. What CMD writes to
+                              one, or makes new, goes with the arm. What git ignores there
+                              stays FOLDER's own, a build among it: CMD writes in it, and
+                              cannot remove what stands there already. sudo gives CMD
+                              nothing under it, save in an arm that loads a scheduler;
+                              repeatable (arm)"),
+    Flag::valued(&["--builds"], Takes::Arm, |o, v| words::add(&mut o.builds, PathBuf::from(v)), "      --builds PROGRAM        CMD builds PROGRAM of the folder it starts in: a bench or a
+                              ticket that runs PROGRAM then names that tree, every file git
+                              sees in the folder, as it names an old tree. An arm whose
+                              folder changed while CMD ran names none and fails, where
+                              --freeze . leaves it nothing to change; repeatable (arm)"),
     Flag::valued(&["--background"], Takes::Arm, beside, "      --background LOAD       a load up from before CMD starts until after it ends, one
                               shell-quoted command: a workload of PRISM's by its name, as in
                               'load storm --seconds 600', a path or a program on PATH, with
@@ -233,11 +254,15 @@ const FLAGS: &[Flag<Opts, Takes>] = &[
                               PATH (bench)"),
     Flag::valued(&["--only"], Takes::Field, |o, v| words::set(&mut o.only, v), "      --only LIST             exactly these schedulers, EEVDF only if named (bench)"),
     Flag::valued(&["--arm"], Takes::Field, |o, v| words::add(&mut o.arms, v), "      --arm MODE=COMMAND      a scheduler by its command, filed under MODE, {cpus} in it
-                              the width; repeatable, and alone the whole field (bench)"),
+                              the width, and eevdf alone the kernel's own; repeatable, and
+                              alone the whole field. Where every cell of the run runs
+                              {cmd} and no --cmd is given, MODE is a build of any program
+                              and COMMAND what the cells run of it, each under the
+                              scheduler the box runs (bench)"),
     Flag::valued(&["--cells"], Takes::Field, |o, v| words::set(&mut o.cells, v), "      --cells LIST            these cells of the bench and no other (bench)"),
-    Flag::valued(&["--cores"], Takes::Field, |o, v| words::set(&mut o.cores, v), "      --cores LIST            these widths, each from 2 to the box's count, which always
-                              runs; SxN is N CPUs of each of S sockets, where a count is
-                              the first CPUs the box has (bench)"),
+    Flag::valued(&["--cores"], Takes::Field, |o, v| words::set(&mut o.cores, v), "      --cores LIST            these widths and no other, each from 2 to the box's count;
+                              SxN is N CPUs of each of S sockets, where a count is the
+                              first CPUs the box has (bench)"),
     Flag::valued(&["--iterations"], Takes::Field, |o, v| words::set(&mut o.iterations, count("--iterations", &v)?), "      --iterations N          runs of each cell under each arm (bench)"),
     Flag::valued(&["--rounds"], Takes::Field, |o, v| words::set(&mut o.rounds, count("--rounds", &v)?), "      --rounds N              an A/B in N rounds between two or more --arm flags alone:
                               every arm once a round, the order turned by one a round,
@@ -251,9 +276,9 @@ const FLAGS: &[Flag<Opts, Takes>] = &[
                               session, the cap on workload's command and on --trace's,
                               and how long --attach records (bench, and an arm that
                               records)"),
-    Flag::valued(&["--info"], Takes::Draw, |o, v| prism_bench::info_label(&v, &o.info).and_then(|label| words::add(&mut o.info, label)), "      --info KEY=VALUE        a label on the run's _info metric, such as the version and
-                              git_commit montauk compares runs by; repeatable (bench, and
-                              an arm that records)"),
+    Flag::valued(&["--info"], Takes::Draw, |o, v| prism_bench::info_label(&v, &o.info).and_then(|label| words::add(&mut o.info, label)), "      --info [ARM:]KEY=VALUE  a label on the run's _info metric, or on ARM's own sample of
+                              prism_arm beside its build, for prism compare --by KEY;
+                              repeatable (bench, and an arm that records)"),
     Flag::alone(&["--no-trace"], Takes::Untraced, |o| o.no_trace = true, "      --no-trace              no recorded draws: by default each cell its bench gives one
                               runs once more under montauk, ahead of its timed runs (bench)"),
     Flag::alone(&["--bpf-lines"], Takes::Draw, |o| o.bpf_lines = true, "      --bpf-lines             each recorded draw also samples where inside each BPF program
@@ -269,7 +294,8 @@ const FLAGS: &[Flag<Opts, Takes>] = &[
     Flag::alone(&["--plan"], Takes::Bench, |o| o.plan = true, "      --plan                  the run this command line would make, with nothing run and
                               the box not taken: each cell's loads, probes and readings,
                               and each arm's loads, draws and timed runs at each width
-                              with the seconds they add up to (bench)"),
+                              with the seconds they add up to, and about how long it all
+                              takes once its cells have run on this box (bench)"),
     Flag::alone(&["-q", "--quiet"], Takes::Any, |o| o.floor = Level::Warn, "  -q, --quiet                 warnings and errors only"),
     Flag::alone(&["-v", "--verbose"], Takes::Any, |o| o.floor = Level::Debug, "  -v, --verbose               debug lines too"),
     Flag::help(&["-h", "--help"], Takes::Any, "  -h, --help                  this text"),
@@ -389,8 +415,8 @@ fn refused(o: &Opts, given: &[&Flag<Opts, Takes>]) -> Option<String> {
                 "{flag} records under the scheduler the box runs now, and --scheduler loads one: prism bench workload --cmd records a command under each arm of a field"
             ));
         }
-        if o.no_lock || o.scratch {
-            return Some(format!("{flag} records its command as a bench records a draw, the box held, and takes no --no-lock or --scratch"));
+        if o.no_lock || o.scratch || !o.freeze.is_empty() || !o.builds.is_empty() {
+            return Some(format!("{flag} records its command as a bench records a draw, the box held, and takes no --no-lock, --scratch, --freeze or --builds"));
         }
         if let Some(given) = first(Takes::Field) {
             return Some(format!("{flag} records one draw of the box as it stands, and {given} sets a bench's field or matrix"));
@@ -443,7 +469,8 @@ fn refused(o: &Opts, given: &[&Flag<Opts, Takes>]) -> Option<String> {
 
 /// What every command does ahead of its own work: stdout left to its answer
 /// where it prints one, the floor its line set, its place in the line asked
-/// for where it takes one, and the guard its children end under.
+/// for where it takes one, and the guard its children end under. None of them
+/// leaves a core file, which under another PRISM is that one's to say.
 fn open(answers: bool, floor: Option<Level>, asks: Option<&Asks>) -> guard::Guard {
     if answers {
         log::to_stderr();
@@ -457,6 +484,11 @@ fn open(answers: bool, floor: Option<Level>, asks: Option<&Asks>) -> guard::Guar
     let guard = guard::install();
     if let Err(e) = guard::stop_with_parent() {
         log::warn(format!("PRISM will not stop with its launcher: {e}"));
+    }
+    if !log::is_child()
+        && let Err(e) = child::core_files(false)
+    {
+        log::warn(format!("what a crash leaves is the box's own to say: {e}"));
     }
     guard
 }
@@ -501,9 +533,10 @@ fn main() {
 /// user's PATH finds: sudo may set a PATH of its own, and both halves of a
 /// run must name the same files. This PRISM's environment is left for the
 /// one sudo starts, whose commands as the invoking user start from it.
-fn elevate(o: &Opts) -> ! {
+/// `builds` says each --arm is a shell command.
+fn elevate(o: &Opts, builds: bool) -> ! {
     let exe = std::env::current_exe().unwrap_or_else(|e| log::die(format!("PRISM cannot name its own binary: {e}")));
-    let args = resolved(&std::env::args().skip(1).collect::<Vec<_>>(), &o.command);
+    let args = resolved(&std::env::args().skip(1).collect::<Vec<_>>(), &o.command, builds);
     if let Err(e) = carry::leave() {
         log::warn(format!("this environment does not cross sudo, and the run's commands start without it: {e}"));
     }
@@ -588,9 +621,10 @@ fn shell_resolved(command: &str) -> String {
 /// `args` with each program they name resolved: The schedulers --schedulers
 /// and --only list, the first word of --arm's and --scheduler's commands and
 /// of --background's where it is no workload of PRISM's, the program --cmd's
-/// and --clean-cmd's shell commands run first, and the program load and arm
-/// run, whose words after it are its own.
-fn resolved(args: &[String], command: &str) -> Vec<String> {
+/// and --clean-cmd's shell commands run first, as each --arm's where the
+/// arms are `builds`, and the program load and arm run, whose words after
+/// it are its own.
+fn resolved(args: &[String], command: &str, builds: bool) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
     let mut commanded = false;
     let mut i = 0;
@@ -624,7 +658,7 @@ fn resolved(args: &[String], command: &str) -> Vec<String> {
         let value = match flag {
             "--schedulers" | "--only" => value.split(',').map(|n| program(n.trim())).collect::<Vec<_>>().join(","),
             "--arm" => match value.split_once('=') {
-                Some((mode, cmd)) => format!("{mode}={}", command_resolved(cmd)),
+                Some((mode, cmd)) => format!("{mode}={}", if builds { shell_resolved(cmd) } else { command_resolved(cmd) }),
                 None => value.to_string(),
             },
             "--scheduler" => command_resolved(value),
@@ -886,7 +920,7 @@ fn load(o: &Opts) -> Ends {
         return Ok(2);
     }
     if !user::is_root() {
-        elevate(o);
+        elevate(o, false);
     }
     intro("load", o.mode.as_deref());
     let (me, layout) = setup("load", o)?;
@@ -977,7 +1011,7 @@ fn unload(o: &Opts) -> Ends {
         return Ok(0);
     };
     if !user::is_root() {
-        elevate(o);
+        elevate(o, false);
     }
     intro("unload", None);
     let (me, _) = setup("unload", o)?;
@@ -1006,37 +1040,36 @@ fn unload(o: &Opts) -> Ends {
     Ok(code)
 }
 
-/// A fresh directory of the invoking user's for an arm's command, removed
-/// with all it holds when the run ends: By the arm once its command and what
-/// the command left are gone, by the exit guard on an interrupt and by the
-/// watcher after a kill. The removal is owed before the directory is made.
+/// A fresh folder of the invoking user's for what goes with a command, gone
+/// with all it holds as the command's run ends.
 fn scratch_dir(me: &User, layout: &Layout) -> Result<(PathBuf, Cleanup), String> {
-    let pid = std::process::id();
-    let dir = layout.tmp.join("scratch").join(format!("{pid}-{}", child::start_time(pid).unwrap_or(0)));
-    let gone = dir.clone();
-    let cleanup = guard::register_with(Stage::Final, "scratch", &[Replay::Remove { path: dir.clone() }], move || {
-        match fs::remove_dir_all(&gone) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => log::warn(format!("the scratch directory {} was not removed: {e}", gone.display())),
-        }
-    })
-    .map_err(|e| format!("--scratch: {e}"))?;
-    let made = dir
-        .parent()
-        .map_or(Ok(()), |parent| user::make_dirs(parent, Some(me)))
-        .and_then(|()| DirBuilder::new().mode(0o700).create(&dir));
-    if let Err(e) = made {
-        // What stands at that name is not this run's to remove.
-        drop(guard::take(cleanup));
-        return Err(format!("--scratch: {}: {e}", dir.display()));
+    tree::passing(&layout.tmp.join("scratch"), me).map_err(|e| format!("scratch: {e}"))
+}
+
+/// Where a run keeps the trees it was sent with.
+fn sent(me: &User) -> PathBuf {
+    Layout::for_user(me).tmp.join("sent")
+}
+
+/// Each of `folders` as it stands now, for a command to find at its path. A
+/// box that lays nothing for a command is found out here, ahead of any wait.
+fn frozen(folders: &[PathBuf], me: &User) -> Result<Vec<Frozen>, String> {
+    if folders.is_empty() {
+        return Ok(Vec::new());
     }
-    // Handed over as a link is, never followed: The name stands under /tmp.
-    if let Err(e) = user::give_tree(&dir, Some(me)) {
-        guard::undo_now(cleanup);
-        return Err(format!("--scratch: {}: {e}", dir.display()));
+    let (held, _) = tree::passing(&sent(me), me)?;
+    let mut taken = Vec::with_capacity(folders.len());
+    for folder in folders {
+        taken.push(Frozen::take(folder, held.join(taken.len().to_string()), me)?);
     }
-    Ok((dir, cleanup))
+    let over: Vec<Laid> = taken.iter().map(Frozen::over).collect();
+    Spawn::new(["true"]).as_user(me).laid(&over).run().map_err(|e| format!("no command finds a folder as it was: {e}"))?;
+    Ok(taken)
+}
+
+/// What a command that starts now finds `taken` by.
+fn laid<'a>(taken: impl IntoIterator<Item = &'a Frozen>, me: &User) -> Result<Vec<Laid>, String> {
+    taken.into_iter().map(|copy| copy.laid(me)).collect::<Result<Vec<_>, _>>().map(|all| all.concat())
 }
 
 /// What an arm's command runs within.
@@ -1049,6 +1082,8 @@ struct Within<'a> {
     names: bool,
     /// The TMPDIR the arm made it.
     scratch: Option<&'a Path>,
+    /// What it finds laid over the box's own files.
+    laid: &'a [Laid],
     /// The loads up beside it.
     loads: &'a [background::Load],
 }
@@ -1067,7 +1102,7 @@ fn run_watched(argv: &[OsString], me: &User, watch: Option<&mut Watch>, within: 
     } else {
         Output::Inherit
     };
-    let mut spawn = Spawn::new(argv).as_user(me).stdout(stdout);
+    let mut spawn = Spawn::new(argv).as_user(me).stdout(stdout).laid(within.laid);
     if let Some(dir) = within.scratch {
         spawn = spawn.env("TMPDIR", dir);
     }
@@ -1139,6 +1174,9 @@ fn arm(o: &Opts) -> Ends {
         let _ = writeln!(io::stderr(), "prism: {lack}");
         return Ok(2);
     }
+    if o.core_files {
+        child::core_files(true).map_err(|e| setup_error(format!("--core-files: {e}")))?;
+    }
     if o.trace || o.attach.is_some() {
         return recorded(o);
     }
@@ -1157,12 +1195,14 @@ fn arm(o: &Opts) -> Ends {
         },
     };
     // EEVDF is an arm by its name: The kernel's own, with no scheduler loaded.
-    let eevdf = scheduler.as_ref().is_some_and(|words| matches!(words.as_slice(), [one] if one.eq_ignore_ascii_case("eevdf")));
+    let eevdf = scheduler.as_ref().is_some_and(|words| matches!(words.as_slice(), [one] if prism_arms::kernels_own(&one.to_string_lossy())));
     if scheduler.is_some() && !user::is_root() {
-        elevate(o);
+        elevate(o, false);
     }
     intro("arm", o.mode.as_deref());
     let (me, layout) = setup("arm", o)?;
+    let taken = frozen(&o.freeze, &me).map_err(|e| setup_error(format!("--freeze: {e}")))?;
+    let mut builds = Builds::of(&o.builds, &taken, &me).map_err(|e| setup_error(format!("--builds: {e}")))?;
     let lock = match live_load() {
         Some(r) if o.no_lock => {
             return Err(setup_error(format!(
@@ -1214,24 +1254,31 @@ fn arm(o: &Opts) -> Ends {
     let arm = loaded.as_ref().map_or_else(|| sx.arm(), |l| l.ops().to_string());
     log::section(&arm, "run");
     log::info(format!("CMD: {}", o.rest.iter().map(|word| tools::quote(&word.to_string_lossy())).collect::<Vec<_>>().join(" ")));
-    let loads = background::start(&o.background, &me).map_err(setup_error)?;
+    let laid = laid(&taken, &me).map_err(|e| setup_error(format!("--freeze: {e}")))?;
+    let loads = background::start(&o.background, &me, &laid).map_err(setup_error)?;
     let within = Within {
         json: o.json,
         held: lock.as_ref(),
         names: o.scheduler.is_some(),
         scratch: scratch.as_ref().map(|(dir, _)| dir.as_path()),
+        laid: &laid,
         loads: &loads,
     };
-    let stood = Stood::now();
+    if let Some(builds) = builds.as_mut() {
+        builds.starts(&me).map_err(|e| setup_error(format!("--builds: {e}")))?;
+    }
+    let stood = Stood::now(left::declared(&me), &me);
     let edge = Edge::now();
     let ran = run_watched(&o.rest, &me, watch.as_mut(), &within);
+    let passed = ran.as_ref().is_ok_and(|ended| answer(ended) == 0);
+    let built = builds.filter(|_| passed).map_or(Ok(Vec::new()), |builds| builds.ended(&me));
     let beside = edge.until_now(&arm);
     let loads = background::end(loads);
-    let left = stood.until_now(&paths::box_lock(&me.home));
     // The command and what it left are gone, and its directory goes now.
     if let Some((_, cleanup)) = scratch {
         guard::undo_now(cleanup);
     }
+    let left = stood.until_now(&paths::box_lock(&me.home));
     let ejected = match loaded.as_mut() {
         Some(l) => l.ejected(&sx),
         None => {
@@ -1254,11 +1301,15 @@ fn arm(o: &Opts) -> Ends {
         Ok(ended) => log::info(format!("COMMAND: {ended}")),
         Err(e) => log::error(format!("COMMAND: {e}")),
     }
+    match &built {
+        Ok(built) => built.iter().for_each(|(program, build)| log::info(format!("BUILT: {}, {}", program.display(), build.said()))),
+        Err(e) => log::error(format!("--builds: {e}")),
+    }
     if let Some(beside) = &beside {
         log::info(format!("OTHER WORK: {}", beside.said()));
     }
     if let Some(left) = &left {
-        left::say(left);
+        left.say();
     }
     for load in loads.iter().filter(|load| !load.held) {
         log::error(format!("BACKGROUND: {} {} before the command did, which ran on without it", load.said, load.ended));
@@ -1272,7 +1323,7 @@ fn arm(o: &Opts) -> Ends {
             log::error(format!("sched_ext still holds {} after its stop", u.ops));
         }
     }
-    let held = ejected.is_none() && unloaded.as_ref().is_none_or(|u| u.unregistered) && loads.iter().all(|load| load.held);
+    let held = ejected.is_none() && built.is_ok() && unloaded.as_ref().is_none_or(|u| u.unregistered) && loads.iter().all(|load| load.held);
     let code = match &ran {
         _ if !held => 1,
         Ok(e) => answer(e),
@@ -1293,12 +1344,18 @@ fn arm(o: &Opts) -> Ends {
                         .collect(),
                 ),
             ),
+            (
+                "built",
+                Json::Arr(
+                    built.iter().flatten().map(|(program, build)| Json::obj([("program", Json::str(program.to_string_lossy())), ("build", bench::build_json(build))])).collect(),
+                ),
+            ),
             ("ejected", Json::opt_str(ejected.clone())),
             ("unloaded", unloaded.as_ref().map_or(Json::Null, unloaded_json)),
             ("set_aside", Json::opt_str(set_aside)),
             ("kernel_crash", Json::opt_str(watch.as_ref().and_then(|w| w.crash().map(String::from)))),
         ];
-        print_json(Json::obj(doc.into_iter().chain(beside::fields(beside.as_ref())).chain(left::fields(left.as_deref()))));
+        print_json(Json::obj(doc.into_iter().chain(beside::fields(beside.as_ref())).chain(left::fields(left.as_ref()))));
     }
     log::finish();
     Ok(code)

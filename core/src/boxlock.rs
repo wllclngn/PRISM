@@ -16,7 +16,7 @@
 //! holds across sudo, which drops the environment.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -34,6 +34,11 @@ const COMMAND: usize = 120;
 /// How often a holder asks who waits on its lock, while another process has
 /// the lock's file open.
 const ASK: Duration = Duration::from_secs(1);
+/// What a read of the kernel's table of locks has room for, which is more
+/// than the page the kernel hands out at the most.
+const ROOM: usize = 1 << 16;
+/// How often a table of several pages is read for a file it does not name.
+const TABLE_READS: usize = 5;
 
 pub struct BoxLock {
     file: File,
@@ -235,7 +240,7 @@ impl BoxLock {
         let Ok(meta) = self.file.metadata() else {
             return Vec::new();
         };
-        named(&table(), meta.dev(), meta.ino(), true)
+        named(meta.dev(), meta.ino(), true)
     }
 
     /// Who waits on the lock, asked as the kernel tells of the lock's file.
@@ -366,7 +371,7 @@ impl Queued {
         self.asked = Some(Instant::now());
         // One that is not next waits on its place alone, which the table of
         // locks does not know.
-        let mut waiters = self.file.metadata().map(|meta| named(&table(), meta.dev(), meta.ino(), true)).unwrap_or_default();
+        let mut waiters = self.file.metadata().map(|meta| named(meta.dev(), meta.ino(), true)).unwrap_or_default();
         waiters.extend(line::places_of(&self.path).iter().filter(|place| place.stands == Stands::Waits).map(|place| place.id.pid));
         let inside = if waiters.is_empty() { Vec::new() } else { inside() };
         match (waiters.iter().any(|pid| inside.contains(pid)), self.since) {
@@ -401,7 +406,7 @@ impl Queued {
 /// The processes that wait for the lock at `path` now, whether they know the
 /// line or not.
 pub fn waiters(path: &Path) -> Vec<u32> {
-    fs::metadata(path).map(|meta| named(&table(), meta.dev(), meta.ino(), true)).unwrap_or_default()
+    fs::metadata(path).map(|meta| named(meta.dev(), meta.ino(), true)).unwrap_or_default()
 }
 
 /// The process that holds the lock at `path` and started this one, itself
@@ -420,7 +425,7 @@ pub fn under(path: &Path) -> Option<Holder> {
 pub fn holder(path: &Path) -> Option<Holder> {
     let meta = fs::metadata(path).ok()?;
     let (dev, ino) = (meta.dev(), meta.ino());
-    let taker = named(&table(), dev, ino, false).into_iter().next()?;
+    let taker = named(dev, ino, false).into_iter().next()?;
     let holds = match held_by(taker, dev, ino) {
         // It runs, its descriptors its own or another user's to read.
         Some(true) | None => Some(taker),
@@ -440,8 +445,32 @@ fn processes() -> Vec<u32> {
     entries.flatten().filter_map(|entry| entry.file_name().to_str()?.parse().ok()).collect()
 }
 
-fn table() -> String {
-    fs::read_to_string("/proc/locks").unwrap_or_default()
+/// The kernel's table of locks, read for the locks on `file`. The kernel
+/// hands out a page of it a read, and a lock let go of between two reads
+/// moves each one after it up a place, past the reader: A table of several
+/// pages that does not name the file is read again.
+fn table(file: &str) -> String {
+    let mut table = String::new();
+    for _ in 0..TABLE_READS {
+        let pages = pages();
+        table = pages.concat();
+        if pages.len() < 2 || table.contains(file) {
+            break;
+        }
+    }
+    table
+}
+
+fn pages() -> Vec<String> {
+    let Ok(mut locks) = File::open("/proc/locks") else {
+        return Vec::new();
+    };
+    let mut page = vec![0; ROOM];
+    std::iter::from_fn(|| match locks.read(&mut page) {
+        Ok(0) | Err(_) => None,
+        Ok(n) => Some(String::from_utf8_lossy(&page[..n]).into_owned()),
+    })
+    .collect()
 }
 
 pub(crate) fn name_of(pid: u32) -> String {
@@ -458,7 +487,7 @@ fn above(file: &File) -> Option<Holder> {
     loop {
         let holds = match held_by(pid, dev, ino) {
             Some(holds) => holds,
-            None => takers.get_or_insert_with(|| named(&table(), dev, ino, false)).contains(&pid),
+            None => takers.get_or_insert_with(|| named(dev, ino, false)).contains(&pid),
         };
         if holds {
             return Some(Holder::of(pid));
@@ -486,17 +515,20 @@ fn held_by(pid: u32, dev: u64, ino: u64) -> Option<bool> {
 /// `dev` and `ino` name, where it holds one: None where its descriptors are
 /// not this process's to read.
 fn held_through(pid: u32, dev: u64, ino: u64) -> Option<Option<i32>> {
+    let denied = |e: &io::Error| e.kind() == io::ErrorKind::PermissionDenied;
     let entries = match fs::read_dir(format!("/proc/{pid}/fd")) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return None,
+        Err(e) if denied(&e) => return None,
         Err(_) => return Some(None),
     };
     for entry in entries.flatten() {
         // The link is followed, so this is the open file's own device and
-        // inode.
-        let same = fs::metadata(entry.path()).is_ok_and(|open| open.dev() == dev && open.ino() == ino);
-        if !same {
-            continue;
+        // inode. From a user namespace the kernel lists the descriptors of a
+        // process outside it and refuses each.
+        match fs::metadata(entry.path()) {
+            Ok(open) if open.dev() == dev && open.ino() == ino => {}
+            Err(e) if denied(&e) => return None,
+            _ => continue,
         }
         let info = Path::new("/proc").join(pid.to_string()).join("fdinfo").join(entry.file_name());
         let locked = fs::read_to_string(info).is_ok_and(|text| text.lines().any(|line| line.starts_with("lock:") && line.contains("FLOCK")));
@@ -510,12 +542,12 @@ fn held_through(pid: u32, dev: u64, ino: u64) -> Option<Option<i32>> {
 /// The processes the kernel's table of locks names on the file `dev` and
 /// `ino` name: Those that took a flock on it, or with `waiting` those that
 /// wait for one, which the table lists under the holder with an arrow.
-fn named(table: &str, dev: u64, ino: u64, waiting: bool) -> Vec<u32> {
+fn named(dev: u64, ino: u64, waiting: bool) -> Vec<u32> {
     // The device as the table writes it, major and minor in hex.
     let major = ((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0xfff);
     let minor = ((dev >> 12) & 0xffff_ff00) | (dev & 0xff);
     let file = format!("{major:02x}:{minor:02x}:{ino}");
-    table
+    table(&format!(" {file} "))
         .lines()
         .filter_map(|line| {
             // The line's number, an arrow on a waiter's, then the kind, two

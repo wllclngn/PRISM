@@ -348,6 +348,27 @@ fn a_wait_on_several_children_ends_at_the_first_to_end() {
     assert!(start.elapsed() < SEEN, "and a descriptor still ready ends the next at once");
 }
 
+/// A child's CPU time is the kernel's own count of it and whatever it started,
+/// as it runs and once it has ended.
+#[test]
+fn a_child_s_cpu_time_counts_what_it_started_and_stands_past_its_end() {
+    let spins = |seconds: &str| format!("timeout {seconds} sh -c 'while :; do :; done' & timeout {seconds} sh -c 'while :; do :; done'; wait");
+    let t0 = Instant::now();
+    let mut child = sh(&spins("0.4")).stdout(Output::Null).start().unwrap();
+    assert!(!child.ended_within(Duration::from_millis(200)));
+    let running = child.cpu().unwrap();
+    child.wait().unwrap();
+    let (ended, wall) = (child.cpu().unwrap(), t0.elapsed());
+    assert!(running >= Duration::from_millis(50) && ended > running, "two that spin, 0.2 s in and at their end: {running:?} {ended:?}");
+    assert!(ended >= Duration::from_millis(200) && ended <= 2 * wall + Duration::from_millis(50), "{ended:?} of {wall:?}");
+    assert_eq!(child.stop().signal, None);
+    assert_eq!(child.cpu(), Some(ended), "a second stop changes nothing of it");
+
+    let mut idle = Spawn::new(["sleep", "0.3"]).start().unwrap();
+    idle.wait().unwrap();
+    assert!(idle.cpu().unwrap() < Duration::from_millis(50));
+}
+
 #[test]
 fn a_detached_child_runs_on() {
     let c = Spawn::new(["sleep", "30"]).start().unwrap();

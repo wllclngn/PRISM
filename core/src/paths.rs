@@ -23,6 +23,14 @@ pub fn cache(home: &Path) -> PathBuf {
     home.join(".cache/prism")
 }
 
+/// The folders a project builds in where it builds outside its tree: What
+/// stands anywhere else is an install, a user's settings or nobody's to make
+/// again.
+pub fn build_roots(home: &Path) -> Vec<PathBuf> {
+    let cache = cache(home);
+    [Path::new(OLD_TREES), Path::new("/var/tmp")].into_iter().chain(cache.parent()).map(Path::to_path_buf).collect()
+}
+
 /// The box lock: One for every bench, guest and suite, so no two of them
 /// share the box.
 pub fn box_lock(home: &Path) -> PathBuf {

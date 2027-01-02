@@ -5,7 +5,7 @@
 mod common;
 
 use common::{fixture, program};
-use prism_capture::left::{Alive, LeftBehind, alive_now, left_behind};
+use prism_capture::left::{Alive, LeftBehind, alive_now, crashes_in, left_behind};
 
 /// PRISM's own process in the listings here, and one that waits in the line
 /// for the box.
@@ -135,4 +135,24 @@ fn what_is_alive_is_montauk_s_listing() {
     program(&montauk, "#!/bin/sh\necho '{\"processes\":[{\"pid\":1}]}'\n");
     let err = alive_now(montauk.as_os_str()).expect_err("a row without its keys");
     assert!(err.starts_with("montauk --processes: missing field"), "{err}");
+}
+
+/// What of a run crashed is each record of the journal whose process ran in a
+/// cgroup that run's PRISM made, a PRISM's under it among them: No other
+/// run's, no program's of the user's own and no line that is no record.
+#[test]
+fn a_run_s_crashes_are_the_journal_s_records_of_its_cgroups() {
+    let record = |pid: u32, name: &str, signal: &str, cgroup: &str| format!("{{\"COREDUMP_PID\":\"{pid}\",\"__CURSOR\":\"s=1\",\"COREDUMP_CGROUP\":\"{cgroup}\",\"COREDUMP_COMM\":\"{name}\",\"COREDUMP_SIGNAL_NAME\":\"{signal}\"}}");
+    let app = "/user.slice/user-1000.slice/user@1000.service/app.slice/app-kitty.scope";
+    let records = [
+        record(70, "sh", "SIGSEGV", &format!("{app}/prism-{OWN}-2")),
+        record(71, "node", "SIGABRT", &format!("{app}/prism-{OWN}-1/prism-3000-4")),
+        record(72, "other", "SIGSEGV", &format!("{app}/prism-{OWN}1-2")),
+        record(73, "chromium", "SIGTRAP", app),
+        "{\"COREDUMP_PID\":\"74\",\"COREDUMP_COMM\":[240,159]}".into(),
+        "-- No entries --".into(),
+    ];
+    let found: Vec<(String, String, String)> = crashes_in(&records.join("\n"), OWN).into_iter().map(|crash| (crash.pid, crash.name, crash.signal)).collect();
+    let crash = |pid: &str, name: &str, signal: &str| (pid.to_string(), name.to_string(), signal.to_string());
+    assert_eq!(found, [crash("70", "sh", "SIGSEGV"), crash("71", "node", "SIGABRT")]);
 }

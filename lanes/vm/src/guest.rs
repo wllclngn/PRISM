@@ -51,10 +51,10 @@ const IMAGE_KEYS: [&str; 4] = ["disk", "packages", "steps", "rebooted"];
 const KERNEL_KEYS: [&str; 3] = ["image", "initramfs", "append"];
 const MACHINE_KEYS: [&str; 9] = ["memory", "cpus", "sockets", "cores", "threads", "ports", "channels", "pin", "qemu"];
 const DISK_KEYS: [&str; 6] = ["name", "size", "keep", "fresh", "fs", "iops"];
-const RUN_KEYS: [&str; 9] = ["root", "network", "bound", "stall", "env", "into", "push", "pull", "qemu"];
+const RUN_KEYS: [&str; 10] = ["root", "network", "bound", "stall", "env", "into", "push", "keep", "pull", "qemu"];
 /// What of [run] reaches into a guest, which one that boots a kernel has
 /// none of.
-const REACHES: [&str; 6] = ["root", "network", "env", "into", "push", "pull"];
+const REACHES: [&str; 7] = ["root", "network", "env", "into", "push", "keep", "pull"];
 /// The options PRISM gives the machine itself, which a file's own may not
 /// give again.
 const OWN_OPTIONS: [&str; 12] =
@@ -72,10 +72,8 @@ pub struct Mkfs {
     pub package: &'static str,
 }
 
-const MKFS: [Mkfs; 2] = [
-    Mkfs { fs: "ext4", tool: "mkfs.ext4", words: &["-F", "-q"], package: "e2fsprogs" },
-    Mkfs { fs: "xfs", tool: "mkfs.xfs", words: &["-f", "-q"], package: "xfsprogs" },
-];
+pub(crate) const EXT4: Mkfs = Mkfs { fs: "ext4", tool: "mkfs.ext4", words: &["-F", "-q"], package: "e2fsprogs" };
+const MKFS: [Mkfs; 2] = [EXT4, Mkfs { fs: "xfs", tool: "mkfs.xfs", words: &["-f", "-q"], package: "xfsprogs" }];
 
 /// What makes the file system `fs`, where PRISM makes it.
 pub fn mkfs(fs: &str) -> Option<&'static Mkfs> {
@@ -229,7 +227,7 @@ pub struct Disk {
     pub iops: i64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Run {
     /// The command starts as root, where it otherwise starts as the image's
     /// own user.
@@ -249,6 +247,8 @@ pub struct Run {
     pub into: String,
     /// The trees pushed in, each a path on the host.
     pub push: Vec<PathBuf>,
+    /// The folders of the guest kept from run to run, each by its path there.
+    pub keep: Vec<String>,
     /// What comes back, each a path in the guest.
     pub pull: Vec<String>,
     /// The options a run's boot takes after the machine's own, in QEMU's
@@ -542,6 +542,7 @@ fn run_of(raw: &Table, dir: &Path, home: &Path, kernel: bool) -> Result<Run, Str
                 path => Ok(dir.join(path)),
             })
             .collect::<Result<_, _>>()?,
+        keep: s.list("keep")?.iter().map(|path| kept_folder(path).map_err(|why| format!("[run] keep holds {why}"))).collect::<Result<_, _>>()?,
         pull: s.list("pull")?.iter().map(|path| path.trim_end_matches('/').to_string()).collect(),
         qemu,
         given,
@@ -563,6 +564,14 @@ fn run_of(raw: &Table, dir: &Path, home: &Path, kernel: bool) -> Result<Run, Str
         }
     }
     Ok(run)
+}
+
+/// The folder of the guest at `path`, for a run to keep: Its path from the
+/// root, as nothing but that folder is named by.
+pub fn kept_folder(path: &str) -> Result<String, String> {
+    let folder = path.trim_end_matches('/');
+    let plain = folder.strip_prefix('/').is_some_and(|rest| rest.split('/').all(|part| !["", ".", ".."].contains(&part)));
+    if plain { Ok(folder.to_string()) } else { Err(format!("\"{path}\": A folder of the guest, by its path from the root")) }
 }
 
 /// The steps of a provision, each what runs in the guest as the image's own
@@ -626,9 +635,11 @@ pub const JOURNAL_FILE: &str = "journal.txt";
 
 /// The words that reach the guest as its image's own user: ssh by PRISM's
 /// key on the forwarded port, with nothing of the user's own configuration
-/// and no host key kept, since every boot is a new host there. With
-/// `terminal` it is a session to type in.
-pub fn ssh(key: &Path, port: u16, terminal: bool) -> Vec<OsString> {
+/// and no host key kept, since every boot is a new host there. The guest's
+/// own 127.0.0.1:`reach` is the host's for as long as the session lasts, by
+/// this connection of the host's: The guest opens none, and its firewall
+/// stays as it is. With `terminal` it is a session to type in.
+pub fn ssh(key: &Path, port: u16, reach: Option<u16>, terminal: bool) -> Vec<OsString> {
     let mut words: Vec<OsString> = vec!["ssh".into(), "-F".into(), "/dev/null".into(), "-i".into(), key.into(), "-p".into(), port.to_string().into()];
     let options = [
         "StrictHostKeyChecking=no",
@@ -641,6 +652,9 @@ pub fn ssh(key: &Path, port: u16, terminal: bool) -> Vec<OsString> {
     ];
     for option in options {
         words.extend(["-o".into(), option.into()]);
+    }
+    if let Some(reach) = reach {
+        words.extend(["-o".into(), "ExitOnForwardFailure=yes".into(), "-R".into(), format!("127.0.0.1:{reach}:127.0.0.1:{reach}").into()]);
     }
     if terminal {
         words.push("-t".into());
@@ -657,6 +671,8 @@ pub struct Boot<'a> {
     pub disk: &'a Path,
     /// The files of the disks that outlive runs, in the file's order.
     pub kept: &'a [PathBuf],
+    /// The file of the disk a run keeps things on, where it keeps any.
+    pub keep: Option<&'a Path>,
     /// Where the console, the serial ports and QEMU's own output land, and
     /// what {run} names in the file's own options.
     pub folder: &'a Path,
@@ -772,6 +788,10 @@ impl Guest {
         let mut words: Vec<String> = ["qemu-system-x86_64", "-enable-kvm", "-cpu", "host", "-m", &m.memory, "-smp", &self.smp()].map(String::from).to_vec();
         for disk in std::iter::once(boot.disk).chain(boot.kept.iter().map(PathBuf::as_path)) {
             words.extend(["-drive".into(), format!("file={},if=virtio,format=qcow2", comma(disk))]);
+        }
+        // After the file's own, whose steps may name each by its place.
+        if let Some(disk) = boot.keep {
+            words.extend(["-drive".into(), format!("file={},if=virtio,format=raw,discard=unmap", comma(disk))]);
         }
         words.extend(["-nic".into(), format!("user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:{}-:22", boot.ssh_port)]);
         words.extend(["-display".into(), "none".into()]);

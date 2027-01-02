@@ -7,15 +7,19 @@
 //! past it under that name, the programs alone, and a program found in
 //! either says which tree it was built from.
 
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, DirBuilder};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
+use std::str::Lines;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use prism_core::child::Captured;
+use prism_core::tree::{self, Entry, Stands, copied, stands};
 use prism_core::user::{self, User};
 use prism_core::{paths, sha256, tools};
+
+use crate::built;
 
 /// The file an old tree and a build kept of one hold of themselves.
 pub const RECORD: &str = ".prism-old";
@@ -38,15 +42,6 @@ pub struct Made {
     pub tree: String,
 }
 
-/// One file of a tree: Its content's digest, or its target's where it is a
-/// link, and its mode, 644, 755 or link.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Entry {
-    pub digest: String,
-    pub mode: String,
-    pub path: String,
-}
-
 /// An old tree, or a build kept of one, as its record reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Old {
@@ -59,15 +54,16 @@ pub struct Old {
     pub files: Vec<Entry>,
 }
 
-/// What a project is called: Its folder's own name in lowercase, of
-/// letters, digits, '-', '_' and '.'.
-pub fn project(folder: &Path) -> Result<String, String> {
+/// What a project's old tree is called by: The project's name where its
+/// suite file gives it one, else its folder's own, in lowercase, of letters,
+/// digits, '-', '_' and '.'.
+pub fn project(folder: &Path, named: Option<&str>) -> Result<String, String> {
     let real = fs::canonicalize(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-    let name = real.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let name = named.map(String::from).or_else(|| Some(real.file_name()?.to_string_lossy().into_owned())).unwrap_or_default().to_lowercase();
     let plain = !name.is_empty() && !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
     match plain {
         true => Ok(name),
-        false => Err(format!("{}: a project's folder is named in letters, digits, '-', '_' and '.'", real.display())),
+        false => Err(format!("{}: an old tree is named in letters, digits, '-', '_' and '.', and {name:?} is the project's name: project = \"NAME\" in its tests/suite.toml gives it one", real.display())),
     }
 }
 
@@ -82,49 +78,17 @@ pub fn kept_under(home: &Path, project: &str) -> PathBuf {
     paths::old_kept(home).join(project)
 }
 
-/// What git answered `what` with.
-fn said(what: &str, out: io::Result<Captured>) -> Result<String, String> {
-    let out = out.map_err(|e| format!("git did not run: {e}"))?;
-    if out.ended.code != Some(0) {
-        return Err(format!("git {what} {}: {}", out.ended, String::from_utf8_lossy(&out.stderr).trim()));
-    }
-    String::from_utf8(out.stdout).map_err(|_| format!("git {what}: a path that is not UTF-8 goes in no record"))
-}
+pub(crate) const NOT_UTF8: &str = "a path that is not UTF-8 goes in no record";
 
-/// The files of `folder` as git sees them, tracked or not, without what it
-/// ignores: Each a path from the folder.
-fn seen(folder: &Path, me: &User) -> Result<Vec<String>, String> {
-    let listed = said("ls-files", tools::git(folder, &["ls-files", "-co", "--exclude-standard", "-z"], me).answer())?;
-    Ok(listed.split('\0').filter(|n| !n.is_empty()).map(String::from).collect())
+/// What git answered `what` with, as text.
+fn said(what: &str, out: io::Result<Captured>) -> Result<String, String> {
+    String::from_utf8(tools::answered(what, out)?).map_err(|_| format!("git {what}: {NOT_UTF8}"))
 }
 
 /// Whether `name` is a path that stays in the folder it is joined to.
-fn inside(name: &str) -> bool {
-    !name.is_empty() && Path::new(name).components().all(|c| matches!(c, Component::Normal(_)))
-}
-
-/// What stands at a path of a tree.
-enum Stands {
-    /// A file or a link, as a record lists it.
-    File(Entry),
-    /// A folder: Where git names one, a repository of its own.
-    Folder,
-    Nothing,
-}
-
-fn stands(at: &Path, path: &str) -> io::Result<Stands> {
-    let full = at.join(path);
-    let Ok(meta) = fs::symlink_metadata(&full) else { return Ok(Stands::Nothing) };
-    let (digest, mode) = if meta.file_type().is_symlink() {
-        (sha256::hex(fs::read_link(&full)?.as_os_str().as_encoded_bytes()), "link")
-    } else if meta.is_file() {
-        (sha256::hex_of_file(&full)?, if meta.permissions().mode() & 0o111 != 0 { "755" } else { "644" })
-    } else if meta.is_dir() {
-        return Ok(Stands::Folder);
-    } else {
-        return Ok(Stands::Nothing);
-    };
-    Ok(Stands::File(Entry { digest, mode: mode.to_string(), path: path.to_string() }))
+pub(crate) fn inside(name: impl AsRef<Path>) -> bool {
+    let name = name.as_ref();
+    !name.as_os_str().is_empty() && name.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
 fn line(e: &Entry) -> String {
@@ -138,44 +102,56 @@ pub fn tree_digest(files: &[Entry]) -> String {
     sha256::hex(sorted.into_iter().map(line).collect::<String>().as_bytes())
 }
 
+/// What a record of `kind` opens with: What its tree was made from.
+pub(crate) fn head(kind: &str, m: &Made) -> String {
+    format!("{HEAD}\nkind {kind}\nfrom {}\nwhen {}\ncommit {}\ndirty {}\ntree {}\n", m.from.display(), m.when, m.commit, u8::from(m.dirty), m.tree)
+}
+
+/// The kind of the record `text`, what its tree was made from and the lines
+/// after that: None for what is no record.
+pub(crate) fn opened(text: &str) -> Option<(&str, Made, Lines<'_>)> {
+    let mut lines = text.lines();
+    if lines.next() != Some(HEAD) {
+        return None;
+    }
+    let mut field = |name: &str| lines.next()?.strip_prefix(name)?.strip_prefix(' ');
+    let kind = field("kind")?;
+    let from = PathBuf::from(field("from")?);
+    let when = field("when")?.parse().ok()?;
+    let commit = field("commit")?.to_string();
+    let dirty = field("dirty")? == "1";
+    let tree = field("tree")?.to_string();
+    Some((kind, Made { from, when, commit, dirty, tree }, lines))
+}
+
 fn written(old: &Old) -> String {
-    let m = &old.made;
-    let kind = if old.kept { "kept" } else { "tree" };
-    let mut text = format!("{HEAD}\nkind {kind}\nfrom {}\nwhen {}\ncommit {}\ndirty {}\ntree {}\n", m.from.display(), m.when, m.commit, u8::from(m.dirty), m.tree);
+    let mut text = head(if old.kept { "kept" } else { "tree" }, &old.made);
     text.extend(old.files.iter().map(line));
     text
 }
 
-/// The old tree or kept build that stands in `at`, by its record.
+/// The old tree or kept build that stands in `at`, by its record: None that
+/// lists a file outside it is one.
 pub fn read_record(at: &Path) -> Result<Old, String> {
     let path = at.join(RECORD);
     let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let wrong = || format!("{} is no record of an old tree", path.display());
-    let mut lines = text.lines();
-    if lines.next() != Some(HEAD) {
-        return Err(wrong());
-    }
-    let mut field = |name: &str| lines.next().and_then(|l| l.strip_prefix(name)).and_then(|l| l.strip_prefix(' ')).map(String::from).ok_or_else(wrong);
-    let kept = match field("kind")?.as_str() {
+    let (kind, made, lines) = opened(&text).ok_or_else(wrong)?;
+    let kept = match kind {
         "tree" => false,
         "kept" => true,
         _ => return Err(wrong()),
     };
-    let from = PathBuf::from(field("from")?);
-    let when = field("when")?.parse().map_err(|_| wrong())?;
-    let commit = field("commit")?;
-    let dirty = field("dirty")? == "1";
-    let tree = field("tree")?;
     let files = lines
         .map(|l| {
             let mut parts = l.splitn(3, ' ');
             match (parts.next(), parts.next(), parts.next()) {
-                (Some(digest), Some(mode), Some(path)) => Ok(Entry { digest: digest.into(), mode: mode.into(), path: path.into() }),
+                (Some(digest), Some(mode), Some(path)) if inside(path) => Ok(Entry { digest: digest.into(), mode: mode.into(), path: path.into() }),
                 _ => Err(wrong()),
             }
         })
         .collect::<Result<Vec<Entry>, String>>()?;
-    Ok(Old { at: at.to_path_buf(), kept, made: Made { from, when, commit, dirty, tree }, files })
+    Ok(Old { at: at.to_path_buf(), kept, made, files })
 }
 
 /// What stands where a project's old tree goes.
@@ -250,17 +226,12 @@ fn begun(at: &Path, me: &User) -> Result<(), String> {
     above.and_then(|()| DirBuilder::new().mode(0o755).create(at)).and_then(|()| user::give(at, Some(me))).map_err(|e| format!("{}: {e}", at.display()))
 }
 
-/// Copy the file or link at `from` to `to`, its mode and its time kept.
-fn copied(from: &Path, to: &Path) -> io::Result<()> {
-    if let Some(dir) = to.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let meta = fs::symlink_metadata(from)?;
-    if meta.file_type().is_symlink() {
-        return symlink(fs::read_link(from)?, to);
-    }
-    fs::copy(from, to)?;
-    File::options().write(true).open(to)?.set_modified(meta.modified()?)
+/// The commit the repository of `folder` stands at, empty with none yet, and
+/// whether the folder holds work it has not committed.
+pub(crate) fn repository(folder: &Path, me: &User) -> Result<(String, bool), String> {
+    let commit = said("rev-parse", tools::git(folder, &["rev-parse", "--verify", "--quiet", "HEAD"], me).answer()).map(|c| c.trim().to_string()).unwrap_or_default();
+    let dirty = !said("status", tools::git(folder, &["status", "--porcelain", "--", "."], me).answer())?.trim().is_empty();
+    Ok((commit, dirty))
 }
 
 /// Make `folder`'s old tree at `at`, `me`'s: Every file git sees there and
@@ -272,20 +243,24 @@ fn copied(from: &Path, to: &Path) -> io::Result<()> {
 pub fn make(folder: &Path, at: &Path, with: &[String], me: &User) -> Result<(Old, Vec<String>), String> {
     let folder = fs::canonicalize(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     free(at, me)?;
-    let mut names = seen(&folder, me)?;
+    let text = |name: PathBuf| name.into_os_string().into_string().map_err(|_| format!("git ls-files: {NOT_UTF8}"));
+    let mut names = tree::seen(&folder, me)?.into_iter().map(text).collect::<Result<Vec<String>, String>>()?;
     names.extend(extras(&folder, with)?);
     names.sort();
     names.dedup();
     recordable(&folder, &names)?;
-    let commit = said("rev-parse", tools::git(&folder, &["rev-parse", "--verify", "--quiet", "HEAD"], me).answer()).map(|c| c.trim().to_string()).unwrap_or_default();
-    let dirty = !said("status", tools::git(&folder, &["status", "--porcelain", "--", "."], me).answer())?.trim().is_empty();
+    let (commit, dirty) = repository(&folder, me)?;
     let copy = || -> Result<(Old, Vec<String>), String> {
         let (mut files, mut folders) = (Vec::with_capacity(names.len()), Vec::new());
         for name in &names {
             let theirs = match stands(&folder, name).map_err(|e| format!("{}: {e}", folder.join(name).display()))? {
                 Stands::File(theirs) => theirs,
+                // A folder in the place of a file git still tracks is none of
+                // its own: Its files are listed beside it.
                 Stands::Folder => {
-                    folders.push(name.clone());
+                    if !names.iter().any(|other| other != name && Path::new(other).starts_with(name)) {
+                        folders.push(name.clone());
+                    }
                     continue;
                 }
                 // A file git lists and the folder no longer holds is no part
@@ -482,7 +457,7 @@ impl Old {
     /// that leaves it empty.
     pub fn remove(self) -> Result<(), String> {
         if !self.kept {
-            return fs::remove_dir_all(&self.at).map_err(|e| format!("{}: {e}", self.at.display()));
+            return tree::remove(&self.at).map_err(|e| format!("{}: {e}", self.at.display()));
         }
         for name in self.files.iter().map(|f| f.path.as_str()).chain([RECORD]) {
             let _ = fs::remove_file(self.at.join(name));
@@ -506,17 +481,18 @@ pub fn of_program(path: &Path) -> Option<Old> {
 }
 
 /// The build the program at `path` is: Its digest, and the tree it was
-/// built in. That is None where it stands in no tree PRISM made, and why
-/// where the one it stands in does not vouch for it or stands in a folder
-/// that is not `me`'s to trust.
-pub fn build_of(path: &Path, me: &User) -> io::Result<(String, Result<Option<Made>, String>)> {
+/// built from, the one PRISM made that it stands in or what `builds` holds
+/// of a build PRISM ran. That is None where neither is, and why where the
+/// tree it stands in does not vouch for it or a folder is not `me`'s to
+/// trust.
+pub fn build_of(path: &Path, builds: &Path, me: &User) -> io::Result<(String, Result<Option<Made>, String>)> {
     let binary = sha256::hex_of_file(path)?;
     let tree = match of_program(path) {
         Some(old) => match user::not_held(&old.at, Some(me)) {
             Some(why) => Err(why),
             None => old.vouches(path).map(|()| Some(old.made)),
         },
-        None => Ok(None),
+        None => built::of_digest(&binary, builds, me),
     };
     Ok((binary, tree))
 }

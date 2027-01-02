@@ -11,6 +11,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use prism_bench::spec::NARROW;
 use prism_bench::{self as pb, Cell, Context, Kept, Unread, UnreadCell, UnreadDraw};
@@ -178,6 +179,11 @@ fn drawn(p: &Pass, cell: &Cell, ctx: &Context, at: &Path, nth: usize, title: &st
     Ok(Some(d))
 }
 
+/// How many milliseconds ago `began` was.
+fn millis(began: Instant) -> Option<u64> {
+    u64::try_from(began.elapsed().as_millis()).ok()
+}
+
 /// The pass, kept under the folder asked for: An error is one that could
 /// not start, or could not be kept.
 fn pass(a: &Asked) -> Result<(), String> {
@@ -266,7 +272,9 @@ fn pass(a: &Asked) -> Result<(), String> {
                     true => (of_cell.join(format!("draw-{}", k + 1)), format!("{title}, draw {}/{iterations}", k + 1)),
                     false => (of_cell.join("draw"), title.clone()),
                 };
-                let Some(d) = drawn(&p, cell, &ctx, &at, nth, &title, &mut up)? else { break };
+                let began = Instant::now();
+                let Some(mut d) = drawn(&p, cell, &ctx, &at, nth, &title, &mut up)? else { break };
+                d.ran.took_ms = millis(began);
                 nth += 1;
                 let gone = d.ran.gone.clone();
                 uc.draws.push(d);
@@ -288,6 +296,7 @@ fn pass(a: &Asked) -> Result<(), String> {
         for it in 0..iterations {
             log::info(format!("{title}, iteration {}/{iterations}", it + 1));
             let dir = of_cell.join((it + 1).to_string());
+            let began = Instant::now();
             let (run, read) = match pb::rest(cell, &mut up.asked(&sx, &label)) {
                 Ok(()) => {
                     let reading = maps::start(&cell.mapped(&a.maps), &sx, &dir, None, &title);
@@ -300,7 +309,7 @@ fn pass(a: &Asked) -> Result<(), String> {
                 log::error(format!("{title}: {f}"));
             }
             let gone = up.gone(&sx);
-            uc.iterations.push(Kept::of(&run, &dir, root, gone.clone())?.with_maps(&read, root)?);
+            uc.iterations.push(Kept { took_ms: millis(began), ..Kept::of(&run, &dir, root, gone.clone())?.with_maps(&read, root)? });
             if let Some(why) = gone {
                 log::error(format!("EJECTED: {label} {why}"));
                 kept.ejected = Some(why);

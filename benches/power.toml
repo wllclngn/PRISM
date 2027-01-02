@@ -9,7 +9,8 @@
 # The iterations rotate: Each is a pass over the field, each arm loaded once
 # in it and the order turned by one each pass, so no arm always runs on a box
 # the arm before it warmed. Each reading is the mean over the iterations with
-# its spread.
+# its spread. The idle floor alone takes a recorded draw, ahead of its timed
+# runs and in none of their readings.
 
 name = "power"
 title = "POWER"
@@ -90,12 +91,19 @@ digits = 1
 help = "the hottest CPU sensor's mean over the run, montauk's thermal collector (C)"
 
 # IDLE FLOOR: Nothing but a 30-second sleep, where a restless scheduler keeps
-# cores out of their deepest idle state and the package draws more.
+# cores out of their deepest idle state and the package draws more. Its draw
+# records every CPU going idle and leaving it, so a difference in watts has
+# the wakes behind it on disk.
 
 [[cell]]
 name = "idle_floor"
 title = "IDLE FLOOR"
 rest = 30
+
+[cell.trace]
+pattern = "prism-,{scheduler}"
+sched_detail = true
+drain = true
 
 [[cell.phase]]
 name = "run"
@@ -190,3 +198,31 @@ pool = "mean"
 digits = 1
 better = "higher"
 help = "the p99 frame time as frames a second"
+
+# THE RECORDED DRAW: What montauk reads of the idle floor's capture. An idle
+# period runs from a CPU's going idle to its leaving idle, the CPU montauk
+# itself runs on counted with the rest.
+
+[[draw_reading]]
+name = "idle_exits"
+label = "IDLE EXITS"
+query = ["--select", "sched.cpu_idle", "--where", "sub_idx=1", "--pair", "cpu_idle", "--pair-where", "sub_idx=0", "--by", "cpu"]
+stat = "n"
+help = "how many times a CPU left idle, over every CPU"
+
+[[draw_reading]]
+name = "idle_period_ms"
+label = "IDLE PERIOD P50"
+query = ["--select", "sched.cpu_idle", "--where", "sub_idx=1", "--pair", "cpu_idle", "--pair-where", "sub_idx=0", "--by", "cpu"]
+stat = "p50"
+scale = 1e-6
+unit = "ms"
+digits = 2
+help = "how long a CPU stayed idle before it left, p50 (ms)"
+
+[[draw_reading]]
+name = "completeness"
+label = "CAPTURE COMPLETENESS"
+capture = "capture_completeness"
+digits = 3
+help = "share of the offered events the capture kept"

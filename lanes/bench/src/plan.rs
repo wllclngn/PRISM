@@ -4,8 +4,11 @@
 //! for a process lasts as long as that process takes, so a length is two
 //! numbers, the least the file allows and the most. What the file gives no
 //! length is in neither: A scheduler's own start and stop, the CPUs a width
-//! takes offline, montauk's start and its reports, and a calibration.
+//! takes offline, montauk's start and its reports, and a calibration. What
+//! each cell took as it last ran stands beside them, montauk's part of a
+//! draw in it.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use crate::spec::{Bench, Cell, NARROW, Order, Phase, gives};
@@ -74,6 +77,15 @@ impl Cell {
     }
 }
 
+/// What one run of a cell took as it last ran at a width, in seconds: A timed
+/// run and a recorded draw, each with its rest and what read it. None where
+/// no run says.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Took {
+    pub timed: Option<f64>,
+    pub draw: Option<f64>,
+}
+
 /// What a plan is asked of.
 pub struct Ask<'a> {
     pub bench: &'a Bench,
@@ -91,6 +103,8 @@ pub struct Ask<'a> {
     pub draws: bool,
     /// Seconds a recording runs on once its draw ends.
     pub quiet: f64,
+    /// What each cell took as it last ran at each width, where one did.
+    pub took: &'a BTreeMap<(String, usize), Took>,
 }
 
 /// One cell at one width.
@@ -109,6 +123,10 @@ pub struct At {
     pub draw: Option<Span>,
     /// Whether the width is too narrow for the draw it would take.
     pub narrow: bool,
+    /// What it took as it last ran at the width: Nothing of a cell that runs
+    /// what the command line gives it, whose last run was of other work, nor
+    /// of one that ended sooner than the file now allows.
+    pub took: Took,
 }
 
 /// One arm at one width.
@@ -123,6 +141,10 @@ pub struct Row {
     pub draws: usize,
     pub timed: usize,
     pub span: Span,
+    /// About how many seconds it lasts, each run as long as its cell last
+    /// took at the width or as its file fixes: None where either is not
+    /// known of every run.
+    pub about: Option<f64>,
 }
 
 /// A run, as planned.
@@ -139,6 +161,12 @@ impl Plan {
     pub fn span(&self) -> Span {
         self.rows.iter().fold(Span::NONE, |sum, row| sum.then(row.span))
     }
+
+    /// About how many seconds the whole run lasts: None where that is not
+    /// known of every row.
+    pub fn about(&self) -> Option<f64> {
+        self.rows.iter().map(|row| row.about).sum()
+    }
 }
 
 /// The words of `a` with each scaled number's value at a width of `cpus`.
@@ -154,13 +182,19 @@ fn at(a: &Ask, cell: &Cell, cpus: usize, vars: &[(String, String)]) -> At {
     let narrow = load == Some(None);
     let sits_out = cell.sits_out(cpus, vars, a.draws).or_else(|| (cell.draw_only && narrow).then(|| NARROW.to_string()));
     let quiet = Span::of(if cell.starts() { a.quiet } else { 0.0 });
+    let timed = (!cell.draw_only).then(|| rest.then(run));
+    let draw = load.flatten().map(|load| rest.then(cell.span(load, vars)).then(quiet));
+    let given = cell.needs.is_some() || cell.phases.iter().any(|p| p.needs.is_some());
+    let last = a.took.get(&(cell.name.clone(), cpus)).copied().filter(|_| !given).unwrap_or_default();
+    let allowed = |took: Option<f64>, span: Option<Span>| took.zip(span).filter(|(took, span)| *took >= span.least).map(|(took, _)| took);
     At {
         cell: cell.name.clone(),
         sits_out,
         run,
-        timed: (!cell.draw_only).then(|| rest.then(run)),
-        draw: load.flatten().map(|load| rest.then(cell.span(load, vars)).then(quiet)),
+        timed,
+        draw,
         narrow,
+        took: Took { timed: allowed(last.timed, timed), draw: allowed(last.draw, draw) },
     }
 }
 
@@ -169,28 +203,34 @@ fn at(a: &Ask, cell: &Cell, cpus: usize, vars: &[(String, String)]) -> At {
 /// recorded draws, then its timed runs, held as long as the bench's [arm]
 /// holds a load.
 fn pass(a: &Ask, here: &[At], its: Range<usize>, loads: bool, primed: &mut Vec<String>, row: &mut Row) {
-    let mut span = Span::of(if loads { a.settle } else { 0.0 });
+    let settle = if loads { a.settle } else { 0.0 };
+    let (mut span, mut about) = (Span::of(settle), Some(settle));
+    let mut runs = |one: Span, took: Option<f64>, times: usize| {
+        span = span.then(one.times(times));
+        if times > 0 {
+            about = about.zip(took.or(one.fixed().then_some(one.least))).map(|(sum, took)| sum + took * times as f64);
+        }
+    };
     for (cell, at) in a.cells.iter().zip(here).filter(|(_, at)| at.sits_out.is_none()) {
         if cell.primed && !primed.contains(&cell.name) {
             primed.push(cell.name.clone());
             row.primed += 1;
-            span = span.then(at.run);
+            runs(at.run, at.took.timed.map(|took| took - cell.rest.unwrap_or(0.0)), 1);
         }
         if let Some(draw) = at.draw {
             let draws = if cell.draw_only { its.len() } else { usize::from(its.start == 0) };
             row.draws += draws;
-            span = span.then(draw.times(draws));
+            runs(draw, at.took.draw, draws);
         }
         if let Some(timed) = at.timed {
             row.timed += its.len();
-            span = span.then(timed.times(its.len()));
+            runs(timed, at.took.timed, its.len());
         }
     }
     row.loads += usize::from(loads);
-    row.span = row.span.then(match a.bench.arm.as_ref().and_then(|arm| arm.hold).filter(|_| loads) {
-        Some(hold) => span.no_less_than(hold),
-        None => span,
-    });
+    let hold = a.bench.arm.as_ref().and_then(|arm| arm.hold).filter(|_| loads).unwrap_or(0.0);
+    row.span = row.span.then(span.no_less_than(hold));
+    row.about = row.about.zip(about).map(|(sum, about)| sum + about.max(hold));
 }
 
 /// The run `a` asks for. A bench in its arms' order loads each arm once a
@@ -206,7 +246,7 @@ pub fn plan(a: &Ask) -> Plan {
         let mut at_width: Vec<Row> = a
             .arms
             .iter()
-            .map(|(arm, _)| Row { cores, arm: arm.clone(), loads: 0, primed: 0, draws: 0, timed: 0, span: Span::NONE })
+            .map(|(arm, _)| Row { cores, arm: arm.clone(), loads: 0, primed: 0, draws: 0, timed: 0, span: Span::NONE, about: (!a.took.is_empty()).then_some(0.0) })
             .collect();
         match a.order {
             Order::Arm => {

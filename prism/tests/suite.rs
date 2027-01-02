@@ -7,6 +7,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::{PRISM, on_its_own, text};
@@ -159,7 +160,7 @@ fn mixed(dir: &Path) {
         step("build", "echo built", "box = \"hold\""),
         step("card", "echo card", "held = \"it ends the session\""),
     ];
-    project(dir, "one", &format!("env = {{ WHERE = \"{{beside}}\" }}\n{}", one.concat()));
+    project(dir, "one", &format!("env = {{ WHERE = \"{{beside}}\" }}\nwrites = {{ \"/tmp/one-build\" = \"build\", \"/var/tmp/one-*\" = false }}\n{}", one.concat()));
     project(dir, "two", &[step("suite", "echo suite", "after = [\"one:build\", \"three:guest\"]\nbox = \"wait\""), step("media", "echo media", "bench = \"it loads the box\"")].concat());
 }
 
@@ -196,6 +197,10 @@ two:suite: one:build, three:guest, which no project here holds
 RUNS ONLY WHERE NAMED
 one:card: held, it ends the session
 two:media: bench, it loads the box
+
+WRITES
+one: /tmp/one-build, made again by build
+one: /var/tmp/one-*, which no step makes again
 "
         )
     );
@@ -324,8 +329,8 @@ fn a_runs_json_is_one_document_on_stdout_alone() {
     assert!(doc.contains("],\"untested\":[\"gone:step\"],\"report\":\"/"), "{doc}");
     // What ran beside the steps is the box's own: A share, and no program
     // where the case's PATH holds no sublimation to name one.
-    let beside = doc.rsplit_once(".log\",\"held\":false,\"other_work_pct\":").and_then(|(_, rest)| rest.strip_suffix(",\"beside\":[],\"left\":null}\n"));
-    assert!(beside.is_some_and(|share| share.parse::<f64>().is_ok()), "{doc}");
+    let beside = doc.rsplit_once(".log\",\"held\":false,\"other_work_pct\":").and_then(|(_, rest)| rest.split_once(",\"beside\":[],\"left\":null,\"added\":["));
+    assert!(beside.is_some_and(|(share, _)| share.parse::<f64>().is_ok()) && doc.ends_with("}\n"), "{doc}");
     assert!(text(&out.stderr).contains("PRISM SUITE\n"), "the log and the report are on stderr");
 }
 
@@ -337,22 +342,22 @@ fn a_runs_report_names_a_program_that_spins_beside_its_steps() {
     let dir = fixture("beside");
     common::link(&dir.join("empty"), "sublimation");
     let x = project(&dir, "x", &step("waits", "/usr/bin/sleep 0.5", ""));
-    let _spins = common::Spinner::start(&dir, "spins-for-suite", 2);
+    let _spins = common::Spinner::start(&dir, "spins-for-suite");
     let out = suite(&dir, &["run", &x]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stdout));
     let stdout = text(&out.stdout);
     let report = stdout.split_once("PRISM SUITE\n").map(|(_, report)| report).unwrap_or_else(|| panic!("{stdout}"));
     let head: Vec<&str> = report.lines().take_while(|line| !line.is_empty()).collect();
-    let said = head.last().and_then(|line| line.strip_prefix("OTHER WORK:  ")).unwrap_or_else(|| panic!("the head's last fact: {report}"));
+    let said = head.iter().find_map(|line| line.strip_prefix("OTHER WORK:  ")).unwrap_or_else(|| panic!("{report}"));
     let (all, spun) = common::beside(said, "spins-for-suite");
-    assert!(spun >= 10.0 && all >= 10.0, "two of it spin beside a step that sleeps: {said}");
+    assert!(spun >= 10.0 && all >= 10.0, "it spins beside a step that sleeps: {said}");
     let doc = text(&suite(&dir, &["run", "--json", &x]).stdout);
-    assert!(doc.contains(",\"held\":true,\"other_work_pct\":") && doc.contains("{\"comm\":\"spins-for-suite\",\"cpu_pct\":") && doc.ends_with("}],\"left\":null}\n"), "{doc}");
+    assert!(doc.contains(",\"held\":true,\"other_work_pct\":") && doc.contains("{\"comm\":\"spins-for-suite\",\"cpu_pct\":") && doc.contains("}],\"left\":null,\"added\":["), "{doc}");
 }
 
-/// A run's report says what its steps left behind as the last fact of its
-/// head, what montauk reads alive as the steps end and did not as the first
-/// began, and its document holds the same.
+/// A run's report says what its steps left behind, what montauk reads alive
+/// as the steps end and did not as the first began, and its document holds
+/// the same.
 #[test]
 fn a_runs_report_names_what_its_steps_left_behind() {
     let dir = fixture("left");
@@ -364,14 +369,87 @@ fn a_runs_report_names_what_its_steps_left_behind() {
     let stdout = text(&out.stdout);
     let report = stdout.split_once("PRISM SUITE\n").map(|(_, report)| report).unwrap_or_else(|| panic!("{stdout}"));
     let head: Vec<&str> = report.lines().take_while(|line| !line.is_empty()).collect();
-    assert_eq!(head.last(), Some(&"LEFT BEHIND: serve (pid 4242), asleep under systemd for 1m 15s"), "{report}");
+    assert!(head.contains(&"LEFT BEHIND: serve (pid 4242), asleep under systemd for 1m 15s"), "{report}");
     common::listing_montauk(&dir.join("empty"), began);
     let doc = text(&suite(&dir, &["run", "--json", &x]).stdout);
-    let left = ",\"left\":[{\"pid\":4242,\"name\":\"serve\",\"cmd\":\"serve --port 1\",\"state\":\"S\",\"age_s\":75,\"under\":\"systemd\",\"below\":0}]}\n";
-    assert!(doc.ends_with(left), "{doc}");
+    let left = ",\"left\":[{\"pid\":4242,\"name\":\"serve\",\"cmd\":\"serve --port 1\",\"state\":\"S\",\"age_s\":75,\"under\":\"systemd\",\"below\":0}],\"added\":[";
+    assert!(doc.contains(left), "{doc}");
     common::listing_montauk(&dir.join("empty"), "");
     let stdout = text(&suite(&dir, &["run", &x]).stdout);
-    assert!(stdout.contains("\nLEFT BEHIND: none\n\n"), "{stdout}");
+    assert!(stdout.contains("\nLEFT BEHIND: none\nON DISK:     "), "{stdout}");
+}
+
+/// A run says what it added on disk: What each path its project declares
+/// gained from the run's start to its end, whatever a step wrote and emptied
+/// between, and nothing of what is written beside it. An arm started in the
+/// project's folder says the same.
+#[test]
+fn a_run_says_what_it_added_to_each_path_its_project_declares() {
+    let dir = fixture("added");
+    let at = |name: &str| dir.join(name);
+    fs::create_dir(at("built-1")).unwrap();
+    fs::write(at("built-1/before"), vec![1; 500_000]).unwrap();
+    let fills = |name: &str| format!("/usr/bin/head -c 3000000 /dev/zero > {0}/built-1/{name}; /usr/bin/head -c 3000000 /dev/zero > {0}/built-1/emptied; : > {0}/built-1/emptied", dir.display());
+    let writes = format!("writes = {{ \"{0}/built-*\" = \"build\", \"{0}/built-1/in\" = false }}\n", dir.display());
+    let x = project(&dir, "x", &(writes + &step("build", &fills("kept"), "")));
+    let writes_beside = |run: &mut dyn FnMut() -> Output| {
+        let (stop, folder) = (AtomicBool::new(false), at("beside"));
+        fs::create_dir_all(&folder).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| (0..).take_while(|_| !stop.load(Ordering::Relaxed)).for_each(|n| fs::write(folder.join((n % 50).to_string()), vec![1; 200_000]).unwrap()));
+            let out = run();
+            stop.store(true, Ordering::Relaxed);
+            out
+        })
+    };
+    let added = |doc: &str| {
+        let of = format!("{{\"path\":\"{}/built-*\",\"bytes\":", dir.display());
+        doc.split_once(&of).and_then(|(_, rest)| rest.split('}').next()).unwrap_or_else(|| panic!("{doc}")).parse::<i64>().unwrap()
+    };
+
+    let out = writes_beside(&mut || suite(&dir, &["run", &x]));
+    let stdout = text(&out.stdout);
+    let line = stdout.lines().find(|line| line.starts_with("ON DISK:     ")).unwrap_or_else(|| panic!("{stdout}"));
+    assert!(line.contains(&format!("+2.9 MiB in {}/built-*", dir.display())), "{line}");
+    assert!(!line.contains("built-1/in") && !line.contains("beside"), "one under another is counted there: {line}");
+
+    let doc = text(&writes_beside(&mut || suite(&dir, &["run", "--json", &x])).stdout);
+    assert_eq!(added(&doc), 0, "a second run writes the same again: {doc}");
+    let arm = || {
+        let mut cmd = Command::new(PRISM);
+        clean(cmd.args(["arm", "--no-lock", "--json", "/bin/sh", "-c", &fills("more")]).current_dir(Path::new(&x).join("tests")), &dir);
+        let out = cmd.output().expect("prism runs");
+        drop_run(&text(&out.stderr));
+        out
+    };
+    let doc = text(&writes_beside(&mut || arm()).stdout);
+    assert!((3_000_000..3_100_000).contains(&added(&doc)), "{doc}");
+}
+
+/// A run names each program of its own that crashed, by the journal, which is
+/// asked for what is filed since the run began: A record of another run's is
+/// none of it, and a run none of whose programs did says no word of it.
+#[test]
+fn a_run_names_what_of_it_crashed() {
+    const JOURNAL: &str = r#"#!/bin/sh
+echo "$*" > "$0.asked"
+record='{"COREDUMP_PID":"%s","COREDUMP_COMM":"sh","COREDUMP_SIGNAL_NAME":"SIGSEGV","COREDUMP_CGROUP":"/user.slice/prism-%s-3"}\n'
+printf "$record" 77 "$PPID" 78 1
+"#;
+    let dir = fixture("crashed");
+    let x = project(&dir, "x", &step("fine", "true", ""));
+    let said = |out: &Output| text(&out.stdout).lines().filter(|line| line.contains("CRASHED")).map(String::from).collect::<Vec<_>>();
+    common::program(&dir.join("empty/journalctl"), JOURNAL);
+    let out = suite(&dir, &["run", &x]);
+    assert_eq!(out.status.code(), Some(0), "what crashed fails no step: {}", text(&out.stdout));
+    assert_eq!(said(&out), ["CRASHED:     1: sh (pid 77) by SIGSEGV"], "{}", text(&out.stdout));
+    let asked = fs::read_to_string(dir.join("empty/journalctl.asked")).unwrap();
+    assert!(asked.starts_with("--quiet --since=@") && asked.contains(" MESSAGE_ID=fc2e22bc6ee647b6b90729ab34a250b1 --output=json "), "{asked}");
+    let doc = text(&suite(&dir, &["run", "--json", &x]).stdout);
+    assert!(doc.ends_with(",\"crashed\":[{\"pid\":77,\"name\":\"sh\",\"signal\":\"SIGSEGV\"}]}\n"), "{doc}");
+    common::program(&dir.join("empty/journalctl"), "#!/bin/sh\n");
+    assert_eq!(said(&suite(&dir, &["run", &x])), Vec::<String>::new());
+    assert!(text(&suite(&dir, &["run", "--json", &x]).stdout).ends_with(",\"crashed\":[]}\n"));
 }
 
 #[test]
@@ -573,6 +651,22 @@ fn a_trace_names_the_lean_nobody_wrote_and_nothing_once_it_is_written() {
         assert!(has(&lines, &format!("WARN PARTIAL: {name}: montauk exited 2 (PRISM sent signal 2) on its stop, so its recording is not whole")), "{lines:#?}");
     }
     assert!(has(&lines, "INFO PASS: user:use in T s"), "the steps are judged as ever: {lines:#?}");
+
+    // Two steps that write one file in no order are said to, and not where
+    // what each writes goes with it.
+    fs::write(dir.join("ends"), "0\n").unwrap();
+    for at in [0, 1] {
+        fs::write(dir.join(format!("rows-{at}")), row(1, "out", 0o1101) + "\n").unwrap();
+    }
+    let both = |more: &str| {
+        let lib = project(&dir, "lib", &["make", "again"].map(|name| step(name, "echo made > out", more)).concat());
+        let out = suite(&dir, &["trace", &lib]);
+        (out.status.code(), said(&text(&out.stdout)))
+    };
+    let (code, lines) = both("");
+    assert!(code == Some(1) && lines.iter().any(|line| line.starts_with("WARN BOTH: lib:make and lib:again write ")), "{lines:#?}");
+    let (code, lines) = both("scratch = \"all\"");
+    assert!(code == Some(0) && has(&lines, "INFO SAID: 2 steps did nothing with a file that no project's file says"), "{lines:#?}");
 }
 
 /// A trace that cannot be made is refused ahead of its first step.

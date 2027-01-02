@@ -47,6 +47,17 @@ const PR_SET_DUMPABLE: c_int = 4;
 const F_GETFD: c_int = 1;
 const F_SETFD: c_int = 2;
 const FD_CLOEXEC: c_int = 1;
+/// open's flags for a file a child writes before its program is its own.
+const O_WRONLY: c_int = 1;
+const O_CLOEXEC: c_int = 0o2_000_000;
+/// unshare's words for a mount namespace and for a user namespace of the
+/// caller's own, and mount's for a folder laid over another with what is
+/// mounted under it, and for mounts that no other namespace sees.
+const CLONE_NEWNS: c_int = 0x2_0000;
+const CLONE_NEWUSER: c_int = 0x1000_0000;
+const MS_BIND: c_ulong = 0x1000;
+const MS_REC: c_ulong = 0x4000;
+const MS_PRIVATE: c_ulong = 0x4_0000;
 /// The CPUs an affinity mask holds: glibc's cpu_set_t.
 const MASK_CPUS: u32 = 1024;
 /// inotify's word for a write to a watched file.
@@ -75,6 +86,12 @@ const SOCK_CLOEXEC: c_int = 0o2_000_000;
 const UEVENT_KERNEL: u32 = 1;
 /// clone3, by the number it has on x86_64 and aarch64 alike.
 const SYS_CLONE3: c_long = 435;
+/// mount_setattr, by the number it has on both too, and what it is asked: To
+/// have the mount at a path and every one under it read and not written.
+const SYS_MOUNT_SETATTR: c_long = 442;
+const AT_FDCWD: c_long = -100;
+const AT_RECURSIVE: c_long = 0x8000;
+const MOUNT_ATTR_RDONLY: u64 = 1;
 /// Start the child in the cgroup the clone names, not in its parent's.
 const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
 /// Hand back a descriptor on the child the clone starts. It holds the child's
@@ -106,12 +123,13 @@ const POLLPRI: c_short = 0x2;
 const SYS_SET_IDS: (c_long, c_long, c_long) = (116, 106, 105);
 #[cfg(target_arch = "aarch64")]
 const SYS_SET_IDS: (c_long, c_long, c_long) = (159, 144, 146);
-/// prlimit64 as the kernel numbers it, and its name for the limit on the
-/// memory a process locks.
+/// prlimit64 as the kernel numbers it, and its names for the limits on a
+/// process's core file and on the memory it locks.
 #[cfg(target_arch = "x86_64")]
 const SYS_PRLIMIT64: c_long = 302;
 #[cfg(target_arch = "aarch64")]
 const SYS_PRLIMIT64: c_long = 261;
+const RLIMIT_CORE: c_long = 4;
 const RLIMIT_MEMLOCK: c_long = 8;
 /// open's flag that refuses a link as the last name of a path, as each
 /// architecture numbers it.
@@ -303,6 +321,10 @@ unsafe extern "C" {
     fn getgrouplist(user: *const c_char, group: u32, groups: *mut u32, count: *mut c_int) -> c_int;
     fn dup2(from: c_int, to: c_int) -> c_int;
     fn chdir(dir: *const c_char) -> c_int;
+    fn open(path: *const c_char, flags: c_int, ...) -> c_int;
+    fn close(fd: c_int) -> c_int;
+    fn unshare(flags: c_int) -> c_int;
+    fn mount(from: *const c_char, at: *const c_char, kind: *const c_char, flags: c_ulong, data: *const c_void) -> c_int;
     fn execve(file: *const c_char, argv: *const *const c_char, env: *const *const c_char) -> c_int;
     fn syscall(number: c_long, ...) -> c_long;
     fn pthread_sigmask(how: c_int, set: *const SigSet, old: *mut SigSet) -> c_int;
@@ -697,21 +719,37 @@ pub fn wait_on(set: &mut [Watched], timeout: Option<Duration>) -> io::Result<boo
     }
 }
 
-/// The limit on the memory PRISM locks, soft then hard, in bytes, which a
-/// child starts under: u64::MAX is no limit.
-pub fn locked_limit() -> io::Result<(u64, u64)> {
+/// One of PRISM's own limits, which a child starts under: u64::MAX is none.
+fn limit(which: c_long) -> io::Result<Rlimit> {
     let mut now = Rlimit { cur: 0, max: 0 };
     // SAFETY: With no new limit to set, prlimit64 writes the calling
     // process's own into the struct it is pointed at and changes nothing.
-    let rc = unsafe { syscall(SYS_PRLIMIT64, 0 as c_long, RLIMIT_MEMLOCK, ptr::null::<Rlimit>(), ptr::from_mut(&mut now)) };
-    match rc {
-        0 => Ok((now.cur, now.max)),
-        _ => Err(io::Error::last_os_error()),
-    }
+    let rc = unsafe { syscall(SYS_PRLIMIT64, 0 as c_long, which, ptr::null::<Rlimit>(), ptr::from_mut(&mut now)) };
+    if rc == 0 { Ok(now) } else { Err(io::Error::last_os_error()) }
+}
+
+/// The limit on the memory PRISM locks, soft then hard, in bytes.
+pub fn locked_limit() -> io::Result<(u64, u64)> {
+    limit(RLIMIT_MEMLOCK).map(|now| (now.cur, now.max))
+}
+
+/// Take PRISM's own soft limit on a core file to its hard one, or to 0. The
+/// hard one stays, so a program PRISM starts can raise its own.
+pub fn core_files(kept: bool) -> io::Result<()> {
+    let Rlimit { max, .. } = limit(RLIMIT_CORE)?;
+    let own = Rlimit { cur: if kept { max } else { 0 }, max };
+    // SAFETY: prlimit64 reads the struct it is pointed at, and writes no old
+    // limit where it is given no place for one.
+    let rc = unsafe { syscall(SYS_PRLIMIT64, 0 as c_long, RLIMIT_CORE, ptr::from_ref(&own), ptr::null_mut::<Rlimit>()) };
+    if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
 pub fn euid() -> u32 {
     geteuid()
+}
+
+pub fn egid() -> u32 {
+    getegid()
 }
 
 pub fn uid() -> u32 {
@@ -798,6 +836,43 @@ pub fn group_list(name: &str, gid: u32) -> io::Result<Vec<u32>> {
     }
 }
 
+/// What a child finds laid over the box's own files, in a mount namespace
+/// of its own that no other process sees into.
+pub struct View {
+    /// For a PRISM that is not root, its user's line and its group's: The
+    /// mounts are then made in a user namespace of the child's own, which
+    /// knows each of the two by its own number and no other.
+    pub own: Option<[CString; 2]>,
+    /// Each file or folder laid, in turn.
+    pub laid: Vec<Mount>,
+}
+
+/// A file or folder laid over another.
+pub struct Mount {
+    pub from: CString,
+    pub at: CString,
+    pub how: How,
+}
+
+pub enum How {
+    /// It is found there itself.
+    Itself,
+    /// It is found there, and only read.
+    Sealed,
+    /// An overlay shows it there, by these options of mount(2)'s, which name
+    /// it and where what is written goes.
+    Overlay(CString),
+}
+
+/// What mount_setattr(2) is asked to change of a mount.
+#[repr(C)]
+struct MountAttr {
+    set: u64,
+    clear: u64,
+    propagation: u64,
+    userns: u64,
+}
+
 /// What a child is started with: Every string and number its start hands the
 /// kernel, readied before the fork, since the child may allocate nothing.
 pub struct Start<'a> {
@@ -825,6 +900,9 @@ pub struct Start<'a> {
     /// Make its group the foreground of the terminal on its stdin, as a
     /// shell hands a job the terminal.
     pub terminal: bool,
+    /// What it finds laid over the box's own files: None leaves it in
+    /// PRISM's namespaces.
+    pub view: Option<&'a View>,
 }
 
 /// Start a child in a process group of its own, born inside its cgroup: The
@@ -871,9 +949,12 @@ pub fn start(s: &Start) -> io::Result<(u32, OwnedFd)> {
         pthread_sigmask(SIG_SETMASK, &every, &mut before);
         let pid = syscall(SYS_CLONE3, &mut args as *mut CloneArgs, std::mem::size_of::<CloneArgs>());
         if pid == 0 {
-            let errno = become_program(s, mask.as_ref(), &argv, &mut script, &env);
-            let bytes = errno.to_ne_bytes();
-            write(says.as_raw_fd(), bytes.as_ptr().cast(), bytes.len());
+            let (errno, step) = match s.view.map_or((0, 0), |view| look(view)) {
+                (0, _) => (become_program(s, mask.as_ref(), &argv, &mut script, &env), 0),
+                failed => failed,
+            };
+            let words = [errno, step];
+            write(says.as_raw_fd(), words.as_ptr().cast(), std::mem::size_of_val(&words));
             _exit(127)
         }
         let failed = (pid < 0).then(io::Error::last_os_error);
@@ -884,12 +965,13 @@ pub fn start(s: &Start) -> io::Result<(u32, OwnedFd)> {
         return Err(io::Error::new(e.kind(), format!("the kernel started no process in its cgroup: {e}")));
     }
     // The pipe closes at the child's exec: Nothing read is a child that runs
-    // its program, and four bytes are the errno of the step that failed.
+    // its program, and eight bytes are the errno of the step that failed and
+    // which step of its view that was, 0 for one past them all.
     drop(says);
-    let mut errno = [0u8; 4];
+    let mut words = [0u8; 8];
     let mut got = 0;
-    while got < errno.len() {
-        match said.read(&mut errno[got..]) {
+    while got < words.len() {
+        match said.read(&mut words[got..]) {
             Ok(0) => break,
             Ok(n) => got += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -904,11 +986,66 @@ pub fn start(s: &Start) -> io::Result<(u32, OwnedFd)> {
     }
     let _ = wait_on(&mut [Watched::readable(process.as_fd())], None);
     let _ = ended(process.as_fd());
-    Err(if got == errno.len() {
-        io::Error::from_raw_os_error(i32::from_ne_bytes(errno))
-    } else {
-        io::Error::other("a child ended before it said why it did not start")
+    if got < words.len() {
+        return Err(io::Error::other("a child ended before it said why it did not start"));
+    }
+    let (errno, step) = words.split_at(4);
+    let number = |bytes: &[u8]| bytes.try_into().map_or(0, i32::from_ne_bytes);
+    let e = io::Error::from_raw_os_error(number(errno));
+    let laid = usize::try_from(number(step)).unwrap_or(0).checked_sub(2).and_then(|nth| s.view?.laid.get(nth));
+    Err(match (number(step), laid) {
+        (0, _) => e,
+        (_, Some(Mount { from, at, .. })) => io::Error::new(e.kind(), format!("{} was not laid over {}: {e}", from.to_string_lossy(), at.to_string_lossy())),
+        (_, None) => io::Error::new(e.kind(), format!("the kernel gave it no mount namespace of its own: {e}")),
     })
+}
+
+/// Give the calling child a mount namespace of its own and lay `view` in it:
+/// 0, or the errno of the step that failed and which it was, 1 for the
+/// namespace and 2 on for each file or folder in turn. Nothing is laid
+/// before every mount it starts from is private, so none is ever laid for
+/// another process.
+///
+/// # Safety
+///
+/// As become_program's: The caller is the one thread of a process just
+/// forked.
+unsafe fn look(view: &View) -> (c_int, c_int) {
+    // SAFETY: Only async-signal-safe calls are made, on memory readied before
+    // the fork, each string of it ended by its own NUL.
+    unsafe {
+        if unshare(CLONE_NEWNS | if view.own.is_some() { CLONE_NEWUSER } else { 0 }) != 0 {
+            return (*__errno_location(), 1);
+        }
+        if let Some([user, group]) = &view.own {
+            // A group is mapped by one who may not take others only once
+            // setgroups is given up.
+            for (path, line) in [(c"/proc/self/setgroups", c"deny"), (c"/proc/self/uid_map", user.as_c_str()), (c"/proc/self/gid_map", group.as_c_str())] {
+                let fd = open(path.as_ptr(), O_WRONLY | O_CLOEXEC);
+                let len = line.count_bytes();
+                if fd < 0 || write(fd, line.as_ptr().cast(), len).cast_unsigned() != len {
+                    return (*__errno_location(), 1);
+                }
+                close(fd);
+            }
+        }
+        if mount(ptr::null(), c"/".as_ptr(), ptr::null(), MS_REC | MS_PRIVATE, ptr::null()) != 0 {
+            return (*__errno_location(), 1);
+        }
+        let reads = MountAttr { set: MOUNT_ATTR_RDONLY, clear: 0, propagation: 0, userns: 0 };
+        for (step, Mount { from, at, how }) in (2..).zip(&view.laid) {
+            let bound = || mount(from.as_ptr(), at.as_ptr(), ptr::null(), MS_BIND | MS_REC, ptr::null()) == 0;
+            let laid = match how {
+                How::Itself => bound(),
+                How::Sealed => bound() && syscall(SYS_MOUNT_SETATTR, AT_FDCWD, at.as_ptr(), AT_RECURSIVE, ptr::from_ref(&reads), size_of::<MountAttr>()) == 0,
+                How::Overlay(options) => mount(c"overlay".as_ptr(), at.as_ptr(), c"overlay".as_ptr(), 0, options.as_ptr().cast()) == 0,
+            };
+            if !laid {
+                return (*__errno_location(), step);
+            }
+        }
+    }
+    (0, 0)
 }
 
 /// The child's half of `start`, between its fork and its exec, in the order

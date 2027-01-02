@@ -40,7 +40,7 @@ A command's first line is `prism <command> v<version>`, with `[mode=<mode>]`
 after it where the command names one.
 
 ```
-[07:41:46] [INFO]   prism bench sys v0.2.0
+[07:41:46] [INFO]   prism bench sys v0.3.0
 ```
 
 ## What a bench will run
@@ -113,7 +113,7 @@ taken prints `--`.
 
 ```
 PRISM SYS
-PRISM:       0.2.0
+PRISM:       0.3.0
 DATE:        2027-01-01 11:20:46 -0800
 MACHINE:     Linux 7.3.11-arch1-2, 12 CPUs, 2 threads a core, 1 L3 (0-11), 1 NUMA node
 CPU:         AMD Ryzen 5 5600X 6-Core Processor
@@ -152,7 +152,7 @@ reasons of what warned, was skipped or held come after.
 
 ```
 PRISM SUITE
-PRISM:       0.2.0
+PRISM:       0.3.0
 MADE:        2026-12-23 18:45:14
 PROJECTS:    prism
 STEPS:       4 passed
@@ -164,6 +164,40 @@ prism:lint                         PASS        5.8
 prism:tests                        PASS       91.3
 prism:release                      PASS       19.0
 prism:install                      PASS        0.1
+```
+
+## Old against new
+
+The steps of each side print as a suite's do, `new:` and `old:` in the place
+of a project. The report leads with a section for each reading, the one that
+counts first, each with its tests by their commands and every end of them that
+is no plain pass. The steps that are no test and did not pass follow under
+FAILED, and the table is a suite's. OLD WITHOUT names the tests left off the
+old side, OLD READS what it read of the folder's own, and OLD LACKS what a
+step that failed there named and was not given, by which its reading is no
+answer: Each only where there is something to say.
+
+```
+PRISM OLD AGAINST NEW
+PRISM:       0.3.0
+MADE:        2027-01-01 21:57:19
+PROJECT:     prism
+NEW:         ~/PRISM
+OLD:         /tmp/prism-old, made 2027-01-01 21:37:59
+OLD TREE:    9236f22897776998b844210fda18c041599cb4469d17190c90807fd62a712dce
+OLD COMMIT:  108e63b09e19, with work not committed
+SCHEDULER:   scx_panda
+SECONDS:     14.1
+LEFT BEHIND: none
+ON DISK:     +467.5 MiB in /tmp/prism; 16.9 GiB of the quota on /tmp is left
+
+FAILED ON OLD AND PASSED ON NEW
+test 1: cargo test -p prism --test against
+old:test 1 exited 101: /tmp/prism/suite/20270101-215705/old-test-1.log
+
+STEP                            VERDICT    SECONDS
+new:test 1                         PASS        0.7
+old:test 1                         FAIL       13.2
 ```
 
 ## Where it landed

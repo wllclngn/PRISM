@@ -826,6 +826,10 @@ fn drawn(f: &mut Families, p: &str, bench: &Bench, cell: &Cell, d: &Draw, l: &[(
     let recorded = format!("{p}_recorded");
     let said = u8::from(d.not_recorded.is_none());
     f.add(&recorded, "whether montauk recorded the cell's draw (1) or not (0)", "gauge", format!("{recorded}{} {said}", labels(l)));
+    if let Some(took) = d.took.filter(|_| d.held()) {
+        let metric = format!("{p}_{}", TOOK[1]);
+        f.add(&metric, "recorded draw: how long it took, from its rest to montauk's last report of it (s)", "gauge", format!("{metric}{} {took}", labels(l)));
+    }
     for (name, value) in d.readings.iter().flatten() {
         let Value::Num(v) = value else { continue };
         let r = cell.readings.iter().find(|r| r.name == *name);
@@ -879,10 +883,21 @@ const COUNTED: &str = "counted";
 const SERVED: &str = "served";
 const MAP: &str = "map";
 
-/// Those three families of `bench`'s proms. None is a reading of the bench,
-/// so a pass in rounds pairs no row of them.
-pub fn kept_families(bench: &Bench) -> [String; 3] {
-    [COUNTED, SERVED, MAP].map(|family| format!("prism_{}_{family}", bench.name))
+/// The metrics a prom holds of how long a cell took where it held, a timed
+/// run of it and a recorded draw.
+const TOOK: [&str; 2] = ["took_s", "recorded_took_s"];
+
+/// Those two families of `bench`'s proms, a timed run's ahead of a draw's.
+pub fn took_families(bench: &Bench) -> [String; 2] {
+    TOOK.map(|family| format!("prism_{}_{family}", bench.name))
+}
+
+/// The families of `bench`'s proms that hold no reading of it: What an
+/// iteration keeps and how long it took. A pass in rounds pairs no row of
+/// them.
+pub fn kept_families(bench: &Bench) -> Vec<String> {
+    let kept = [COUNTED, SERVED, MAP].map(|family| format!("prism_{}_{family}", bench.name));
+    kept.into_iter().chain(took_families(bench)).collect()
 }
 
 /// A label's name beside those `taken`: Its own, or exported_NAME while one
@@ -941,10 +956,11 @@ fn keeps(f: &mut Families, p: &str, redact: bool, it: &Iteration, l: &[(&str, St
 
 /// The metric that names each arm's build, one sample an arm: Its program's
 /// digest as binary, what the program answered to --version where it gave
-/// an answer and, where the program stands in a tree PRISM made, the
+/// an answer, where PRISM made the tree it stands in or ran its build, the
 /// tree's digest, the commit it stood on and whether it held work not
-/// committed. No bench's metric takes the name, each being prism_BENCH_NAME,
-/// and it is no reading, so no comparison reads it.
+/// committed, and the labels --info gave the arm alone. No bench's metric
+/// takes the name, each being prism_BENCH_NAME, and it is no reading, so no
+/// comparison reads it as one.
 pub const BUILD: &str = "prism_arm";
 
 /// Each arm of `arms` that ran and its build, once an arm.
@@ -963,34 +979,53 @@ fn builds(arms: &[ArmResult]) -> Vec<(String, &Build)> {
 /// The labels PRISM writes on a run's _info itself, which --info cannot set.
 pub const OWN_INFO: [&str; 4] = ["prism_version", "kernel", "iteration", "iterations"];
 
-/// One --info word as the label it puts on the run's _info: A Prometheus
-/// label name PRISM does not write itself, given once, and a one-line value.
-pub fn info_label(word: &str, given: &[(String, String)]) -> Result<(String, String), String> {
-    let Some((key, value)) = word.split_once('=') else {
+/// The labels PRISM writes on an arm's own sample itself.
+const OWN_ARM: [&str; 4] = ["scheduler", "binary", "tree", "dirty"];
+
+/// A label --info gives: On the run's _info, or on the own sample of the arm
+/// it names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Info {
+    pub arm: Option<String>,
+    pub key: String,
+    pub value: String,
+}
+
+/// The labels of `info` on `arm`, or on the run for None.
+pub fn labels_on(info: &[Info], arm: Option<&str>) -> Vec<(String, String)> {
+    info.iter().filter(|label| label.arm.as_deref() == arm).map(|label| (label.key.clone(), label.value.clone())).collect()
+}
+
+/// One --info word as the label it gives: A Prometheus label name PRISM does
+/// not write there itself, given once, and a one-line value. An arm's stands
+/// after the arm's name and a colon.
+pub fn info_label(word: &str, given: &[Info]) -> Result<Info, String> {
+    let Some((name, value)) = word.split_once('=') else {
         return Err(format!("--info {word}: write KEY=VALUE, as in version=1.2.0"));
     };
+    let (arm, key) = name.rsplit_once(':').map_or((None, name), |(arm, key)| (Some(arm), key));
     if !tools::identifier(key) || key.starts_with("__") {
         return Err(format!("--info '{key}': a label name is letters, digits and '_', opening with no digit and no '__'"));
     }
-    if OWN_INFO.contains(&key) {
-        return Err(format!("--info {key}: PRISM writes that label itself"));
+    if arm.map_or(&OWN_INFO, |_| &OWN_ARM).contains(&key) {
+        return Err(format!("--info {name}: PRISM writes that label itself"));
     }
-    if given.iter().any(|(k, _)| k == key) {
-        return Err(format!("--info {key}: the label is given twice"));
+    if given.iter().any(|label| label.arm.as_deref() == arm && label.key == key) {
+        return Err(format!("--info {name}: the label is given twice"));
     }
     if value.is_empty() {
-        return Err(format!("--info {key}: give it a value"));
+        return Err(format!("--info {name}: give it a value"));
     }
     if value.chars().any(char::is_control) {
-        return Err(format!("--info {key}: a value is one line"));
+        return Err(format!("--info {name}: a value is one line"));
     }
-    Ok((key.to_string(), value.to_string()))
+    Ok(Info { arm: arm.map(String::from), key: key.to_string(), value: value.to_string() })
 }
 
 /// Iteration `k`'s prom: Each arm's readings from that iteration, each
 /// prism_BENCH_NAME with the cell a label beside the arm's, whether each cell
-/// held in it and what else ran on the box beside it, the temperature and
-/// sched_ext events of the arm's turn that
+/// held in it, what else ran on the box beside it and how long it took, the
+/// temperature and sched_ext events of the arm's turn that
 /// ended in it, so a turn over several iterations counts once, and under an
 /// [arm] whether the load it ended held at its stop. Each
 /// carries the draw a draw-only cell took in it, with whether it held, and
@@ -1026,7 +1061,10 @@ pub fn prom(bench: &Bench, meta: &Meta, arms: &[ArmResult], k: usize, unix: u64)
             }
             l.push(("dirty", u8::from(tree.dirty).to_string()));
         }
-        f.add(BUILD, "the build each arm ran, the version its program answered and the tree PRISM made that it was built in (value always 1)", "gauge", format!("{BUILD}{} 1", labels(&l)));
+        // The operator's word on the commit stands in the place of the tree's.
+        l.retain(|(own, _)| !build.info.iter().any(|(name, _)| name == own));
+        l.extend(build.info.iter().map(|(name, value)| (name.as_str(), value.clone())));
+        f.add(BUILD, "the build each arm ran, the version its program answered and the tree it was built from (value always 1)", "gauge", format!("{BUILD}{} 1", labels(&l)));
     }
     for arm in arms.iter().filter(|a| a.ran()) {
         let mut base = vec![("scheduler", arm.label()), ("cores", arm.cores.to_string())];
@@ -1077,6 +1115,10 @@ pub fn prom(bench: &Bench, meta: &Meta, arms: &[ArmResult], k: usize, unix: u64)
             if let Some(share) = it.and_then(|i| i.other_work) {
                 let help = "CPU time everything outside PRISM took while the cell ran, as a percent of one CPU";
                 f.add(&format!("{p}_other_work_pct"), help, "gauge", format!("{p}_other_work_pct{} {share}", labels(&l)));
+            }
+            if let Some(took) = it.filter(|i| i.held()).and_then(|i| i.took) {
+                let metric = format!("{p}_{}", TOOK[0]);
+                f.add(&metric, "how long the cell's timed run took, from its rest to its readings (s)", "gauge", format!("{metric}{} {took}", labels(&l)));
             }
             if let Some(d) = draw {
                 drawn(&mut f, &p, bench, cell, d, &l);

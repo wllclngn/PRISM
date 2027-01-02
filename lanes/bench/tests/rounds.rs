@@ -26,7 +26,7 @@ fn a_pass_stopped_in_its_third_round_leaves_a_manifest_of_two() {
     let dir = fixture("rounds");
     let mut m = Manifest::of(&b, arms(), "capture_completeness");
     assert_eq!((m.bench.as_str(), m.rounds.len(), &m.completeness, m.captured.len()), ("t", 0, &None, 0), "a bench with no draw of its own reads no capture");
-    assert_eq!(m.kept, ["prism_t_counted", "prism_t_served", "prism_t_map"]);
+    assert_eq!(m.kept, ["prism_t_counted", "prism_t_served", "prism_t_map", "prism_t_took_s", "prism_t_recorded_took_s"]);
     for (k, order) in [(0, [0, 1]), (1, [1, 0])] {
         m.took(k, &order, &ran(), &dir.join(format!("{}.prom", k + 1)));
         fs::write(dir.join(MANIFEST), m.text()).unwrap();

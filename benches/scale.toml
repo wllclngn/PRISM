@@ -229,12 +229,15 @@ help = "wake latency distribution through the burst (us)"
 
 # LONGRUN: Long-running CPU-bound processes, one for every two CPUs and at
 # least four, for 20 seconds under full load: The probe's latency beside them
-# and the work each got done, where a starved one reads near zero.
+# and the work each got done, where a starved one reads near zero. The CPU
+# seconds the long-runners took stand beside those of the load pinned to every
+# CPU, so work the long-runners lost is seen to have gone to the pinned or to
+# neither.
 
 [[cell]]
 name = "longrun"
 title = "LONG-RUN"
-background = [{ run = ["probe", "stress-worker", "--cpu", "{cpu}"], each_cpu = true }]
+background = [{ run = ["probe", "stress-worker", "--cpu", "{cpu}"], each_cpu = true, cpu_time = "pinned_cpu" }]
 
 [cell.trace]
 pattern = "prism-,{scheduler}"
@@ -253,7 +256,7 @@ proc = [{ run = ["probe", "probe"], stop = true }]
 name = "run"
 proc = [
   { run = ["probe", "probe"], stop = true, series = "latency" },
-  { run = ["work", "burn", "--startup", "0.014", "--seconds", "20", "--count"], copies = { per_cpu = 0.5, at_least = 4 }, timeout = 30, series = "work" },
+  { run = ["work", "burn", "--startup", "0.014", "--seconds", "20", "--count"], copies = { per_cpu = 0.5, at_least = 4 }, timeout = 30, series = "work", cpu_time = "free_cpu" },
 ]
 
 [[cell.reading]]
@@ -300,18 +303,47 @@ stat = "max"
 help = "work units of the long-runner that did most"
 
 [[cell.reading]]
+name = "free_cpu_s"
+label = "FREE CPU"
+of = "free_cpu"
+stat = "sum"
+pool = "mean"
+unit = "s"
+digits = 2
+help = "CPU seconds the long-runners took together"
+
+[[cell.reading]]
+name = "pinned_cpu_s"
+label = "PINNED CPU"
+of = "pinned_cpu"
+stat = "sum"
+pool = "mean"
+unit = "s"
+digits = 2
+help = "CPU seconds the load pinned to every CPU took together, its warmup apart"
+
+[[cell.reading]]
+name = "pinned_cpu_min_s"
+label = "PINNED MIN"
+of = "pinned_cpu"
+stat = "min"
+unit = "s"
+digits = 2
+help = "CPU seconds of the pinned worker that took least"
+
+[[cell.reading]]
 name = "latency"
 of = "latency"
 stat = "hist"
 help = "wake latency distribution beside the long-runners (us)"
 
 # MIXED: The long-runners for 30 seconds, and five seconds in the burst fired
-# among them.
+# among them, the CPU seconds of each of the three read apart.
 
 [[cell]]
 name = "mixed"
 title = "MIXED"
-background = [{ run = ["probe", "stress-worker", "--cpu", "{cpu}"], each_cpu = true }]
+background = [{ run = ["probe", "stress-worker", "--cpu", "{cpu}"], each_cpu = true, cpu_time = "pinned_cpu" }]
 
 [cell.trace]
 pattern = "prism-,{scheduler}"
@@ -330,8 +362,8 @@ proc = [{ run = ["probe", "probe"], stop = true }]
 name = "run"
 proc = [
   { run = ["probe", "probe"], stop = true, series = "latency" },
-  { run = ["work", "burn", "--startup", "0.014", "--seconds", "30", "--count"], copies = { per_cpu = 0.5, at_least = 4 }, timeout = 40, series = "work" },
-  { run = ["work", "burn", "--startup", "0.014", "--seconds", "0.5"], copies = { per_cpu = 4, at_least = 8 }, at = 5, timeout = 10, span = "burst_s" },
+  { run = ["work", "burn", "--startup", "0.014", "--seconds", "30", "--count"], copies = { per_cpu = 0.5, at_least = 4 }, timeout = 40, series = "work", cpu_time = "free_cpu" },
+  { run = ["work", "burn", "--startup", "0.014", "--seconds", "0.5"], copies = { per_cpu = 4, at_least = 8 }, at = 5, timeout = 10, span = "burst_s", cpu_time = "burst_cpu" },
 ]
 
 [[cell.reading]]
@@ -376,6 +408,45 @@ label = "WORK MAX"
 of = "work"
 stat = "max"
 help = "work units of the long-runner that did most"
+
+[[cell.reading]]
+name = "free_cpu_s"
+label = "FREE CPU"
+of = "free_cpu"
+stat = "sum"
+pool = "mean"
+unit = "s"
+digits = 2
+help = "CPU seconds the long-runners took together"
+
+[[cell.reading]]
+name = "pinned_cpu_s"
+label = "PINNED CPU"
+of = "pinned_cpu"
+stat = "sum"
+pool = "mean"
+unit = "s"
+digits = 2
+help = "CPU seconds the load pinned to every CPU took together, its warmup apart"
+
+[[cell.reading]]
+name = "pinned_cpu_min_s"
+label = "PINNED MIN"
+of = "pinned_cpu"
+stat = "min"
+unit = "s"
+digits = 2
+help = "CPU seconds of the pinned worker that took least"
+
+[[cell.reading]]
+name = "burst_cpu_s"
+label = "BURST CPU"
+of = "burst_cpu"
+stat = "sum"
+pool = "mean"
+unit = "s"
+digits = 2
+help = "CPU seconds the burst took"
 
 [[cell.reading]]
 name = "burst_duration_s"

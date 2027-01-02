@@ -7,10 +7,16 @@
 //! members the command's stop ends. What a program that stood before the
 //! run started is that program's, what PRISM started is PRISM's, and a unit
 //! that stood before and stands again was started again and not left.
+//!
+//! What of a run crashed is the journal's to say: systemd keeps a record of
+//! each process the kernel dumps core for, with the cgroup it ran in, which
+//! for a run's is one of PRISM's own.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use prism_core::child::Spawn;
 use prism_core::montauk::Words;
 use serde::Deserialize;
 
@@ -21,6 +27,8 @@ const MANAGER: &str = "systemd";
 const KTHREADD: u32 = 2;
 /// The state of a process that has exited and whose end no parent has read.
 const EXITED: &str = "Z";
+/// What every record of a crash is filed under in the journal.
+const CRASHED: &str = "MESSAGE_ID=fc2e22bc6ee647b6b90729ab34a250b1";
 
 /// One process montauk reads alive.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -115,4 +123,35 @@ pub fn left_behind(before: &[Alive], after: &[Alive], own: u32, waiting: &[u32])
         left.push(LeftBehind { process: top.clone(), under: parent.map(|p| p.name.clone()), below: many - 1 });
     }
     left
+}
+
+/// One program a run started that ended by a signal the kernel dumps core
+/// for.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct Crash {
+    #[serde(rename = "COREDUMP_PID")]
+    pub pid: String,
+    #[serde(rename = "COREDUMP_COMM")]
+    pub name: String,
+    #[serde(rename = "COREDUMP_SIGNAL_NAME")]
+    pub signal: String,
+    #[serde(rename = "COREDUMP_CGROUP")]
+    cgroup: String,
+}
+
+/// What of the run whose PRISM is the process `own` crashed since `began`, by
+/// the journal. A thread that finds PRISM exiting halts.
+pub fn crashes(began: SystemTime, own: u32) -> Result<Vec<Crash>, String> {
+    let since = began.duration_since(UNIX_EPOCH).map_or(0.0, |at| at.as_secs_f64());
+    let words = ["journalctl", "--quiet", &format!("--since=@{since:.6}"), CRASHED, "--output=json", "--output-fields=COREDUMP_PID,COREDUMP_COMM,COREDUMP_SIGNAL_NAME,COREDUMP_CGROUP"];
+    let out = Spawn::new(words).answer().map_err(|e| format!("journalctl did not run: {e}"))?;
+    Ok(crashes_in(&String::from_utf8_lossy(&out.stdout), own))
+}
+
+/// The crashes of the run `own` among `records`, one a line as journalctl
+/// writes them: Each ran in a cgroup PRISM made for that run.
+pub fn crashes_in(records: &str, own: u32) -> Vec<Crash> {
+    let of = format!("prism-{own}-");
+    let crashes = records.lines().filter_map(|line| serde_json::from_str::<Crash>(line).ok());
+    crashes.filter(|crash| crash.cgroup.split('/').any(|name| name.starts_with(&of))).collect()
 }

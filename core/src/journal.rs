@@ -32,6 +32,7 @@ use crate::guard::{ORDER, Stage};
 use crate::log;
 use crate::paths;
 use crate::sys;
+use crate::tree;
 use crate::user;
 
 /// Set for the watcher alone, to the journal it stands watch over.
@@ -353,20 +354,12 @@ fn redo(open: &Open, begun: Vec<Option<Stopping>>) {
                     log::warn(format!("{}: {} does not read {value} {:.1} s on", open.label, path.display(), bound.as_secs_f64()));
                 }
             }
-            Replay::Remove { path } => match removed(path) {
+            Replay::Remove { path } => match tree::remove(path) {
                 Ok(()) => log::info(format!("{}: {} is removed", open.label, path.display())),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => log::warn(format!("{}: {} was not removed: {e}", open.label, path.display())),
             },
         }
-    }
-}
-
-/// Remove the file at `path`, or the directory there with all it holds.
-fn removed(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path)?.is_dir() {
-        true => fs::remove_dir_all(path),
-        false => fs::remove_file(path),
     }
 }
 

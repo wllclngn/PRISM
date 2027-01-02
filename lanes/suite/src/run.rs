@@ -8,17 +8,17 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use prism_core::boxlock::{self, BoxLock, Queued};
-use prism_core::child::{self, Ended, Output, Spawn};
+use prism_core::child::{self, Ended, Laid, Output, Spawn};
 use prism_core::guard;
 use prism_core::log;
 use prism_core::tools::quote;
 use prism_core::user::{self, User};
 
-use crate::file::{Project, Step, timed};
+use crate::file::{Project, Scratch, Step, timed};
 
 /// How long a step told to stop has to put back what it changed, a guest or
 /// a scheduler of its own among it, ahead of SIGKILL.
@@ -126,15 +126,26 @@ pub fn typed(project: &Project, step: &Step) -> String {
     env.map(|(name, value)| format!("{name}={}", quote(value))).chain(step.run.iter().map(|word| quote(word))).collect::<Vec<_>>().join(" ")
 }
 
+/// What a run hands a step beside its own words.
+#[derive(Clone, Copy, Default)]
+pub struct Given<'a> {
+    /// What it has of its own, each variable with the folder it names.
+    pub own: &'a [(&'static str, PathBuf)],
+    /// What it finds laid over the box's own files.
+    pub laid: &'a [Laid],
+    /// How the run stands to the box, where the step has to do with it.
+    pub stand: Option<Stand<'a>>,
+    /// What it starts through: A program that becomes the words after its
+    /// own.
+    pub through: Option<&'a Path>,
+}
+
 /// Run `step` of `project` as `me` to its end or its limit, what it prints
-/// going to `log`, with `scratch` as its TMPDIR where it is given one and
-/// `stand` as the run stands to the box, where the step has to do with it. It
-/// starts through `through`, a program that becomes the words after its own,
-/// where one is given.
-pub fn run_step(project: &Project, step: &Step, me: &User, log: &Path, scratch: Option<&Path>, stand: Option<Stand>, through: Option<&Path>) -> Ran {
+/// going to `log`.
+pub fn run_step(project: &Project, step: &Step, me: &User, log: &Path, given: &Given) -> Ran {
     let start = Instant::now();
     let mut waited = Duration::ZERO;
-    let end = begun(project, step, me, log, scratch, through).and_then(|spawn| ended(spawn, step, me, stand, start, &mut waited)).unwrap_or_else(|e| {
+    let end = begun(project, step, me, log, given).and_then(|spawn| ended(spawn, step, me, given.stand, start, &mut waited)).unwrap_or_else(|e| {
         // A start refused since PRISM is on its way out is no word on the
         // step: The guard ends the process.
         guard::halt_if_exiting();
@@ -144,16 +155,19 @@ pub fn run_step(project: &Project, step: &Step, me: &User, log: &Path, scratch: 
 }
 
 /// The step's command as it starts, its file open with the command in it.
-fn begun(project: &Project, step: &Step, me: &User, log: &Path, scratch: Option<&Path>, through: Option<&Path>) -> io::Result<Spawn> {
+fn begun(project: &Project, step: &Step, me: &User, log: &Path, given: &Given) -> io::Result<Spawn> {
     let mut file = user::new_file(log, Some(me))?;
     writeln!(file, "$ cd {} && {}\n", quote(&project.root.to_string_lossy()), typed(project, step))?;
-    let words = through.map(Path::as_os_str).into_iter().chain(step.run.iter().map(OsStr::new));
-    let mut spawn = Spawn::new(words).as_user(me).cwd(&project.root).stop_bound(STOP);
+    let words = given.through.map(Path::as_os_str).into_iter().chain(step.run.iter().map(OsStr::new));
+    let mut spawn = Spawn::new(words).as_user(me).cwd(&project.root).laid(given.laid).stop_bound(STOP);
+    if step.scratch == Scratch::All {
+        spawn = spawn.bare();
+    }
     for (name, value) in project.env.iter().chain(&step.env) {
         spawn = spawn.env(name, value);
     }
-    if let Some(dir) = scratch {
-        spawn = spawn.env("TMPDIR", dir);
+    for (name, dir) in given.own {
+        spawn = spawn.env(name, dir);
     }
     Ok(spawn.stdout(Output::File(file.try_clone()?)).stderr(Output::File(file)))
 }

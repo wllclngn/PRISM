@@ -151,7 +151,10 @@ fn helper() {
             }
         }
         "cell" => {
-            let made = kernels::ensure(&t.kernels[0], &rig, &me, false).and_then(|k| schedulers::ensure(&t.schedulers[0], &rig, &me, false).and_then(|s| image::initramfs(&k, &s, &t.run.scratch_fs, &rig, &me)));
+            let made = (|| {
+                let (k, s) = (kernels::ensure(&t.kernels[0], &rig, &me, false)?, schedulers::ensure(&t.schedulers[0], &rig, &me, false)?);
+                image::initramfs(&image::base_image(&rig, &me)?, &k, &s, &t.run.scratch_fs, &rig, &me)
+            })();
             shown("IMAGE", made.map(|(path, identity)| format!("{}\nIDENTITY {}", path.display(), Value::Object(identity))));
         }
         other => panic!("unknown role {other}"),
@@ -243,7 +246,10 @@ fn a_phase_that_ends_the_scheduler_holds_by_the_kernels_reason_and_the_programs_
         body("phase_stall"),
         &["write_str(RT_RUNTIME, \"-1\");", "write_str(server, \"0\");", "stay_off(cpu);", "spin_on(cpu, i)", "sched_state(st, sizeof(st));", "kill_group(spin[i]);", "stay_off(-1);", "put_out(P_STALL, t0, \"runnable task stall\", did);"],
     );
-    in_turn(body("phase_sysrq"), &["write(fd, \"S\", 1)", "put_out(P_SYSRQ, t0, \"disabled by sysrq-S\", \"SysRq-S\");"]);
+    // sysrq counts from the attach, which the loop that waits for it sees
+    // within a ms where the phase is to run.
+    in_turn(body("phase_sysrq"), &["long ms = wait_since_attach(g_sysrq_after_ms);", "write(fd, \"S\", 1)", "put_out(P_SYSRQ, t0, \"disabled by sysrq-S\", did);"]);
+    in_turn(body("phase_attach"), &["g_attached = 1;", "g_attached_at = now_ms();", "sleep_ms(g_want[P_SYSRQ] ? 1 : POLL_MS);"]);
     let main = INIT.split_once("int main(void) {").expect("the first process's main").1;
     in_turn(main, &["phase_attach();", "montauk_stop();", "phase_stall();", "phase_sysrq();", "phase_flap();", "phase_detach();"]);
 }

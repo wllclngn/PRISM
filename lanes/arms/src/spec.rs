@@ -72,22 +72,34 @@ fn is_label(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
 }
 
-/// `NAME=COMMAND` as the arm's label and argv, the binary made absolute so
-/// the arm names the same file under sudo and from any directory. `~` means
-/// `home`, the invoking user's, never HOME. The error says what to write.
-pub fn parse_spec(spec: &str, home: &Path) -> Result<(String, Vec<String>), String> {
+/// Whether `word` names the kernel's own scheduler, which no command loads.
+pub fn kernels_own(word: &str) -> bool {
+    word.trim().eq_ignore_ascii_case("eevdf")
+}
+
+/// `NAME=COMMAND` as the arm's label and its command as written. The error
+/// says what to write.
+pub(crate) fn labelled(spec: &str) -> Result<(&str, &str), String> {
     let (label, command) = match spec.split_once('=') {
         Some((label, command)) if !label.trim().is_empty() && !command.trim().is_empty() => {
-            (label.trim(), command)
+            (label.trim(), command.trim())
         }
-        _ => return Err(format!("--arm '{spec}': write NAME=/path/to/scheduler, with its flags if any")),
+        _ => return Err(format!("--arm '{spec}': write NAME=COMMAND, with its flags if any")),
     };
     if !is_label(label) {
         return Err(format!("--arm '{label}': a label is letters, digits, '_', '.' and '-'"));
     }
-    if label.eq_ignore_ascii_case("eevdf") {
-        return Err("--arm EEVDF: EEVDF is the kernel's own arm, the one no scheduler loads".into());
+    if kernels_own(label) {
+        return Err(format!("--arm {label}={command}: EEVDF is the kernel's own arm and takes no command: --arm eevdf alone names it"));
     }
+    Ok((label, command))
+}
+
+/// `NAME=COMMAND` as the arm's label and argv, the binary made absolute so
+/// the arm names the same file under sudo and from any directory. `~` means
+/// `home`, the invoking user's, never HOME. The error says what to write.
+pub fn parse_spec(spec: &str, home: &Path) -> Result<(String, Vec<String>), String> {
+    let (label, command) = labelled(spec)?;
     let mut argv = split(command).map_err(|e| format!("--arm {label}: {e}"))?;
     let exe = match argv[0].strip_prefix("~/") {
         Some(rest) => home.join(rest),

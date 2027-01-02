@@ -145,13 +145,14 @@ pub fn cell_id(kernel: &str, scheduler: &str, rep: i64) -> String {
 
 /// The words of the kernel's command line the guest's first process reads:
 /// The scratch disk's file system among them where it is not the ext4 that
-/// process takes it for, and the hold on a scheduler's load where there is
-/// one.
+/// process takes it for, and the hold on a scheduler's load and the time to
+/// its SysRq-S where there is one.
 pub fn words(t: &Ticket, id: &str) -> String {
     let r = &t.run;
     let scratch = if r.scratch_fs == "ext4" { String::new() } else { format!(" vmm.scratch={}", r.scratch_fs) };
     let hold = if r.attach_hold_s > 0 { format!(" vmm.attach_hold={}", r.attach_hold_s) } else { String::new() };
-    format!("vmm.cell={} vmm.duration={} vmm.phases={} vmm.trace={TRACED}{scratch}{hold}", slug(id), r.duration, r.phases.join(","))
+    let after = if r.sysrq_after_ms > 0 { format!(" vmm.sysrq_after={}", r.sysrq_after_ms) } else { String::new() };
+    format!("vmm.cell={} vmm.duration={} vmm.phases={} vmm.trace={TRACED}{scratch}{hold}{after}", slug(id), r.duration, r.phases.join(","))
 }
 
 /// Where the guest montauk's capture of the cell `id` is written while its
@@ -205,18 +206,7 @@ pub fn guest(t: &Ticket, kernel: &Path, initramfs: &Path, id: &str, capture: &Pa
             qemu,
         },
         disks: vec![Disk { name: "scratch".into(), size: SCRATCH.into(), fresh: true, fs: r.scratch_fs.clone(), iops: r.scratch_iops }],
-        run: Run {
-            root: false,
-            network: false,
-            bound: r.timeout,
-            stall: r.stall_s,
-            env: Vec::new(),
-            into: String::new(),
-            push: Vec::new(),
-            pull: Vec::new(),
-            qemu: Vec::new(),
-            given: Vec::new(),
-        },
+        run: Run { bound: r.timeout, stall: r.stall_s, ..Run::default() },
     })
 }
 
@@ -449,8 +439,8 @@ pub fn run(t: &Ticket, c: &Cell, rig: &Rig, me: &User) -> Result<CellRun, Fault>
         "cmdline": words(t, &id),
         "run": {
             "smp": r.smp, "threads": r.threads, "sockets": r.socket_count(), "numa": r.numa, "mem": r.mem, "duration": r.duration, "reps": r.reps, "phases": r.phases,
-            "attach_hold_s": r.attach_hold_s, "timeout": r.timeout, "stall_s": r.stall_s, "pin_vcpus": r.pin_vcpus,
-            "append": r.append, "scratch": {"fs": r.scratch_fs, "iops": r.scratch_iops},
+            "attach_hold_s": r.attach_hold_s, "sysrq_after_ms": r.sysrq_after_ms, "timeout": r.timeout, "stall_s": r.stall_s,
+            "pin_vcpus": r.pin_vcpus, "append": r.append, "scratch": {"fs": r.scratch_fs, "iops": r.scratch_iops},
         },
         "kernel_identity": kernel_identity,
         "scheduler_identity": scheduler_identity,

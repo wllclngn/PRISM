@@ -50,8 +50,8 @@ struct Typed {
 /// rounds takes it beside --rounds.
 const FLAGS: &[Flag<Typed, bool>] = &[
     Flag::valued(&["--by"], false, |t, v| if v.is_empty() { Err("--by takes a label's name".into()) } else { words::set(&mut t.by, v) }, "      --by LABEL              the axis: scheduler unless given, capture, version, commit or
-                              any label's name, a series' own or one its run's _info holds,
-                              as kernel"),
+                              any label's name, a series' own, one its run's _info holds,
+                              as kernel, or one its arm's own prism_arm does, as tree"),
     Flag::valued(&["--group"], false, group, "      --group NAME=PATH       a named group of runs in place of --by and PATH, a file or a
                               directory; repeatable, and a name given again adds a run to it"),
     Flag::valued(&["--metric"], false, |t, v| words::set(&mut t.o.metric, v), "      --metric SUBSTR         the metrics whose name holds SUBSTR and no other"),

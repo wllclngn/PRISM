@@ -298,10 +298,12 @@ fn the_machine_a_cell_boots_is_the_tickets() {
     let d = &g.disks[0];
     assert_eq!((d.name.as_str(), d.size.as_str(), d.fresh, d.fs.as_str(), d.iops), ("scratch", "2G", true, "xfs", 50));
     // Each word of PRISM's own on that line is one the first process reads,
-    // the hold on a scheduler's load among them where there is one.
+    // the hold on a scheduler's load and the time to its SysRq-S among them
+    // where there is one.
     t.run.attach_hold_s = 12;
+    t.run.sysrq_after_ms = 100;
     let own = cells::words(&t, "c");
-    assert_eq!(own, "vmm.cell=c vmm.duration=20 vmm.phases=attach,strand,detach vmm.trace=pand- vmm.scratch=xfs vmm.attach_hold=12");
+    assert_eq!(own, "vmm.cell=c vmm.duration=20 vmm.phases=attach,strand,detach vmm.trace=pand- vmm.scratch=xfs vmm.attach_hold=12 vmm.sysrq_after=100");
     for word in own.split(' ') {
         let key = word.split_once('=').expect("a word is KEY=VALUE").0.strip_prefix("vmm.").expect("PRISM's own words are vmm.'s");
         assert!(INIT.contains(&format!("cmdline_get(\"{key}\", ")), "the first process reads vmm.{key}");
@@ -393,7 +395,7 @@ fn a_cell_boots_its_kernel_and_image_and_keeps_what_the_guest_sent() {
     assert!(stamped(&format!("{}-rep0", cell["started"].as_str().unwrap()), 0), "{}", cell["started"]);
     assert_eq!(
         cell["run"],
-json!({"smp": 2, "threads": 2, "sockets": 1, "numa": 1, "mem": "1G", "duration": 20, "reps": 1, "phases": ["attach", "strand", "detach"], "attach_hold_s": 0, "timeout": 1800, "stall_s": 180, "pin_vcpus": false, "append": "", "scratch": {"fs": "ext4", "iops": 0}})
+json!({"smp": 2, "threads": 2, "sockets": 1, "numa": 1, "mem": "1G", "duration": 20, "reps": 1, "phases": ["attach", "strand", "detach"], "attach_hold_s": 0, "sysrq_after_ms": 0, "timeout": 1800, "stall_s": 180, "pin_vcpus": false, "append": "", "scratch": {"fs": "ext4", "iops": 0}})
     );
     let (kernel, _, identity) = built(&dir);
     assert_eq!(cell["kernel_identity"], Value::Object(kernel.identity.clone()), "the build's record, which names the image and the release itself");

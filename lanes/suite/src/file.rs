@@ -6,13 +6,13 @@
 //! it at once. It starts nothing.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use prism_core::log::{listed, reason};
+use prism_core::paths;
 use prism_core::tools::identifier;
 use toml::{Table, Value};
-
 
 /// Where a project's tree holds its suite.
 pub const FILE: &str = "tests/suite.toml";
@@ -22,7 +22,7 @@ const APART: &str = "suite.toml";
 /// The folder a project sits in, wherever a word of its file names one.
 const BESIDE: &str = "{beside}";
 
-const TOP: [&str; 3] = ["project", "env", "step"];
+const TOP: [&str; 5] = ["project", "freeze", "env", "writes", "step"];
 const STEP: [&str; 12] = ["name", "run", "limit", "after", "needs", "warn", "skip", "box", "scratch", "env", "bench", "held"];
 const NEEDS: [&str; 6] = ["programs", "paths", "devices", "hosts", "pipewire", "guests"];
 /// What PRISM sets for every child itself.
@@ -35,9 +35,21 @@ pub struct Project {
     pub name: String,
     /// The folder its tree is, which every step starts in.
     pub root: PathBuf,
+    /// The folders every step finds as they stood when the run was sent.
+    pub freeze: Vec<PathBuf>,
     /// What every step starts with.
     pub env: Vec<(String, String)>,
+    pub writes: Vec<Written>,
     pub steps: Vec<Step>,
+}
+
+/// What a project writes outside its tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Written {
+    /// One path, or every path that opens as it does where it ends with *.
+    pub path: PathBuf,
+    /// The step of its file that makes it again: None where none does.
+    pub by: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -57,8 +69,7 @@ pub struct Step {
     /// The exit codes that say it did not run.
     pub skip: Vec<i32>,
     pub hold: Hold,
-    /// It gets a TMPDIR of its own, which goes with it.
-    pub scratch: bool,
+    pub scratch: Scratch,
     pub kept: Option<Kept>,
     /// What it starts with beside its project's.
     pub env: Vec<(String, String)>,
@@ -75,6 +86,18 @@ pub enum Hold {
     /// Its command takes the box itself, and what it waits for it is no
     /// part of its limit.
     Wait,
+}
+
+/// What a step writes that goes with it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Scratch {
+    #[default]
+    None,
+    /// Its TMPDIR.
+    Tmp,
+    /// All of it: It has a home of its own and nothing of its caller's
+    /// session, and what it writes in its project's folder goes too.
+    All,
 }
 
 /// Why a step runs only where it is named.
@@ -138,7 +161,8 @@ pub struct Found {
 }
 
 impl Found {
-    fn project(root: PathBuf) -> Found {
+    /// The suite of the project whose tree is `root`.
+    pub fn project(root: PathBuf) -> Found {
         Found { file: root.join(FILE), root }
     }
 }
@@ -218,6 +242,7 @@ pub fn suite_of(text: &str, root: &Path, home: &Path) -> Read {
             folder(root)
         }
     };
+    let freeze = r.list(&top, "freeze").iter().map(|folder| r.path(folder)).collect();
     let env = r.env(&top);
     let steps: Vec<Step> = match raw.get("step") {
         Some(Value::Array(steps)) if !steps.is_empty() => steps.iter().enumerate().filter_map(|(n, step)| r.step(step, n + 1)).collect(),
@@ -236,7 +261,8 @@ pub fn suite_of(text: &str, root: &Path, home: &Path) -> Read {
             r.faults.push(format!("{same} steps are named {}: A name stands once in the file", step.name));
         }
     }
-    Read { project: Project { name, root: root.to_path_buf(), env, steps }, faults: r.faults, parsed: true }
+    let writes = r.writes(&top, &steps);
+    Read { project: Project { name, root: root.to_path_buf(), freeze, env, writes, steps }, faults: r.faults, parsed: true }
 }
 
 /// What a name may be, where one is not.
@@ -251,7 +277,7 @@ fn label(s: &str) -> bool {
 /// A time as a file writes one: Hours, minutes and seconds in that order,
 /// each a number and its letter, such as 30m or 1h30m. None for no time at
 /// all.
-fn time(s: &str) -> Option<Duration> {
+pub fn time(s: &str) -> Option<Duration> {
     let (mut rest, mut seconds) = (s, 0u64);
     for (unit, length) in [('h', 3600), ('m', 60), ('s', 1)] {
         if let Some((count, after)) = rest.split_once(unit) {
@@ -268,6 +294,23 @@ pub fn timed(length: Duration) -> String {
     let seconds = length.as_secs();
     let parts = [(seconds / 3600, 'h'), (seconds % 3600 / 60, 'm'), (seconds % 60, 's')];
     parts.iter().filter(|(count, _)| *count > 0).map(|(count, unit)| format!("{count}{unit}")).collect()
+}
+
+/// The paths `path` stands for now: Itself, or where it ends with *, every
+/// one that opens as it does.
+pub fn matched(path: &Path) -> Vec<PathBuf> {
+    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let (Some(opens), Some(folder)) = (name.strip_suffix('*'), path.parent()) else { return vec![path.to_path_buf()] };
+    let found = fs::read_dir(folder).into_iter().flatten().flatten();
+    found.filter(|entry| entry.file_name().to_string_lossy().starts_with(opens)).map(|entry| entry.path()).collect()
+}
+
+/// Whether all that `path` stands for is in what `other` does.
+pub fn falls_under(path: &Path, other: &Path) -> bool {
+    match other.to_string_lossy().strip_suffix('*') {
+        Some(opens) => path.to_string_lossy().starts_with(opens),
+        None => path.starts_with(other),
+    }
 }
 
 /// One table of the file, and what a fault calls it.
@@ -390,6 +433,48 @@ impl Reader<'_> {
         self.root.join(self.placed(word))
     }
 
+    /// What the project writes outside its tree, each path with the one of
+    /// `steps` that makes it again.
+    fn writes(&mut self, top: &Words, steps: &[Step]) -> Vec<Written> {
+        let Some(v) = top.table.get("writes") else { return Vec::new() };
+        let Some(table) = v.as_table() else {
+            self.wrong(top, "writes", v, "a table of paths, such as { \"/tmp/NAME-build\" = \"build\" }");
+            return Vec::new();
+        };
+        let w = Words { table, at: "writes".into() };
+        let mut writes = Vec::new();
+        for (word, v) in table {
+            let path = PathBuf::from(self.placed(word));
+            let by = match v {
+                Value::Boolean(false) => None,
+                Value::String(step) if steps.iter().any(|known| known.name == *step) => Some(step.clone()),
+                v => {
+                    self.wrong(&w, word, v, "the step of this file that makes it again, or false where none does");
+                    continue;
+                }
+            };
+            match self.undeclarable(&path) {
+                Some(why) => self.fault(&w, format!("{word} {why}")),
+                None => writes.push(Written { path, by }),
+            }
+        }
+        writes
+    }
+
+    /// Why a project declares nothing at `path`.
+    fn undeclarable(&self, path: &Path) -> Option<String> {
+        let said = path.to_string_lossy();
+        let opens = said.strip_suffix('*').unwrap_or(&said);
+        let plain = path.components().all(|part| matches!(part, Component::RootDir | Component::Normal(_)));
+        let named = |root: &PathBuf| path.starts_with(root) && opens.len() > root.as_os_str().len() + 1;
+        let own = [paths::cache(self.home), PathBuf::from(paths::TMP)];
+        match () {
+            () if opens.contains('*') => Some("holds a * that is not its end: One at the end stands for every path that opens so".into()),
+            () if !plain || !paths::build_roots(self.home).iter().any(named) => Some("is no path under /tmp, /var/tmp or ~/.cache: What a project writes anywhere else is its tree's, an install or its user's settings".into()),
+            () => own.iter().find(|own| falls_under(path, own) || falls_under(own, path)).map(|own| format!("takes in {}, which is PRISM's own", own.display())),
+        }
+    }
+
     /// One step, the `n`th of the file: None where it is no table.
     fn step(&mut self, step: &Value, n: usize) -> Option<Step> {
         let Some(table) = step.as_table() else {
@@ -423,15 +508,30 @@ impl Reader<'_> {
             warn: self.codes(&w, "warn"),
             skip: self.codes(&w, "skip"),
             hold: self.hold(&w),
-            scratch: self.flag(&w, "scratch"),
+            scratch: self.scratch(&w),
             kept: self.kept(&w),
             env: self.env(&w),
         };
         if let Some(code) = step.warn.iter().find(|code| step.skip.contains(code)) {
             self.fault(&w, format!("exit {code} stands under warn and under skip: One code says one thing"));
         }
-        if step.scratch && step.env.iter().any(|(name, _)| name == "TMPDIR") {
-            self.fault(&w, "env sets TMPDIR, which scratch hands the step itself");
+        let handed: &[&str] = match step.scratch {
+            Scratch::None => &[],
+            Scratch::Tmp => &["TMPDIR"],
+            Scratch::All => &["TMPDIR", "HOME"],
+        };
+        for (name, _) in step.env.iter().filter(|(name, _)| handed.contains(&name.as_str())) {
+            self.fault(&w, format!("env sets {name}, which scratch hands the step itself"));
+        }
+        if step.scratch == Scratch::All {
+            let leans = [
+                (step.hold == Hold::Wait, "box = \"wait\""),
+                (step.needs.contains(&Need::PipeWire), "a need of pipewire"),
+                (step.needs.iter().any(|need| matches!(need, Need::Guest(_))), "a need of a guest"),
+            ];
+            for (_, what) in leans.iter().filter(|(leans, _)| *leans) {
+                self.fault(&w, format!("scratch = \"all\" closes its caller's home and session to the step, and {what} is for one that uses them"));
+            }
         }
         Some(step)
     }
@@ -497,6 +597,18 @@ impl Reader<'_> {
             Some((v, _)) => {
                 self.wrong(w, "box", v, "\"hold\", where PRISM holds the box for the step, or \"wait\", where the step's command takes the box itself");
                 Hold::None
+            }
+        }
+    }
+
+    fn scratch(&mut self, w: &Words) -> Scratch {
+        match w.table.get("scratch") {
+            None | Some(Value::Boolean(false)) => Scratch::None,
+            Some(Value::Boolean(true)) => Scratch::Tmp,
+            Some(v) if v.as_str() == Some("all") => Scratch::All,
+            Some(v) => {
+                self.wrong(w, "scratch", v, "true, for a TMPDIR that goes with the step, or \"all\", where all it writes does");
+                Scratch::None
             }
         }
     }

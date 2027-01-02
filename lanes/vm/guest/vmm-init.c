@@ -15,8 +15,9 @@
 //
 // Two more run only where vmm.phases names them, each in the detach's place:
 // stall has the kernel's own watchdog put the scheduler out, and sysrq has
-// SysRq-S do it. vmm.attach_hold holds the thread that loads the scheduler
-// still for that many seconds.
+// SysRq-S do it, at once or vmm.sysrq_after ms after the attach.
+// vmm.attach_hold holds the thread that loads the scheduler still for that
+// many seconds.
 //
 // One more runs only where vmm.phases names it: bench, after the attach, in the
 // load phases' place. PRISM's own binary in the image runs the cells of the
@@ -197,6 +198,8 @@ static char g_trace[256] = "pand-";
 static long g_duration = 20;
 // How long the thread that loads the scheduler is held still: 0 for not at all.
 static long g_attach_hold_ms;
+// How long after the attach sysrq puts the scheduler out: 0 for at once.
+static long g_sysrq_after_ms;
 static int g_want[P_COUNT];
 // The CPUs online now, which every workload sizes itself to, and the CPUs the
 // guest booted with, cpu0 to g_cpus - 1.
@@ -221,6 +224,8 @@ static struct {
 
 static struct child *g_schedc;
 static int g_attached;
+// When the attach was seen.
+static long g_attached_at;
 static int g_sched_finished;
 static struct child *g_montauk;
 static int g_montauk_tried;
@@ -767,6 +772,11 @@ static void parse_cmdline(void) {
     long held = strtol(hold, NULL, 10);
     if (held >= 1)
         g_attach_hold_ms = held * 1000L;
+    char after[32] = "";
+    cmdline_get("sysrq_after", after, sizeof(after));
+    long ms = strtol(after, NULL, 10);
+    if (ms >= 1)
+        g_sysrq_after_ms = ms;
     char phases[512] = "";
     cmdline_get("phases", phases, sizeof(phases));
     if (!phases[0]) {
@@ -1350,6 +1360,7 @@ static void phase_attach(void) {
         if (fresh && !g_schedc->done && !strcmp(st, "enabled") &&
             (!g_sched.ops[0] || !strcmp(ops, g_sched.ops))) {
             g_attached = 1;
+            g_attached_at = now_ms();
             break;
         }
         if (g_schedc->done) {
@@ -1362,7 +1373,8 @@ static void phase_attach(void) {
             snprintf(why, sizeof(why), "not attached after %ld s", bound / 1000);
             break;
         }
-        sleep_ms(POLL_MS);
+        // sysrq counts from the attach, which is then seen within a ms of it.
+        sleep_ms(g_want[P_SYSRQ] ? 1 : POLL_MS);
     }
     kv("attach.ms", "%ld", now_ms() - t0);
     kv("attach.state", "%s", st);
@@ -2260,14 +2272,35 @@ static void phase_stall(void) {
     put_out(P_STALL, t0, "runnable task stall", did);
 }
 
+// Waits until it is `after` ms since the attach, in one wait on the end of the
+// scheduler's program: But for a console line every HEARTBEAT_MS, nothing of
+// this process's wakes beside the scheduler. How many ms after the attach it
+// is then: More where the phases ahead took longer, and fewer where the program
+// ended first.
+static long wait_since_attach(long after) {
+    reap();
+    struct pollfd end = {.fd = g_schedc->done ? -1 : (int)syscall(SYS_pidfd_open, g_schedc->pid, 0), .events = POLLIN};
+    for (;;) {
+        long ms = now_ms() - g_attached_at, left = after - ms;
+        if (left <= 0 || g_schedc->done || end.revents) {
+            if (end.fd >= 0)
+                close(end.fd);
+            return ms;
+        }
+        if (poll(&end, 1, left < HEARTBEAT_MS ? (int)left : HEARTBEAT_MS) == 0 && left > HEARTBEAT_MS)
+            say("SysRq-S in %ld s", (left - HEARTBEAT_MS) / 1000);
+    }
+}
+
 // sysrq: SysRq-S, the kernel's own way to put out a scheduler that has done
-// nothing wrong.
+// nothing wrong, g_sysrq_after_ms after its attach.
 static void phase_sysrq(void) {
     if (!g_want[P_SYSRQ])
         return;
     long t0 = now_ms();
     if (none_to_end(P_SYSRQ, t0))
         return;
+    long ms = wait_since_attach(g_sysrq_after_ms);
     int fd = open(SYSRQ, O_WRONLY | O_CLOEXEC);
     ssize_t w = fd < 0 ? -1 : write(fd, "S", 1);
     int e = w == 1 ? 0 : w < 0 ? errno : EIO;
@@ -2277,7 +2310,10 @@ static void phase_sysrq(void) {
         phase_end(P_SYSRQ, "fail", t0, "%s: %s", SYSRQ, strerror(e));
         return;
     }
-    put_out(P_SYSRQ, t0, "disabled by sysrq-S", "SysRq-S");
+    char did[64];
+    snprintf(did, sizeof(did), "SysRq-S %ld ms after the attach", ms);
+    kv("sysrq.after_ms", "%ld", ms);
+    put_out(P_SYSRQ, t0, "disabled by sysrq-S", did);
 }
 
 static void phase_detach(void) {

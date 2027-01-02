@@ -8,7 +8,7 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use prism_bench::engine::{expand, fill};
 use prism_bench::{Context, Holds, Proc, Value, rest, run_cell, take_readings};
@@ -388,13 +388,14 @@ fn a_process_waits_for_a_stop_under_way_before_it_starts() {
     let b = bench(&one_cell(
         "",
         &format!(
-            "[[cell.phase]]\nname = \"p\"\nseconds = 0.5\nproc = [\n  {{ run = {SLOW_TO_STOP}, stop = true, until = 0.1 }},\n  {{ run = [\"date\", \"+%s.%N\"], series = \"began\" }},\n  {{ run = {started}, at = 0.1, stop = true, series = \"after\" }},\n]\n"
+            "[[cell.phase]]\nname = \"p\"\nseconds = 0.5\nproc = [\n  {{ run = {SLOW_TO_STOP}, stop = true, until = 0.1 }},\n  {{ run = {started}, at = 0.1, stop = true, series = \"after\" }},\n]\n"
         ),
     ));
+    let began = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
     let run = run_cell(&b.cells[0], &ctx(&[0], &[]), &fixture("after-stop"), &mut Stays);
     assert!(run.failures.is_empty(), "{:?}", run.failures);
-    let (began, after) = (values(&run.series["began"][0])[0], values(&run.series["after"][0])[0]);
-    assert!(after - began >= 0.38, "due at 0.1s, it starts once the stop of 0.3s begun there has ended: {began} {after}");
+    let after = values(&run.series["after"][0])[0] - began;
+    assert!(after >= 0.399, "due at 0.1s, it starts once the stop of 0.3s begun there has ended: {after}");
 }
 
 #[test]
@@ -659,7 +660,7 @@ fn a_span_is_first_start_to_last_end_and_a_phase_lasts_its_seconds() {
         "",
         r#"[[cell.phase]]
 name = "wall"
-proc = [{ run = ["sleep", "0.2"], copies = 2, span = "w" }]
+proc = [{ run = ["sleep", "0.2"], copies = 2, span = "w" }, { run = ["sleep", "0.4"], span = "w" }]
 [[cell.phase]]
 name = "late"
 seconds = 0.3
@@ -670,8 +671,40 @@ proc = [{ run = ["true"], at = 0.1 }]
     let run = run_cell(&b.cells[0], &ctx(&[0], &[]), &fixture("span"), &mut Stays);
     assert!(run.failures.is_empty(), "{:?}", run.failures);
     assert!(t0.elapsed() >= Duration::from_millis(500));
-    let span = values(&run.series["w"][0]);
-    assert!(span.len() == 1 && (0.2..2.0).contains(&span[0]), "{span:?}");
+    let spans: Vec<Vec<f64>> = run.series["w"].iter().map(|file| values(file)).collect();
+    assert!(matches!(&spans[..], [two, one] if two.len() == 1 && one.len() == 1 && two[0] >= 0.2 && one[0] >= 0.4 && two[0] < one[0]), "each group's own, though one name takes both: {spans:?}");
+}
+
+/// What a process takes of the CPUs is read from outside it, whatever it
+/// starts counted with it, and a worker's over the phases something is read
+/// of: Its time in a warmup is in none of them.
+#[test]
+fn cpu_time_is_each_process_s_own_and_a_worker_s_over_the_phases_that_are_read() {
+    let spins = "while :; do :; done";
+    let body = format!(
+        r#"background = [{{ run = ["sh", "-c", "{spins}"], copies = 2, cpu_time = "pinned" }}, {{ run = ["sleep", "60"], cpu_time = "idle" }}]
+[[cell.phase]]
+name = "warmup"
+seconds = 0.5
+proc = [{{ run = ["true"] }}]
+[[cell.phase]]
+name = "run"
+proc = [
+  {{ run = ["sh", "-c", "timeout 0.4 sh -c '{spins}'; exit 0"], copies = 2, cpu_time = "free", span = "wall" }},
+  {{ run = ["sleep", "0.2"], cpu_time = "slept" }},
+]
+"#
+    );
+    let b = bench(&one_cell("", &body));
+    let run = run_cell(&b.cells[0], &ctx(&[0], &[]), &fixture("cpu-time"), &mut Stays);
+    assert!(run.failures.is_empty(), "{:?}", run.failures);
+    let read = |name: &str| -> Vec<f64> { run.series[name].iter().flat_map(|file| values(file)).collect() };
+    let wall = read("wall")[0];
+    for (name, least, most) in [("free", 0.1, wall), ("pinned", 0.1, wall + 0.1), ("idle", 0.0, 0.05), ("slept", 0.0, 0.05)] {
+        let took = read(name);
+        assert_eq!(took.len(), if ["free", "pinned"].contains(&name) { 2 } else { 1 }, "{name}: a value a process: {took:?}");
+        assert!(took.iter().all(|cpu| (least..=most).contains(cpu)), "{name}: {took:?} of the run's {wall}s");
+    }
 }
 
 #[test]

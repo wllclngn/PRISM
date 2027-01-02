@@ -52,6 +52,8 @@ pub struct Iteration {
     pub mapped: Vec<Mapped>,
     /// Whether its arm stopped holding while it ran.
     pub gone: bool,
+    /// How many seconds it took, from its rest to its readings.
+    pub took: Option<f64>,
 }
 
 /// What a run read of one field of a loaded scheduler's map, sampled from
@@ -302,6 +304,9 @@ pub struct Draw {
     pub failures: Vec<String>,
     /// Whether its arm stopped holding while it ran.
     pub gone: bool,
+    /// How many seconds it took, from its rest to montauk's last report of
+    /// it, as an iteration's.
+    pub took: Option<f64>,
 }
 
 /// The threads outside the pass that held a CPU longest through a draw:
@@ -392,8 +397,9 @@ impl Draw {
     }
 }
 
-/// The tree a build was made in, as PRISM's record of it reads: A project's
-/// old tree, or the one a kept build came from.
+/// The tree a build was made of, as PRISM's record of it reads: A project's
+/// old tree, the one a kept build came from or the folder a build PRISM ran
+/// was given.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tree {
     /// The digest of its files, which is its name.
@@ -410,12 +416,14 @@ pub struct Tree {
 pub struct Build {
     /// The program's digest.
     pub binary: String,
-    /// The tree it was built in: None for a program that stands in no tree
-    /// PRISM made.
+    /// The tree it was built from: None for a program that stands in no tree
+    /// PRISM made and that PRISM ran no build of.
     pub tree: Option<Tree>,
-    /// What the program answered to --version, its first line: None for one
-    /// that gave no answer.
+    /// What the program answered to --version, its first line, or what the
+    /// operator gave for it: None for one that gave no answer.
     pub version: Option<String>,
+    /// The operator's labels on the arm alone, as --info gave them.
+    pub info: Vec<(String, String)>,
 }
 
 /// As much of a digest as names a build in a line.
@@ -429,10 +437,13 @@ impl Build {
             Some(version) => format!("{version}, binary {}", short(&self.binary)),
             None => format!("binary {}", short(&self.binary)),
         };
-        let Some(tree) = &self.tree else { return binary };
-        let commit = if tree.commit.is_empty() { "no commit".to_string() } else { short(&tree.commit) };
-        let dirty = if tree.dirty { ", with work not committed" } else { "" };
-        format!("{binary}, of the tree {} at {commit}{dirty}", short(&tree.digest))
+        let tree = self.tree.as_ref().map_or_else(String::new, |tree| {
+            let commit = if tree.commit.is_empty() { "no commit".to_string() } else { short(&tree.commit) };
+            let dirty = if tree.dirty { ", with work not committed" } else { "" };
+            format!(", of the tree {} at {commit}{dirty}", short(&tree.digest))
+        });
+        let info: String = self.info.iter().map(|(name, value)| format!(", {name}={value}")).collect();
+        format!("{binary}{tree}{info}")
     }
 }
 

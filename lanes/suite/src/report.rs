@@ -3,6 +3,7 @@
 //! lowest failure and names what did not run for it: One cause reads as
 //! one.
 
+use std::fmt::Display;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -74,17 +75,47 @@ pub struct Run<'a> {
     /// How long it ran, its waits for the box left out.
     pub took: Duration,
     pub waited: Duration,
-    /// What else took the CPUs beside the steps, as the run says it: None
-    /// where that is unread or no step ran.
-    pub beside: Option<&'a str>,
-    /// What the steps left behind, as the run says it: None where that is
-    /// unread or no step ran.
-    pub left: Option<&'a str>,
+    /// What else took the CPUs beside the steps and what those left behind,
+    /// each under its name as the run says it: Nothing for what is unread, or
+    /// where no step ran.
+    pub facts: &'a [(&'a str, String)],
 }
 
 /// `length` in seconds, to a tenth.
 pub fn seconds(length: Duration) -> String {
     format!("{:.1}", length.as_secs_f64())
+}
+
+/// One line of a report's head.
+pub fn fact(name: &str, value: impl Display) -> String {
+    format!("{:<13}{value}", format!("{name}:"))
+}
+
+/// What a run took of the box and left on it, the last lines of a head, and
+/// the steps it was stopped ahead of.
+pub fn spent(r: &Run) -> Vec<String> {
+    let mut out = vec![fact("SECONDS", seconds(r.took))];
+    if r.waited >= Duration::from_secs(1) {
+        out.push(fact("WAITED", format!("{} for the box", seconds(r.waited))));
+    }
+    out.extend(r.facts.iter().map(|(name, said)| fact(name, said)));
+    let left: Vec<String> = r.picked.steps.iter().filter(|at| !r.outcomes.iter().any(|o| o.step == **at)).map(|at| r.suite.name(*at)).collect();
+    if !left.is_empty() {
+        out.push(fact("STOPPED", format!("before {}", listed(&left))));
+    }
+    out
+}
+
+/// A step that is no plain pass: How it ended and where what it printed is.
+pub fn ended_line(suite: &Suite, o: &Outcome) -> String {
+    let log = o.log.as_ref().map(|log| format!(": {}", log.display())).unwrap_or_default();
+    format!("{} {}{log}", suite.name(o.step), o.note)
+}
+
+/// Every step that came to an end, a row each.
+pub fn step_rows(r: &Run) -> Vec<String> {
+    let rows: Vec<[String; 3]> = r.outcomes.iter().map(|o| [r.suite.name(o.step), o.verdict.to_string(), o.took.map_or_else(|| "--".into(), seconds)]).collect();
+    table::report(&["STEP", "VERDICT", "SECONDS"], &rows)
 }
 
 /// The report: What failed and what did not run for it, then every step,
@@ -98,32 +129,13 @@ pub fn run_text(r: &Run) -> String {
             projects.push(project);
         }
     }
-    let mut out = vec!["PRISM SUITE".to_string()];
-    let mut fact = |name: &str, value: String| out.push(format!("{:<13}{value}", format!("{name}:")));
-    fact("PRISM", r.version.to_string());
-    fact("MADE", r.made.to_string());
-    fact("PROJECTS", projects.join(", "));
-    fact("STEPS", counted(r.outcomes));
-    fact("SECONDS", seconds(r.took));
-    if r.waited >= Duration::from_secs(1) {
-        fact("WAITED", format!("{} for the box", seconds(r.waited)));
-    }
-    if let Some(beside) = r.beside {
-        fact("OTHER WORK", beside.to_string());
-    }
-    if let Some(left) = r.left {
-        fact("LEFT BEHIND", left.to_string());
-    }
-    let left: Vec<String> = r.picked.steps.iter().filter(|at| !r.outcomes.iter().any(|o| o.step == **at)).map(|at| r.suite.name(*at)).collect();
-    if !left.is_empty() {
-        fact("STOPPED", format!("before {}", listed(&left)));
-    }
+    let mut out = vec!["PRISM SUITE".to_string(), fact("PRISM", r.version), fact("MADE", r.made), fact("PROJECTS", projects.join(", ")), fact("STEPS", counted(r.outcomes))];
+    out.extend(spent(r));
     let failed: Vec<&Outcome> = r.outcomes.iter().filter(|o| o.verdict.failed()).collect();
     if !failed.is_empty() {
         out.extend([String::new(), "FAILED".into()]);
         for o in failed {
-            let log = o.log.as_ref().map(|log| format!(": {}", log.display())).unwrap_or_default();
-            out.push(format!("{} {}{log}", name(o), o.note));
+            out.push(ended_line(r.suite, o));
             let behind: Vec<String> = r.outcomes.iter().filter(|other| other.cause == Some(o.step)).map(name).collect();
             if !behind.is_empty() {
                 out.push(format!("not run for it: {}", listed(&behind)));
@@ -131,8 +143,7 @@ pub fn run_text(r: &Run) -> String {
         }
     }
     out.push(String::new());
-    let rows: Vec<[String; 3]> = r.outcomes.iter().map(|o| [name(o), o.verdict.to_string(), o.took.map_or_else(|| "--".into(), seconds)]).collect();
-    out.extend(table::report(&["STEP", "VERDICT", "SECONDS"], &rows));
+    out.extend(step_rows(r));
     // What failed stands above with what did not run for it.
     let stands = |o: &&Outcome| !o.cause.is_some_and(|cause| r.outcomes.iter().any(|root| root.step == cause && root.verdict.failed()));
     for (title, verdict) in [("WARNED", Verdict::Warn), ("SKIPPED", Verdict::Skip), ("HELD", Verdict::Held)] {

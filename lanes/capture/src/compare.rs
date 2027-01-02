@@ -103,36 +103,50 @@ fn sample_labels(text: &str) -> BTreeMap<String, String> {
     }
 }
 
-/// The labels of the first _info series the .prom at `file` holds, where a
-/// run says what it is: None for a file that holds no such series or cannot
-/// be read.
-fn info_of(file: &Path) -> BTreeMap<String, String> {
-    let Ok(open) = File::open(file) else { return BTreeMap::new() };
-    let lines = BufReader::new(open).lines().map_while(Result::ok);
-    let info = lines.filter(|line| !line.starts_with('#')).find_map(|line| {
-        let (name, held) = line.split_once('{')?;
-        name.ends_with("_info").then(|| sample_labels(held))
-    });
-    info.unwrap_or_default()
+/// The metric one sample of which says what an arm ran, by the arm as its
+/// scheduler label.
+const ARM: &str = "prism_arm";
+
+/// What a .prom names `label` as: For its run, on its first _info series,
+/// and for each arm of it, on the arm's own sample. Nothing for a file that
+/// holds neither or cannot be read.
+fn named_in(file: &Path, label: &str) -> (Option<String>, BTreeMap<String, String>) {
+    let (mut info, mut arms) = (None, BTreeMap::new());
+    let Ok(open) = File::open(file) else { return (None, arms) };
+    for line in BufReader::new(open).lines().map_while(Result::ok).filter(|line| !line.starts_with('#')) {
+        let Some((name, held)) = line.split_once('{') else { continue };
+        if name == ARM {
+            let mut labels = sample_labels(held);
+            arms.extend(labels.remove("scheduler").zip(labels.remove(label)));
+        } else if name.ends_with("_info") {
+            info.get_or_insert_with(|| sample_labels(held));
+        }
+    }
+    (info.and_then(|mut info| info.remove(label)), arms)
 }
 
 /// `rows` with the axis on each row that has no such label of its own and
-/// whose run names one on its _info, so runs part along what a .prom says
-/// of the whole run, its kernel or a label --info gave, as along what each
-/// row says. montauk's rows give a run's version and commit from its _info
-/// and no other label of it, so each file is read here once for the rest.
+/// whose run names one on its _info, or else its arm on the arm's own
+/// sample: So runs part along what a .prom says of the whole run, its
+/// kernel or a label --info gave, and along what it says each arm ran, a
+/// build's version or its tree, as along what each row says. montauk's rows
+/// give a run's version and commit from its _info and nothing else of
+/// either, so each file is read here once for the rest.
 pub fn informed(mut rows: Vec<Row>, ask: &Ask) -> Vec<Row> {
-    let label = match &ask.axis {
-        Axis::Label(label) if label != "version" && label != "commit" => label,
-        _ => return rows,
+    let Axis::Label(label) = &ask.axis else { return rows };
+    let has = |row: &Row| {
+        let read = match label.as_str() {
+            "version" => row.version.as_str(),
+            "commit" => row.commit.as_str(),
+            _ => "",
+        };
+        row.labels.contains_key(label) || !read.is_empty()
     };
-    let mut named: BTreeMap<String, Option<String>> = BTreeMap::new();
-    for row in rows.iter_mut().filter(|row| !row.labels.contains_key(label)) {
-        if !named.contains_key(&row.file) {
-            named.insert(row.file.clone(), info_of(Path::new(&row.file)).remove(label));
-        }
-        if let Some(value) = named[&row.file].clone() {
-            row.labels.insert(label.clone(), value);
+    let mut named = BTreeMap::new();
+    for row in rows.iter_mut().filter(|row| !has(row)) {
+        let (run, arms) = named.entry(row.file.clone()).or_insert_with(|| named_in(Path::new(&row.file), label));
+        if let Some(value) = run.as_ref().or_else(|| arms.get(row.labels.get("scheduler")?)) {
+            row.labels.insert(label.clone(), value.clone());
         }
     }
     rows

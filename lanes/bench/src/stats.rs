@@ -152,6 +152,19 @@ pub fn count_by_first(file: &Path, test: Option<&str>) -> Result<BTreeMap<String
         .collect()
 }
 
+/// The median of each of `groups`, in their order: sublimation's, every
+/// group in one call. A thread that finds PRISM exiting halts.
+pub fn medians(groups: &[Vec<f64>]) -> Result<Vec<f64>, String> {
+    let lines: String = groups.iter().enumerate().flat_map(|(at, group)| group.iter().map(move |value| format!("{at} {value}\n"))).collect();
+    let mut medians = vec![None; groups.len()];
+    for line in lines_of(&["group", "1", "median", "2", "--json"], &lines)? {
+        let read = line.split_once(' ').and_then(|(at, median)| Some((at.parse::<usize>().ok()?, median.parse::<f64>().ok()?)));
+        let (at, median) = read.ok_or_else(|| format!("{SUBLIMATION} group: its line {line:?} is no group and median"))?;
+        medians[at] = Some(median);
+    }
+    medians.into_iter().collect::<Option<_>>().ok_or_else(|| format!("{SUBLIMATION} group: a group of no value has no median"))
+}
+
 /// One file of every line of `files`, each file's in turn: What sublimation
 /// reads on its stdin in their place. A file whose last line ends in no
 /// newline is given one, so no value of one file runs into the next file's

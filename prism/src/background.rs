@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use prism_bench::{engine, spec};
-use prism_core::child::{Child, Ended, Output, Spawn};
+use prism_core::child::{Child, Ended, Laid, Output, Spawn};
 use prism_core::guard;
 use prism_core::log;
 use prism_core::paths;
@@ -60,9 +60,10 @@ pub struct Held {
     pub held: bool,
 }
 
-/// Start each load in its order, as the invoking user: Its stdout is
-/// dropped, and its stderr is PRISM's own, where one that cannot run says so.
-pub fn start(loads: &[String], me: &User) -> Result<Vec<Load>, String> {
+/// Start each load in its order, as the invoking user, with `laid` laid for
+/// it: Its stdout is dropped, and its stderr is PRISM's own, where one that
+/// cannot run says so.
+pub fn start(loads: &[String], me: &User, laid: &[Laid]) -> Result<Vec<Load>, String> {
     let words = loads.iter().map(|said| words(said)).collect::<Result<Vec<_>, _>>()?;
     let staged = match words.iter().any(|words| carried(&words[0])) {
         true => Some(Staged::stage(&paths::workloads()).map_err(|e| format!("the workloads did not stage: {e}"))?),
@@ -81,7 +82,7 @@ pub fn start(loads: &[String], me: &User) -> Result<Vec<Load>, String> {
         if let Some(workload) = staged.as_ref().and_then(|staged| staged.path(&words[0])) {
             argv[0] = PathBuf::into_os_string(workload);
         }
-        let child = match Spawn::new(&argv).as_user(me).stdout(Output::Null).start() {
+        let child = match Spawn::new(&argv).as_user(me).laid(laid).stdout(Output::Null).start() {
             Ok(child) => child,
             Err(_) if guard::exiting() => guard::halt(),
             Err(e) => return Err(format!("--background {said} did not start: {e}")),

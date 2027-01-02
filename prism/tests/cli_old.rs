@@ -312,16 +312,16 @@ fn old_reads_a_tree_whose_folder_others_can_write_as_none_of_its_own() {
 #[test]
 fn old_refuses_a_usage_error_with_its_own_usage() {
     let cases: [(&[&str], &str); 14] = [
-        (&["old"], "no form given: make, show or drop"),
-        (&["old", "frob"], "no form frob: make, show or drop"),
+        (&["old"], "no form given: make, test, show or drop"),
+        (&["old", "frob"], "no form frob: make, test, show or drop"),
         (&["old", "drop"], "drop takes the digest of the kept build it removes"),
         (&["old", "make", "a", "b"], "unexpected argument b"),
         (&["old", "show", "--replace"], "--replace goes with make, not show"),
         (&["old", "drop", "ab", "--with", "x"], "--with goes with make, not drop"),
-        (&["old", "show", "--", "true"], "a command after -- goes with make, not show"),
-        (&["old", "make", "--"], "-- takes the command that builds the tree"),
+        (&["old", "show", "--", "true"], "a command after -- goes with make and test, not show"),
+        (&["old", "make", "--"], "-- takes a command: What builds the tree, or a test"),
         (&["old", "make", "--keep", "x"], "--keep goes with --replace: It keeps what the tree it removes built"),
-        (&["old", "make", "--json"], "--json goes with show, not make"),
+        (&["old", "make", "--json"], "--json goes with show and test, not make"),
         (&["old", "make", "--with"], "--with takes a value"),
         (&["old", "make", "--commit"], "--commit takes a value"),
         (&["old", "show", "--commit", "HEAD"], "--commit goes with make, not show"),

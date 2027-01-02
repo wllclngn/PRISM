@@ -6,8 +6,10 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use common::{fixture, git, program};
+use prism_arms::built::{Found, set_down};
 use prism_arms::old::{self, Old, RECORD, Standing};
 use prism_core::sha256;
+use prism_core::tree::Frozen;
 use prism_core::user::User;
 
 fn me() -> User {
@@ -43,16 +45,17 @@ fn paths(old: &Old) -> Vec<&str> {
 }
 
 #[test]
-fn a_project_is_called_by_its_folders_name_in_lowercase() {
+fn a_project_is_called_by_its_suites_name_or_its_folders_in_lowercase() {
     let dir = fixture("old-name");
     let folder = project(&dir);
-    assert_eq!(old::project(&folder), Ok("project".into()));
+    assert_eq!(old::project(&folder, None), Ok("project".into()));
     assert_eq!(old::place(Path::new("/tmp"), "project"), Path::new("/tmp/project-old"));
     assert_eq!(old::kept_under(Path::new("/home/tester"), "project"), Path::new("/home/tester/.cache/prism/old/project"));
-    let spaced = dir.join("Two Words");
-    fs::create_dir_all(&spaced).unwrap();
-    assert!(old::project(&spaced).unwrap_err().ends_with("a project's folder is named in letters, digits, '-', '_' and '.'"));
-    assert!(old::project(&dir.join("none")).is_err());
+    let other = dir.join("μEd");
+    fs::create_dir_all(&other).unwrap();
+    assert!(old::project(&other, None).unwrap_err().contains("and \"μed\" is the project's name: project = \"NAME\" in its tests/suite.toml gives it one"));
+    assert_eq!(old::project(&other, Some("uEd")), Ok("ued".into()));
+    assert!(old::project(&dir.join("none"), None).is_err());
 }
 
 #[test]
@@ -298,7 +301,7 @@ fn a_tree_whose_folder_is_not_the_users_own_reads_as_none_of_prisms() {
     let sched = at.join("target/release/sched");
     program(&sched, "#!/bin/true\n");
     let digest = sha256::hex(b"#!/bin/true\n");
-    assert_eq!(old::build_of(&sched, &me()).unwrap(), (digest.clone(), Ok(Some(made.made.clone()))));
+    assert_eq!(old::build_of(&sched, &dir.join("builds"), &me()).unwrap(), (digest.clone(), Ok(Some(made.made.clone()))));
     // Open to others, its record is anyone's to have written.
     fs::set_permissions(&at, fs::Permissions::from_mode(0o777)).unwrap();
     let why = format!("{} can be written by its group or by others", at.display());
@@ -306,7 +309,7 @@ fn a_tree_whose_folder_is_not_the_users_own_reads_as_none_of_prisms() {
     let refused = format!("{} stands already and PRISM did not make it ({why}): PRISM removes only a tree it made", at.display());
     assert_eq!(old::make(&folder, &at, &[], &me()).unwrap_err(), refused);
     assert_eq!(old::make_of(&folder, "HEAD", &at, &[], &me()).unwrap_err(), refused);
-    assert_eq!(old::build_of(&sched, &me()).unwrap(), (digest, Err(why)));
+    assert_eq!(old::build_of(&sched, &dir.join("builds"), &me()).unwrap(), (digest, Err(why)));
     assert!(at.join(RECORD).exists() && sched.exists(), "and it stands as it was");
     // Closed again it is the tree it was, and a link to it is none.
     fs::set_permissions(&at, fs::Permissions::from_mode(0o755)).unwrap();
@@ -384,6 +387,28 @@ fn a_program_is_kept_past_its_tree_under_the_trees_digest() {
     assert!(old::kept(&kept).is_empty());
 }
 
+/// A build's record lists what its removal takes, so one that lists a file
+/// outside its folder is no record and takes nothing.
+#[test]
+fn a_record_that_names_a_file_outside_its_folder_is_none() {
+    let dir = fixture("old-outside");
+    let folder = project(&dir);
+    let (made, _) = old::make(&folder, &dir.join("project-old"), &[], &me()).unwrap();
+    let kept = dir.join("kept");
+    let to = made.keep(&["run.py".into()], &kept, &me()).unwrap();
+    let (record, beside) = (to.join(RECORD), dir.join("theirs.txt"));
+    let sound = fs::read_to_string(&record).unwrap();
+    fs::write(&beside, "theirs\n").unwrap();
+    for outside in ["../../theirs.txt", beside.to_str().unwrap(), ".."] {
+        fs::write(&record, format!("{sound}{} 644 {outside}\n", sha256::hex(b"theirs\n"))).unwrap();
+        assert_eq!(old::read_record(&to).unwrap_err(), format!("{} is no record of an old tree", record.display()), "{outside}");
+        assert!(old::kept(&kept).is_empty(), "no build to drop: {outside}");
+    }
+    fs::write(&record, sound).unwrap();
+    old::read_record(&to).unwrap().remove().unwrap();
+    assert!(!to.exists() && beside.exists());
+}
+
 #[test]
 fn a_program_says_the_tree_it_stands_in() {
     let dir = fixture("old-program");
@@ -406,12 +431,56 @@ fn a_program_says_the_tree_it_stands_in() {
     assert_eq!(old::of_program(&dir.join("none")), None);
     // A build is the program's digest and the tree that vouches for it.
     let digest = sha256::hex(b"#!/bin/true\n");
-    assert_eq!(old::build_of(&sched, &me()).unwrap(), (digest.clone(), Ok(Some(made.made.clone()))));
-    assert_eq!(old::build_of(&to.join("sched"), &me()).unwrap(), (digest.clone(), Ok(Some(made.made.clone()))));
-    assert_eq!(old::build_of(&folder.join("run.py"), &me()).unwrap(), (sha256::hex(b"#!/usr/bin/python3\n"), Ok(None)));
-    assert!(old::build_of(&dir.join("none"), &me()).is_err());
+    assert_eq!(old::build_of(&sched, &dir.join("builds"), &me()).unwrap(), (digest.clone(), Ok(Some(made.made.clone()))));
+    assert_eq!(old::build_of(&to.join("sched"), &dir.join("builds"), &me()).unwrap(), (digest.clone(), Ok(Some(made.made.clone()))));
+    assert_eq!(old::build_of(&folder.join("run.py"), &dir.join("builds"), &me()).unwrap(), (sha256::hex(b"#!/usr/bin/python3\n"), Ok(None)));
+    assert!(old::build_of(&dir.join("none"), &dir.join("builds"), &me()).is_err());
     fs::write(at.join("new.txt"), "edited\n").unwrap();
-    assert_eq!(old::build_of(&sched, &me()).unwrap(), (digest, Err(format!("{} no longer holds 1 of its files as copied", at.display()))));
+    assert_eq!(old::build_of(&sched, &dir.join("builds"), &me()).unwrap(), (digest, Err(format!("{} no longer holds 1 of its files as copied", at.display()))));
+}
+
+/// The folder a build finds has the name an old tree made of it then would,
+/// and what was set down of the build names it for the program wherever that
+/// is run from, until the folder those records stand in is open to others.
+#[test]
+fn a_program_says_the_tree_a_build_prism_ran_made_it_of() {
+    let dir = fixture("old-built");
+    let (folder, open) = (fs::canonicalize(project(&dir)).unwrap(), dir.join("open"));
+    fs::create_dir(&open).unwrap();
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o1777)).unwrap();
+    let builds = open.join("builds");
+    let (old, _) = old::make(&folder, &dir.join("project-old"), &[], &me()).unwrap();
+    let found = Found::now(&folder, &me()).unwrap();
+    assert_eq!((&found.made.from, &found.made.commit, found.made.dirty, &found.made.tree), (&folder, &old.made.commit, true, &old.made.tree));
+    let copy = Frozen::take(&folder, dir.join("copy"), &me()).unwrap();
+    let sched = folder.join("target/sched");
+    program(&sched, "#!/bin/true\n");
+    assert_eq!(old::build_of(&sched, &builds, &me()).unwrap().1, Ok(None));
+    let digest = set_down(&sched, &found.made, &builds, &me()).unwrap();
+    assert_eq!(digest, sha256::hex(b"#!/bin/true\n"));
+    fs::copy(&sched, dir.join("installed")).unwrap();
+    for at in [&sched, &dir.join("installed")] {
+        assert_eq!(old::build_of(at, &builds, &me()).unwrap(), (digest.clone(), Ok(Some(found.made.clone()))));
+    }
+
+    // What changed since, and the copy as it was.
+    fs::write(folder.join("src/main.rs"), "fn main() { loop {} }\n").unwrap();
+    fs::remove_file(folder.join("new.txt")).unwrap();
+    fs::write(folder.join("target/built.o"), "another\n").unwrap();
+    fs::write(folder.join("later.txt"), "later\n").unwrap();
+    let later = Found::now(&folder, &me()).unwrap();
+    assert_eq!(found.changed(&later), ["later.txt", "new.txt", "src/main.rs"]);
+    let sent = Found::sent(&copy, &me()).unwrap();
+    assert!(sent.changed(&found).is_empty() && sent.made.tree == found.made.tree && sent.made.from == folder);
+    // The same program of another tree: The last build PRISM saw of it.
+    set_down(&sched, &later.made, &builds, &me()).unwrap();
+    assert_eq!(old::build_of(&sched, &builds, &me()).unwrap().1, Ok(Some(later.made)));
+    assert!(set_down(&folder.join("target/none"), &found.made, &builds, &me()).unwrap_err().ends_with("target/none: No such file or directory"));
+
+    fs::write(builds.join(&digest), "prism-old 1\nkind tree\n").unwrap();
+    assert_eq!(old::build_of(&sched, &builds, &me()).unwrap().1, Err(format!("{} is no record of a build", builds.join(&digest).display())));
+    fs::set_permissions(&builds, fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(old::build_of(&sched, &builds, &me()).unwrap().1, Err(format!("{} can be written by its group or by others", builds.display())));
 }
 
 #[test]

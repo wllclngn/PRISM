@@ -14,8 +14,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use prism_arms::{FieldArm, program};
 use prism_bench::{
-    self as pb, ArmResult, Bench, Build, Calibrate, Cell, CellResult, Context, Counter, Draw, Holds, Iteration, Load, Machine, Mapped, Meta, Order,
-    Proc, Readings, Tree, Turn, Value,
+    self as pb, ArmResult, Bench, Build, Calibrate, Cell, CellResult, Context, Counter, Draw, Holds, Info, Iteration, Load, Machine, Mapped, Meta,
+    Order, Proc, Readings, Turn, Value, labels_on,
 };
 use prism_bench::rounds::Manifest;
 use prism_bench::spec::NARROW;
@@ -35,6 +35,7 @@ use prism_work::Staged;
 
 use crate::background;
 use crate::beside::{self, BUSY_PCT, Edge, RANKED};
+use crate::builds;
 use crate::draw::{self, Draws, Placed, Reader};
 use crate::json::Json;
 use crate::left::{self, Stood};
@@ -74,7 +75,7 @@ fn usage(msg: impl std::fmt::Display) -> Stop {
 /// build. What it holds otherwise is each warning for the log: A draw that
 /// traces the command by its program's name traces none of it when that
 /// program is the shell's own.
-fn unfound(o: &Opts, cells: &[&Cell], me: &User) -> Result<Vec<String>, String> {
+fn unfound(o: &Opts, cells: &[&Cell], field: &[FieldArm], me: &User) -> Result<Vec<String>, String> {
     let mut warnings = Vec::new();
     // An arm that records a running program runs none: What it names must
     // be running.
@@ -84,14 +85,17 @@ fn unfound(o: &Opts, cells: &[&Cell], me: &User) -> Result<Vec<String>, String> 
             false => Err(format!("--attach {name}: no process runs under a name that holds it")),
         };
     }
-    for (name, command) in [("cmd", &o.cmd), ("clean_cmd", &o.clean_cmd)] {
-        let Some(command) = command else { continue };
+    let typed = [("cmd", &o.cmd), ("clean_cmd", &o.clean_cmd)].into_iter().filter_map(|(name, command)| {
+        let flag = if o.command == "arm" { "arm".to_string() } else { format!("--{}", name.replace('_', "-")) };
+        Some((name, flag, command.as_deref()?))
+    });
+    let builds = field.iter().filter_map(|a| Some(("cmd", format!("--arm {}", a.mode.as_deref()?), a.cmd.as_deref()?)));
+    for (name, flag, command) in typed.chain(builds) {
         let runs = |c: &&&Cell| c.needs.as_deref() == Some(name) || c.phases.iter().any(|p| p.needs.as_deref() == Some(name));
         let ran: Vec<&&Cell> = cells.iter().filter(|c| runs(c)).collect();
         if ran.is_empty() {
             continue;
         }
-        let flag = if o.command == "arm" { "arm".to_string() } else { format!("--{}", name.replace('_', "-")) };
         let Some(program) = crate::program_of(command) else {
             return Err(format!("{flag} names no program to run"));
         };
@@ -113,6 +117,33 @@ fn unfound(o: &Opts, cells: &[&Cell], me: &User) -> Result<Vec<String>, String> 
 /// it.
 fn given_vars(o: &Opts) -> [(&'static str, &Option<String>); 3] {
     [("cmd", &o.cmd), ("clean_cmd", &o.clean_cmd), ("duration", &o.duration)]
+}
+
+/// Whether the run's arms are its --arm flags alone.
+fn arms_alone(o: &Opts) -> bool {
+    o.only.is_none() && o.schedulers.is_none() && !o.arms.is_empty()
+}
+
+/// Whether each --arm is a build of the program the cells run, under the
+/// scheduler the box runs: Every cell of the run runs {cmd}, no --cmd gives
+/// it and the arms are the whole field.
+fn by_build(o: &Opts, bench: &Bench, cells: &[&Cell]) -> bool {
+    arms_alone(o) && o.cmd.is_none() && bench.arm.is_none() && !cells.is_empty() && cells.iter().all(|c| c.needs.as_deref() == Some("cmd"))
+}
+
+/// What the cells run as {cmd} under each arm that is a build, by the arm.
+pub(crate) fn run_by(field: &[FieldArm]) -> impl Iterator<Item = String> {
+    field.iter().filter_map(|a| Some(format!("{}: {}", pb::label(&a.name, a.mode.as_deref()), a.cmd.as_ref()?)))
+}
+
+/// The file of an arm's program, where it has one: Its scheduler's, or the
+/// one its command runs first, as the invoking user's shell finds it.
+fn program_at(arm: &FieldArm, me: &User) -> Option<PathBuf> {
+    if let Some(argv) = &arm.argv {
+        return argv.first().map(PathBuf::from);
+    }
+    let first = crate::program_of(arm.cmd.as_ref()?).filter(|program| crate::plain(program))?;
+    crate::shell_finds(&first, user::is_root().then_some(me)).filter(|found| found.contains('/')).map(PathBuf::from)
 }
 
 /// The benches PRISM carries, as a usage line lists them.
@@ -239,8 +270,8 @@ struct Shared<'a> {
     /// Each arm's folder of the run's recordings, which go with a run that
     /// writes no report.
     unreported: &'a Unreported,
-    /// The run's one arm is the box as it stands: Nothing is loaded, and
-    /// what the box runs stays up.
+    /// Each arm is the box as it stands: Nothing is loaded, and what the box
+    /// runs stays up.
     standing: bool,
     /// Whether --cells named the cells, short of the whole bench.
     subset: bool,
@@ -933,7 +964,8 @@ fn run_cells(s: &Shared, p: &Pass, up: &mut Up, audio: &mut Option<Audio>, prime
         Err(e) => log::warn(format!("{label}: an interrupted run would leave its recordings in {}: {e}", root.display())),
     }
     let scaled = s.bench.scaled.iter().map(|k| (k.name.clone(), k.value(p.online.len()).to_string()));
-    let vars: Vec<(String, String)> = s.vars.iter().cloned().chain(scaled).collect();
+    let own = p.arm.cmd.iter().map(|cmd| ("cmd".to_string(), cmd.clone()));
+    let vars: Vec<(String, String)> = own.chain(s.vars.iter().cloned()).chain(scaled).collect();
     let workload = |name: &str| s.staged.path(name);
     let ctx = Context { cpus: p.online, workload: &workload, vars: &vars, user: Some(s.me), mask: None };
     let n = p.n;
@@ -981,10 +1013,12 @@ fn run_cells(s: &Shared, p: &Pass, up: &mut Up, audio: &mut Option<Audio>, prime
                 } else {
                     (root.join(&cell.name).join("draw"), title.clone())
                 };
+                let began = Instant::now();
                 let drawn = draw(s, cell, &ctx, &at, &title, &label, up);
                 let gone = up.gone(s.sx);
                 let narrow = drawn.is_none();
                 if let Some(mut d) = drawn {
+                    d.took = Some(seconds_since(began, Duration::ZERO));
                     draw::close(&mut d, gone.as_deref(), &label, &title);
                     cr.draws.push(d);
                 }
@@ -1007,6 +1041,7 @@ fn run_cells(s: &Shared, p: &Pass, up: &mut Up, audio: &mut Option<Audio>, prime
         for it in p.its.clone() {
             log::info(format!("{title}, iteration {}/{}", it + 1, s.iterations));
             let dir = root.join(&cell.name).join((it + 1).to_string());
+            let began = Instant::now();
             let rested = pb::rest(cell, &mut up.asked(s.sx, &label));
             let playing = audio.as_mut().is_some_and(Audio::playing);
             let counted = cell.counted(playing);
@@ -1034,6 +1069,7 @@ fn run_cells(s: &Shared, p: &Pass, up: &mut Up, audio: &mut Option<Audio>, prime
             let gone = up.gone(s.sx);
             let beside = other_work.map(|share| format!(" OTHER_WORK={share:.1}%{}", beside::named(&busy))).unwrap_or_default();
             read_timed(s.bench, cell, &mut iteration, gone.as_deref(), &label, &title, &beside);
+            iteration.took = Some(seconds_since(began, Duration::ZERO));
             cr.iterations.push(iteration);
             if let Some(why) = gone {
                 log::error(format!("EJECTED: {label} {why}"));
@@ -1042,6 +1078,12 @@ fn run_cells(s: &Shared, p: &Pass, up: &mut Up, audio: &mut Option<Audio>, prime
             }
         }
     }
+}
+
+/// The seconds since `began`, to the millisecond, past the `before` it took
+/// elsewhere.
+pub(crate) fn seconds_since(began: Instant, before: Duration) -> f64 {
+    (before + began.elapsed()).as_millis() as f64 / 1e3
 }
 
 /// A timed run's readings taken into `iteration`: An arm that stopped
@@ -1284,6 +1326,7 @@ fn draw_json(d: &Draw) -> Json {
         ),
         ("served", served_json(&d.served)),
         ("thermal", Json::obj([("start_c", num(d.thermal[0])), ("end_c", num(d.thermal[1]))])),
+        ("took_s", num(d.took)),
         ("failures", Json::Arr(d.failures.iter().map(Json::str).collect())),
     ])
 }
@@ -1339,6 +1382,7 @@ fn cell_json(c: &CellResult) -> Json {
                             ("counted", Json::Arr(i.counted.iter().map(counted_json).collect())),
                             ("served", served_json(&i.served)),
                             ("mapped", mapped_json(&i.mapped)),
+                            ("took_s", i.took.map_or(Json::Null, Json::Num)),
                             ("failures", Json::Arr(i.failures.iter().map(Json::str).collect())),
                         ])
                     })
@@ -1351,11 +1395,10 @@ fn cell_json(c: &CellResult) -> Json {
 /// The build the program at `path` is, as it reads now: None, said, for one
 /// that does not read, and for one that reads otherwise than `taken`, the
 /// digest an image took of it. Its tree is the one PRISM made that the
-/// program stands in, where that tree vouches for it, and its version what
-/// the program answers when asked, once and here: One that gives no answer
-/// has none, said.
-pub(crate) fn build_at(path: &Path, taken: Option<&str>, me: &User) -> Option<Build> {
-    let (binary, tree) = match prism_arms::old::build_of(path, me) {
+/// program stands in, where that tree vouches for it, or the one PRISM saw
+/// it built from.
+fn read_at(path: &Path, taken: Option<&str>, me: &User) -> Option<Build> {
+    let (binary, tree) = match prism_arms::old::build_of(path, &builds::place(me), me) {
         Ok(read) => read,
         Err(e) => {
             log::warn(format!("{}: its rows name no build: {e}", path.display()));
@@ -1370,8 +1413,16 @@ pub(crate) fn build_at(path: &Path, taken: Option<&str>, me: &User) -> Option<Bu
         log::warn(format!("{}: its rows name no tree: {why}", path.display()));
         None
     });
+    Some(Build { binary, tree: tree.map(builds::tree), ..Build::default() })
+}
+
+/// The build of the scheduler at `path`, as `read_at` reads it, and its
+/// version, what it answers when asked, once and here: One that gives no
+/// answer has none, said.
+pub(crate) fn build_at(path: &Path, taken: Option<&str>, me: &User) -> Option<Build> {
+    let build = read_at(path, taken, me)?;
     let version = prism_arms::version_of(path, me, prism_arms::VERSION_BOUND).map_err(|why| log::warn(format!("{}: its rows name no version: {why}", path.display()))).ok();
-    Some(Build { binary, tree: tree.map(|made| Tree { digest: made.tree, commit: made.commit, dirty: made.dirty }), version })
+    Some(Build { version, ..build })
 }
 
 /// What heads a run's report and each .prom of it: PRISM's version and how
@@ -1399,13 +1450,14 @@ pub(crate) fn meta<'a>(iterations: usize, max_cpus: usize, cells: &'a [&'a Cell]
 /// Whether `arm`'s program reads now as `build` says it read: The same
 /// digest, of the same tree.
 fn still(arm: &FieldArm, build: &Build, me: &User) -> bool {
-    let now = arm.argv.as_ref().and_then(|argv| prism_arms::old::build_of(Path::new(&argv[0]), me).ok());
+    let now = program_at(arm, me).and_then(|path| prism_arms::old::build_of(&path, &builds::place(me), me).ok());
     now.is_some_and(|(binary, tree)| binary == build.binary && tree.ok().flatten().map(|made| made.tree) == build.tree.as_ref().map(|t| t.digest.clone()))
 }
 
-fn build_json(b: &Build) -> Json {
+pub(crate) fn build_json(b: &Build) -> Json {
     let tree = b.tree.as_ref().map_or(Json::Null, |t| Json::obj([("digest", Json::str(&t.digest)), ("commit", Json::str(&t.commit)), ("dirty", Json::Bool(t.dirty))]));
-    Json::obj([("binary", Json::str(&b.binary)), ("version", Json::opt_str(b.version.as_deref())), ("tree", tree)])
+    let info = Json::obj(b.info.iter().map(|(name, value)| (name.as_str(), Json::str(value))));
+    Json::obj([("binary", Json::str(&b.binary)), ("version", Json::opt_str(b.version.as_deref())), ("tree", tree), ("info", info)])
 }
 
 fn arm_json(a: &ArmResult) -> Json {
@@ -1493,16 +1545,23 @@ pub fn present(cpus: &Cpus) -> Result<Vec<u32>, String> {
 }
 
 /// The widths a run of `bench` takes on a box of `max` CPUs, or why it takes
-/// none.
-pub fn widths_on(bench: &Bench, cores: Option<&[usize]>, max: usize) -> Result<Vec<usize>, String> {
-    if cores.is_some() && bench.at_max() {
-        log::info(format!("--cores: {} runs at the box's {max} CPUs alone", bench.name));
+/// none: `max` alone where each arm is the box as it stands. A width --cores
+/// names that the box cannot be is said.
+pub fn widths_on(bench: &Bench, cores: Option<&[usize]>, standing: bool, max: usize) -> Result<Vec<usize>, String> {
+    if standing {
+        return Ok(vec![max]);
     }
     let widths = bench.widths(cores, max, &prism_host::core_counts(max));
-    match widths.is_empty() {
-        true => Err(format!("no width of {} fits this box's {max} CPUs", bench.name)),
-        false => Ok(widths),
+    if widths.is_empty() {
+        return Err(format!("no width of {} fits this box's {max} CPUs", bench.name));
     }
+    let left_out: Vec<String> = cores.unwrap_or_default().iter().filter(|count| !widths.contains(count)).map(usize::to_string).collect();
+    if bench.at_max() && cores.is_some() {
+        log::info(format!("--cores: {} runs at the box's {max} CPUs alone", bench.name));
+    } else if !left_out.is_empty() {
+        log::warn(format!("--cores: {} left out: A width is from 2 to the box's {max} CPUs", left_out.join(", ")));
+    }
+    Ok(widths)
 }
 
 /// The widths of `widths` that --cores lays across sockets: None for a bench
@@ -1589,7 +1648,7 @@ fn cells_asked<'a>(o: &Opts, bench: &'a Bench) -> Result<(Vec<&'a Cell>, bool), 
     }
     let given = given_vars(o);
     let lacks = |c: &&Cell| c.needs.as_deref().is_some_and(|v| given.iter().any(|(k, val)| *k == v && val.is_none()));
-    if !cells.is_empty() && cells.iter().all(lacks) {
+    if !cells.is_empty() && cells.iter().all(lacks) && !by_build(o, bench, &cells) {
         let mut flags: Vec<String> = cells.iter().filter_map(|c| c.needs.as_deref()).map(|v| format!("--{}", v.replace('_', "-"))).collect();
         flags.dedup();
         return Err(usage(format!("every cell of the run runs only with {}, and none is given", flags.join(" or "))));
@@ -1632,13 +1691,30 @@ impl Fielded {
     }
 }
 
+/// What the command line calls `arm`.
+fn called(arm: &FieldArm) -> &str {
+    arm.mode.as_deref().unwrap_or(&arm.name)
+}
+
+/// Why a label of `info` stands nowhere: Its arm is none of `arms`, or one
+/// that runs no program, whose sample it would stand on.
+fn unplaced(info: &[Info], arms: &[FieldArm]) -> Option<String> {
+    let run: Vec<&str> = arms.iter().filter(|arm| arm.argv.is_some() || arm.cmd.is_some()).map(called).collect();
+    let (arm, key) = info.iter().filter_map(|label| Some((label.arm.as_deref()?, &label.key))).find(|(arm, _)| !run.contains(arm))?;
+    let run = if run.is_empty() { String::new() } else { format!(" ({})", run.join(", ")) };
+    Some(format!("--info {arm}:{key}: {arm} is no arm of this run with a program of its own{run}"))
+}
+
 /// The field the line asks for, held to what the bench and the run's
 /// commands take: What a load or a cell would be refused for in the middle
 /// of the run is refused here, ahead of it.
-fn field_asked(o: &Opts, bench: &Bench, cells: &[&Cell], standing: bool, sx: &SchedExt, me: &User) -> Result<Fielded, Stop> {
-    let found = match standing {
-        true => Ok((vec![FieldArm { name: sx.arm(), mode: None, argv: None }], Vec::new())),
-        false => prism_arms::field(o.only.as_deref(), o.schedulers.as_deref(), &o.arms, &me.home),
+fn field_asked(o: &Opts, bench: &Bench, cells: &[&Cell], sx: &SchedExt, me: &User) -> Result<Fielded, Stop> {
+    let found = if o.command == "arm" {
+        Ok((vec![FieldArm { name: sx.arm(), mode: None, argv: None, cmd: None }], Vec::new()))
+    } else if by_build(o, bench, cells) {
+        prism_arms::field_of_builds(&o.arms, &sx.arm()).map(|arms| (arms, Vec::new()))
+    } else {
+        prism_arms::field(o.only.as_deref(), o.schedulers.as_deref(), &o.arms, &me.home)
     };
     let (mut arms, missing) = found.map_err(usage)?;
     // A bench's [arm] makes, holds and stops each load, and EEVDF loads nothing.
@@ -1659,12 +1735,12 @@ fn field_asked(o: &Opts, bench: &Bench, cells: &[&Cell], standing: bool, sx: &Sc
     {
         return Err(usage(format!("{}'s loads run under {}, and no {} is on PATH: install it", bench.name, words[0], words[0])));
     }
-    let warnings = unfound(o, cells, me).map_err(usage)?;
-    if let Some(rounds) = o.rounds {
-        let arms_alone = o.only.is_none() && o.schedulers.is_none() && !o.arms.is_empty();
-        if let Some(why) = prism_arms::rounds_refusal(rounds, o.iterations.is_some(), arms_alone, arms.len()) {
-            return Err(usage(why));
-        }
+    let warnings = unfound(o, cells, &arms, me).map_err(usage)?;
+    if let Some(why) = unplaced(&o.info, &arms) {
+        return Err(usage(why));
+    }
+    if let Some(why) = o.rounds.and_then(|rounds| prism_arms::rounds_refusal(rounds, o.iterations.is_some(), arms_alone(o), arms.len())) {
+        return Err(usage(why));
     }
     Ok(Fielded { arms, missing, unloaded, warnings })
 }
@@ -1683,14 +1759,14 @@ struct Planned<'a> {
     iterations: usize,
     order: Order,
     settle: Duration,
-    /// The run's one arm is the box as it stands.
+    /// Each of the run's arms is the box as it stands.
     standing: bool,
 }
 
 impl Planned<'_> {
-    /// The run as its log opens with it: The field by `names`, the `widths`
+    /// The run as its log opens with it: The `field` by `names`, the `widths`
     /// and what records its draws.
-    fn opens(&self, names: &[String], widths: &[usize], montauk: Option<&Path>) {
+    fn opens(&self, field: &[FieldArm], names: &[String], widths: &[usize], montauk: Option<&Path>) {
         log::info(format!("Schedulers: {}", names.join(", ")));
         log::info(format!("Core counts: {widths:?}"));
         match self.cells.len() {
@@ -1714,6 +1790,9 @@ impl Planned<'_> {
         }
         for (k, v) in &self.vars {
             log::info(format!("{k}: {v}"));
+        }
+        for cmd in run_by(field) {
+            log::info(format!("cmd: {cmd}"));
         }
     }
 }
@@ -1877,11 +1956,12 @@ fn unbuild(field: &[FieldArm], builds: &[Option<Build>], me: &User, results: &mu
     }
 }
 
-/// What the run says of itself in its report's head: Each width it laid
-/// across sockets, its calibration, its stream and each load that ran behind
-/// its cells.
-fn notes(o: &Opts, across: &[Across], calibrated: &[Calibrated], closed: Option<&Result<Vec<(String, String)>, String>>, audio: Option<&Audio>) -> Vec<(String, String)> {
-    let mut notes: Vec<(String, String)> = across.iter().map(|&(count, sockets)| ("WIDTH".into(), format!("{count} cores, {}", lay(count, sockets)))).collect();
+/// What the run says of itself in its report's head: What the cells run
+/// under each arm that is a build, each width it laid across sockets, its
+/// calibration, its stream and each load that ran behind its cells.
+fn notes(o: &Opts, field: &[FieldArm], across: &[Across], calibrated: &[Calibrated], closed: Option<&Result<Vec<(String, String)>, String>>, audio: Option<&Audio>) -> Vec<(String, String)> {
+    let mut notes: Vec<(String, String)> = run_by(field).map(|cmd| ("CMD".into(), cmd)).collect();
+    notes.extend(across.iter().map(|&(count, sockets)| ("WIDTH".into(), format!("{count} cores, {}", lay(count, sockets)))));
     if !calibrated.is_empty() {
         let mut said = calibrated.iter().map(Calibrated::said).collect::<Vec<_>>().join("; ");
         if let Some(Err(e)) = closed {
@@ -1995,12 +2075,12 @@ fn metrics_written(s: &Shared, files: &Files, arms: usize, manifest: Option<Mani
 }
 
 /// Whether the run held: Every arm at every width, and the rounds' read
-/// where there was one. An arm that records answers for its command too,
+/// where there was one. An arm that `records` answers for its command too,
 /// recorded or not: One that did not exit 0 fails the arm, said.
-fn held(s: &Shared, took: &Took, rounds_read: Option<bool>) -> bool {
+fn held(took: &Took, rounds_read: Option<bool>, records: bool) -> bool {
     let held = !took.results.is_empty() && took.results.iter().all(ArmResult::held) && took.not_run.is_empty() && rounds_read != Some(false);
     let failed = took.results.iter().flat_map(|r| &r.cells).flat_map(|c| &c.draws).flat_map(|d| d.statuses.values().flatten()).find(|&&status| status != 0);
-    match failed.filter(|_| s.standing) {
+    match failed.filter(|_| records) {
         Some(&status) => {
             let ended = if status < 0 { format!("ended by signal {}", -status) } else { format!("exited {status}") };
             log::info(format!("COMMAND: {ended}"));
@@ -2071,7 +2151,7 @@ fn doc(s: &Shared, o: &Opts, took: &Took, w: &Written) -> String {
 /// width's passes, and what they leave written.
 fn ran(p: &Planned, fielded: &Fielded, found: Option<Montauks>, sx: &SchedExt) -> Ends {
     let (o, bench, cells, field) = (p.o, p.bench, p.cells, fielded.arms.as_slice());
-    let command = if p.standing { "arm".to_string() } else { format!("bench {}", bench.name) };
+    let command = if o.command == "arm" { "arm".to_string() } else { format!("bench {}", bench.name) };
     crate::intro(&command, None);
     if let Some(credit) = &bench.credit {
         log::info(credit);
@@ -2111,11 +2191,11 @@ fn ran(p: &Planned, fielded: &Fielded, found: Option<Montauks>, sx: &SchedExt) -
         false => online_all(&cpus),
     };
     let max = max.map_err(setup_error)?;
-    let widths = widths_on(bench, p.cores.as_deref(), max).map_err(setup_error)?;
+    let widths = widths_on(bench, p.cores.as_deref(), p.standing, max).map_err(setup_error)?;
     let across = across_of(bench, &widths, &p.across);
     let (head, kernel) = box_head(began, &cpus).map_err(setup_error)?;
     let names: Vec<String> = field.iter().map(|a| pb::label(&a.name, a.mode.as_deref())).collect();
-    p.opens(&names, &widths, montauk.as_deref());
+    p.opens(field, &names, &widths, montauk.as_deref());
     let opened = opening(bench, &staged).map_err(|e| setup_error(format!("the calibration: {e}")))?;
     let given: Vec<(String, String)> = p.vars.iter().cloned().chain(opened.iter().cloned()).collect();
     let audio = bench.stream.as_ref().map(|st| {
@@ -2127,6 +2207,7 @@ fn ran(p: &Planned, fielded: &Fielded, found: Option<Montauks>, sx: &SchedExt) -
         })
     });
     let (governors, unreported) = (Governors::system(), Unreported::default());
+    let info = labels_on(&o.info, None);
     let shared = Shared {
         bench,
         cells,
@@ -2151,13 +2232,22 @@ fn ran(p: &Planned, fielded: &Fielded, found: Option<Montauks>, sx: &SchedExt) -
         max,
         across: &across,
         typed: &p.vars,
-        info: &o.info,
+        info: &info,
         head: &head,
         kernel: &kernel,
         unix: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
         rounds_dir: &rounds_dir,
     };
-    let builds: Vec<Option<Build>> = field.iter().map(|arm| build_at(Path::new(arm.argv.as_ref()?.first()?), None, &me)).collect();
+    // A scheduler is asked its version where the operator gave none. What
+    // else a command runs may take the word for none and do its work.
+    let build = |arm: &FieldArm| {
+        let path = program_at(arm, &me)?;
+        let (given, info): (Vec<_>, Vec<_>) = labels_on(&o.info, Some(called(arm))).into_iter().partition(|(name, _)| name == "version");
+        let given = given.into_iter().next().map(|(_, version)| version);
+        let build = if arm.cmd.is_some() || given.is_some() { read_at(&path, None, &me) } else { build_at(&path, None, &me) }?;
+        Some(Build { version: given.or(build.version), info, ..build })
+    };
+    let builds: Vec<Option<Build>> = field.iter().map(build).collect();
     for (name, build) in names.iter().zip(&builds) {
         if let Some(build) = build {
             log::info(format!("Build: {name}: {}", build.said()));
@@ -2165,21 +2255,19 @@ fn ran(p: &Planned, fielded: &Fielded, found: Option<Montauks>, sx: &SchedExt) -
     }
     let mut took = Took { audio, manifest: o.rounds.map(|_| Manifest::of(bench, names.clone(), pc::COMPLETENESS)), ..Took::default() };
     // Both readings are of the box with its scheduler's unit set aside.
-    let stood = Stood::now();
+    let stood = Stood::now(left::declared(&me), &me);
     widths_taken(&shared, field, &builds, &cpus, &widths, &mut took);
     if let Some(a) = took.audio.as_mut() {
         a.stop();
     }
-    if let Some(left) = stood.until_now(&paths::box_lock(&me.home)) {
-        left::say(&left);
-    }
+    let left = stood.until_now(&paths::box_lock(&me.home));
     unbuild(field, &builds, &me, &mut took.results);
     let closed = bench.calibrate.as_ref().map(|c| calibrate(c, &staged));
     if let Some(aside) = restart {
         aside.back();
     }
     let calibrated = calibrated(bench, &opened, closed.as_ref());
-    let notes = notes(o, &across, &calibrated, closed.as_ref(), took.audio.as_ref());
+    let notes = notes(o, field, &across, &calibrated, closed.as_ref(), took.audio.as_ref());
     let meta = shared.meta(&notes, &took.not_run);
     let files = Files { bench, meta: &meta, arms: &took.results, stem: layout.cache.join(&run_name), me: &me };
     let (report, reported) = files.report();
@@ -2198,7 +2286,10 @@ fn ran(p: &Planned, fielded: &Fielded, found: Option<Montauks>, sx: &SchedExt) -
     if let Some(run) = for_the_run {
         crate::montauk::after(run, reported);
     }
-    let held = held(&shared, &took, rounds_read);
+    if let Some(left) = left {
+        left.with_all_written(&stood).say();
+    }
+    let held = held(&took, rounds_read, o.command == "arm");
     if o.json {
         let doc = doc(&shared, o, &took, &Written { stamp: &stamp, widths: &widths, report: &report, proms: &proms, rounds_read, calibrated: &calibrated, held });
         print_out(&if bench.redact { me.tilde(&doc) } else { doc });
@@ -2210,9 +2301,12 @@ fn ran(p: &Planned, fielded: &Fielded, found: Option<Montauks>, sx: &SchedExt) -
 pub fn run(o: &Opts) -> Ends {
     // An arm that records runs here with no field: Its one arm is the box
     // as it stands.
-    let standing = o.command == "arm";
-    let bench = bench_asked(o, standing)?;
+    let bench = bench_asked(o, o.command == "arm")?;
     let (cells, subset) = cells_asked(o, &bench)?;
+    let builds = by_build(o, &bench, &cells);
+    if builds && o.cores.is_some() {
+        return Err(usage("--cores takes CPUs offline, and each --arm here is a build of the cells' program, run on the box as it stands"));
+    }
     let (cores, across) = o.cores.as_deref().map(parse_cores).transpose().map_err(usage)?.unzip();
     let across = across.unwrap_or_default();
     if let Some(why) = unlaid(&Cpus::system(), &bench, &across) {
@@ -2220,7 +2314,7 @@ pub fn run(o: &Opts) -> Ends {
     }
     let me = User::invoking().map_err(|e| usage(format!("the invoking user: {e}")))?;
     let sx = SchedExt::system();
-    let fielded = field_asked(o, &bench, &cells, standing, &sx, &me)?;
+    let fielded = field_asked(o, &bench, &cells, &sx, &me)?;
     // A bench that installs montauk finds it once its install has run.
     let found = match bench.install_montauk {
         true => None,
@@ -2237,18 +2331,22 @@ pub fn run(o: &Opts) -> Ends {
         iterations: o.rounds.or(o.iterations).unwrap_or(bench.iterations),
         order: if o.rounds.is_some() { Order::Rotate } else { bench.order },
         settle: o.settle.unwrap_or(Duration::from_secs_f64(bench.settle)),
-        standing,
+        standing: builds || o.command == "arm",
     };
     if o.plan {
         fielded.notes(&bench);
+        let own = fielded.arms.first().and_then(|a| a.cmd.clone()).map(|cmd| ("cmd".to_string(), cmd));
+        let words: Vec<(String, String)> = p.vars.iter().cloned().chain(own).collect();
         return crate::plan::show(&crate::plan::Asked {
             o,
             bench: &bench,
             cells: &cells,
             field: &fielded.arms,
             cores: p.cores.as_deref(),
+            standing: p.standing,
             across: &p.across,
             vars: &p.vars,
+            words: &words,
             iterations: p.iterations,
             order: p.order,
             settle: p.settle.as_secs_f64(),
@@ -2257,7 +2355,7 @@ pub fn run(o: &Opts) -> Ends {
         });
     }
     if !user::is_root() {
-        elevate(o);
+        elevate(o, builds);
     }
     ran(&p, &fielded, found, &sx)
 }

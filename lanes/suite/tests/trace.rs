@@ -4,10 +4,11 @@
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use common::parsed;
 use prism_suite::graph::{self, Suite};
-use prism_suite::trace::{Finding, Shared, findings};
+use prism_suite::trace::{Finding, Shared, findings, undeclared};
 
 /// Projects under /work, each a name and its steps, each step a name and the
 /// rest of its words.
@@ -125,4 +126,23 @@ fn an_order_holds_at_any_depth() {
     let chain = suite(&[("x", &[("a", ""), ("b", "after = [\"a\"]"), ("c", "after = [\"b\"]"), ("d", "")])]);
     let follows: Vec<(usize, usize)> = (0..4).flat_map(|at| (0..4).map(move |lean| (at, lean))).filter(|(at, lean)| chain.follows(*at, *lean)).collect();
     assert_eq!(follows, [(1, 0), (2, 0), (2, 1)]);
+}
+
+/// A file a step leaves in a folder projects build in is named by the path
+/// right under it, where neither the project's file declares it nor the
+/// project's tree or PRISM's own folder holds it.
+#[test]
+fn a_step_that_leaves_files_its_project_does_not_declare_is_named() {
+    let roots = ["/tmp", "/home/u/.cache"].map(PathBuf::from);
+    let own = ["/tmp/prism", "/home/u/.cache/prism"].map(PathBuf::from);
+    let read = parsed("x", "project = \"x\"\nwrites = { \"/tmp/x-*\" = \"build\", \"~/.cache/x\" = false }\n[[step]]\nname = \"build\"\nrun = [\"true\"]\nlimit = \"1m\"\n");
+    let (suite, faults) = graph::joined(&[read]);
+    assert_eq!(faults, Vec::<String>::new());
+    let left = |names: &[&str]| undeclared(&suite, 0, &files(names).into_iter().collect(), &roots, &own);
+    assert_eq!(left(&["/tmp/x-build/a.o", "/tmp/x-notes", "/home/u/.cache/x/log", "/work/x/own.o", "/tmp/prism/run.log", "/home/u/.cache/prism/vm/image", "/var/lib/x"]), []);
+    let (built, alone) = (files(&["/tmp/xbuild/a.o", "/tmp/xbuild/b/c.o"]), files(&["/home/u/.cache/xlog"]));
+    let found = left(&["/tmp/xbuild/a.o", "/tmp/xbuild/b/c.o", "/home/u/.cache/xlog"]);
+    assert_eq!(found, [Finding::Undeclared { step: 0, at: "/home/u/.cache/xlog".into(), files: alone }, Finding::Undeclared { step: 0, at: "/tmp/xbuild".into(), files: built }]);
+    assert!(found.iter().all(Finding::missing));
+    assert_eq!(found[1].said(&suite), "UNDECLARED: x:build leaves 2 files at /tmp/xbuild, which its file does not declare under writes: /tmp/xbuild/a.o and 1 more");
 }

@@ -11,7 +11,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -24,11 +24,13 @@ use std::time::{Duration, Instant};
 
 use prism_core::child::{self, Child, Ended, NotReady, Output, Spawn};
 use prism_core::guard::{self, Cleanup, Replay, Stage};
+use prism_core::tree::{self, Frozen};
 use prism_core::user::{self, User};
 use prism_core::{log, paths, tools};
 use toml::{Table, Value};
 
 use crate::guest::{self, ADMIN, Boot, Guest};
+use crate::kept::Kept;
 use crate::recording::Recording;
 use crate::{reason, rig, vfio};
 
@@ -135,6 +137,22 @@ impl Places {
     /// The disks that outlive runs, in the file's order.
     pub fn kept(&self, g: &Guest) -> Vec<PathBuf> {
         g.disks.iter().map(|disk| self.of(g).join(format!("{}.qcow2", disk.name))).collect()
+    }
+
+    /// The disk the runs of `g` keep things on.
+    pub fn disk(&self, g: &Guest) -> PathBuf {
+        self.disks().join(format!("{}.ext4", g.name))
+    }
+
+    /// The folder of those disks, one a guest.
+    pub fn disks(&self) -> PathBuf {
+        self.cache.join("disks")
+    }
+
+    /// Where the runs of `project`'s old tree keep disks of their own: What a
+    /// run of the folder built is not theirs to find.
+    pub fn old_disks(&self, project: &str) -> PathBuf {
+        self.cache.join("old").join(project)
     }
 }
 
@@ -354,7 +372,8 @@ pub fn lacks(g: &Guest, places: &Places, me: &User) -> Vec<String> {
         ("git", "git"),
         ("tar", "tar"),
     ];
-    lacks.extend(tools.into_iter().filter_map(|(tool, package)| off_path(tool, package)));
+    let keeps = (!g.run.keep.is_empty()).then_some((guest::EXT4.tool, guest::EXT4.package));
+    lacks.extend(tools.into_iter().chain(keeps).filter_map(|(tool, package)| off_path(tool, package)));
     lacks.extend(machine_lacks(g, me));
     let (room, what) = match provision(g, places) {
         Provision::Fresh { .. } => (RUN_ROOM, "a run's overlay"),
@@ -370,11 +389,10 @@ pub fn lacks(g: &Guest, places: &Places, me: &User) -> Vec<String> {
     lacks
 }
 
-/// The trees of `g`'s file and `more` that are not there to push, each said
-/// as a lack.
-pub fn absent(g: &Guest, more: &[PathBuf]) -> Vec<String> {
+/// Those of `trees` that are not there to push, each said as a lack.
+pub fn absent<'a>(trees: impl IntoIterator<Item = &'a PathBuf>) -> Vec<String> {
     let said = |tree: &PathBuf| fs::metadata(tree).err().map(|e| format!("{} is not there to push: {}", tree.display(), reason(&e)));
-    g.run.push.iter().chain(more).filter_map(said).collect()
+    trees.into_iter().filter_map(said).collect()
 }
 
 /// What this box lacks for a run of `g` to give its guest the devices of the
@@ -391,14 +409,9 @@ pub fn given_lacks(g: &Guest, me: &User) -> Vec<String> {
 }
 
 /// The box held to what `g` asks of it, before anything is fetched or
-/// booted: With `trees`, a run's, each tree it pushes is there as well, and
-/// each device of the host's it gives its guest is QEMU's to take.
-pub fn able(g: &Guest, places: &Places, me: &User, trees: Option<&[PathBuf]>) -> Result<(), Fault> {
-    let mut lacks = lacks(g, places, me);
-    if let Some(more) = trees {
-        lacks.extend(absent(g, more));
-        lacks.extend(given_lacks(g, me));
-    }
+/// booted, and to `more` that is lacking.
+pub fn able(g: &Guest, places: &Places, me: &User, more: Vec<String>) -> Result<(), Fault> {
+    let lacks = [lacks(g, places, me), more].concat();
     match lacks.is_empty() {
         true => Ok(()),
         false => Err(Fault::Setup(format!("this box cannot boot {}:\n{}", g.name, lacks.join("\n")))),
@@ -410,10 +423,11 @@ fn build_form(g: &Guest) -> String {
     format!("prism vm build {}", tools::quote(&g.file.to_string_lossy()))
 }
 
-/// `g` held ready for a boot on this box, a run's trees there to push: Its
+/// `g` held ready for a run on this box, each of `trees` there to push and
+/// each device of the host's it gives its guest QEMU's to take: Its
 /// provision's digest and kernel, or why nothing can boot.
-pub fn bootable(g: &Guest, places: &Places, me: &User, trees: &[PathBuf]) -> Result<(String, String), Fault> {
-    able(g, places, me, Some(trees))?;
+pub fn bootable<'a>(g: &Guest, places: &Places, me: &User, trees: impl IntoIterator<Item = &'a PathBuf>) -> Result<(String, String), Fault> {
+    able(g, places, me, [absent(trees), given_lacks(g, me)].concat())?;
     match provision(g, places) {
         Provision::Fresh { digest, kernel } => Ok((digest, kernel)),
         other => Err(Fault::Setup(other.lack(g).unwrap_or_default())),
@@ -440,7 +454,7 @@ fn fetched(url: &str, into: &Path, me: &User) -> Result<(), Fault> {
     }
 }
 
-fn moved(from: &Path, to: &Path) -> Result<(), Fault> {
+pub(crate) fn moved(from: &Path, to: &Path) -> Result<(), Fault> {
     fs::rename(from, to).map_err(|e| Fault::Setup(format!("{}: {}", to.display(), reason(&e))))
 }
 
@@ -560,6 +574,14 @@ fn served(mut stream: TcpStream, files: &[(&str, String)]) -> io::Result<()> {
     write!(stream, "HTTP/1.0 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
 }
 
+/// A file that holds `bytes`, for a child's stdin.
+fn holding(bytes: &[u8]) -> io::Result<File> {
+    let mut file = tools::unnamed()?;
+    file.write_all(bytes)?;
+    file.rewind()?;
+    Ok(file)
+}
+
 /// The last thing QEMU said, as the end of a line.
 pub(crate) fn last(tail: &str) -> String {
     tail.trim().lines().last().map(|line| format!(": {line}")).unwrap_or_default()
@@ -573,11 +595,33 @@ pub(crate) struct Up<'a> {
     port: u16,
 }
 
+/// Whether anything on this box listens on the TCP port `port`, by the
+/// kernel's own lists: A connection made to find out would be the server's
+/// first.
+fn listened_on(port: u16) -> bool {
+    let at = format!(":{port:04X}");
+    ["/proc/net/tcp", "/proc/net/tcp6"].iter().filter_map(|list| fs::read_to_string(list).ok()).any(|list| {
+        list.lines().any(|line| {
+            let words: Vec<&str> = line.split_whitespace().take(4).collect();
+            matches!(words[..], [_, own, _, "0A"] if own.ends_with(&at))
+        })
+    })
+}
+
+/// What a boot is for.
+#[derive(Clone, Copy)]
+enum For<'a> {
+    /// One of a provision's two: The first takes cloud-init's seed, on the
+    /// port this names.
+    Build { seed: Option<u16> },
+    /// A run, which takes the file's [run] options and the memory they have
+    /// QEMU lock, and the disk it keeps things on where it has one.
+    Run { keep: Option<&'a Path> },
+}
+
 /// Boot `disk` and wait for the guest to say it is up: QEMU as `me`, its
-/// console and serial ports in `folder`, with the seed where `seed` names
-/// its port, and for a `run` the file's [run] options and the memory they
-/// have QEMU lock.
-fn boot<'a>(g: &Guest, places: &Places, me: &'a User, disk: &Path, folder: &Path, seed: Option<u16>, run: bool) -> Result<Up<'a>, Fault> {
+/// console and serial ports in `folder`.
+fn boot<'a>(g: &Guest, places: &Places, me: &'a User, disk: &Path, folder: &Path, what: For) -> Result<Up<'a>, Fault> {
     user::make_dirs(folder, Some(me)).map_err(|e| Fault::Setup(format!("{}: {}", folder.display(), reason(&e))))?;
     let (mut ours, theirs) = UnixStream::pair().map_err(|e| Fault::Setup(format!("no port for the guest to say it is up on: {e}")))?;
     let theirs = OwnedFd::from(theirs);
@@ -586,7 +630,11 @@ fn boot<'a>(g: &Guest, places: &Places, me: &'a User, disk: &Path, folder: &Path
         .map_err(|e| Fault::Setup(format!("no port to forward to the guest's ssh: {e}")))?
         .port();
     let kept = places.kept(g);
-    let argv = g.qemu(&Boot { disk, kept: &kept, folder, ssh_port: port, ready_fd: theirs.as_raw_fd(), seed_port: seed, run });
+    let (run, seed_port, keep) = match what {
+        For::Build { seed } => (false, seed, None),
+        For::Run { keep } => (true, None, keep),
+    };
+    let argv = g.qemu(&Boot { disk, kept: &kept, keep, folder, ssh_port: port, ready_fd: theirs.as_raw_fd(), seed_port, run });
     log::debug(argv.iter().map(|word| word.to_string_lossy()).collect::<Vec<_>>().join(" "));
     let own = folder.join(guest::QEMU_LOG);
     let mut qemu = Spawn::new(&argv).as_user(me).keep(theirs).stdout(Output::Path(own.clone())).stderr(Output::Path(own)).stop_bound(STOP);
@@ -625,9 +673,32 @@ fn boot<'a>(g: &Guest, places: &Places, me: &'a User, disk: &Path, folder: &Path
 impl Up<'_> {
     /// `command` in the guest, as the image's own user.
     pub(crate) fn ssh(&self, command: &str) -> Spawn {
-        let mut argv = guest::ssh(&self.key, self.port, false);
+        self.reaching(None, command)
+    }
+
+    /// The same with the port `reach` of this box's in the guest's reach for
+    /// as long as it runs.
+    fn reaching(&self, reach: Option<u16>, command: &str) -> Spawn {
+        let mut argv = guest::ssh(&self.key, self.port, reach, false);
         argv.push(command.into());
         Spawn::new(argv).as_user(self.me)
+    }
+
+    /// See that the port `reach` of this box's can be had in the guest, ahead
+    /// of the command that is to have it: Where the guest's own is taken, ssh
+    /// ends with no command started.
+    fn can_reach(&self, reach: u16) -> Result<(), Fault> {
+        let out = self.reaching(Some(reach), "true").output().map_err(|e| undone("ssh", &e))?;
+        guard::halt_if_exiting();
+        if out.ended.code != Some(0) {
+            let why = String::from_utf8_lossy(&out.stderr);
+            return Err(Fault::Failed(format!("port {reach} of this box cannot be had in the guest: ssh {}{}", out.ended, last(&why))));
+        }
+        log::info(format!("REACHES: port {reach} of this box, at the guest's own 127.0.0.1:{reach}"));
+        if !listened_on(reach) {
+            log::warn(format!("nothing listens on port {reach} of this box"));
+        }
+        Ok(())
     }
 
     /// Run one step in the guest with its lines in the log: An error unless
@@ -646,22 +717,38 @@ impl Up<'_> {
 
     /// What `command` prints in the guest.
     pub(crate) fn ask(&mut self, command: &str) -> Result<String, Fault> {
-        let out = self.ssh(command).output().map_err(|e| undone("ssh", &e))?;
+        Ok(String::from_utf8_lossy(&self.answer(command, None)?).trim().to_string())
+    }
+
+    /// The same byte for byte, `given` on the command's stdin where there is
+    /// any.
+    pub(crate) fn answer(&mut self, command: &str, given: Option<&[u8]>) -> Result<Vec<u8>, Fault> {
+        let ssh = self.ssh(command);
+        let asked = || match given {
+            Some(bytes) => ssh.stdin(holding(bytes)?).output(),
+            None => ssh.output(),
+        };
+        let out = asked().map_err(|e| undone("ssh", &e))?;
         guard::halt_if_exiting();
         if out.ended.code != Some(0) {
             let why = String::from_utf8_lossy(&out.stderr);
             return Err(Fault::Failed(format!("the guest did not answer {}: ssh {}{}", guest::said(command), out.ended, last(&why))));
         }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        Ok(out.stdout)
     }
 
-    /// Pack what `argv` names on the host and unpack it in the guest at
-    /// `lands`.
-    pub(crate) fn carry_in(&mut self, argv: &[OsString], unpack: &str) -> Result<(), Fault> {
+    /// Pack what `argv` names on the host, `listed` on its stdin, and have
+    /// `unpack` take it in the guest.
+    pub(crate) fn carry_in(&mut self, argv: &[OsString], listed: &[u8], unpack: &str) -> Result<(), Fault> {
         let piped = || -> io::Result<(Child, Child, Relay)> {
             let relay = Relay::start()?;
             let (reader, writer) = io::pipe()?;
-            let packer = Spawn::new(argv).as_user(self.me).stdout(Output::File(File::from(OwnedFd::from(writer)))).stderr(relay.sink()?).start()?;
+            let packer = Spawn::new(argv)
+                .as_user(self.me)
+                .stdin(holding(listed)?)
+                .stdout(Output::File(File::from(OwnedFd::from(writer))))
+                .stderr(relay.sink()?)
+                .start()?;
             let unpacker = self.ssh(unpack).stdin(File::from(OwnedFd::from(reader))).stdout(relay.sink()?).stderr(relay.sink()?).start()?;
             Ok((packer, unpacker, relay))
         };
@@ -795,7 +882,7 @@ pub fn build(g: &Guest, places: &Places, me: &User) -> Result<Built, Fault> {
     if let Some(built) = fresh() {
         return Ok(built);
     }
-    able(g, places, me, None)?;
+    able(g, places, me, Vec::new())?;
     let sha = fetch(places, me)?;
     let public = key(places, me)?;
     // A provision whose image's checksum alone was gone is whole again.
@@ -826,14 +913,14 @@ pub fn build(g: &Guest, places: &Places, me: &User) -> Result<Built, Fault> {
     {
         log::section(&g.name, "first boot");
         let seed = Seed::start(g, &public).map_err(|e| Fault::Setup(format!("cloud-init's seed is not served: {e}")))?;
-        let mut up = boot(g, places, me, &disk, &folder.join("first"), Some(seed.port), false)?;
+        let mut up = boot(g, places, me, &disk, &folder.join("first"), For::Build { seed: Some(seed.port) })?;
         for step in &plan.first {
             up.step(&step.replace("{digest}", &digest), STEP)?;
         }
         up.down();
     }
     log::section(&g.name, "second boot");
-    let mut up = boot(g, places, me, &disk, &folder.join("second"), None, false)?;
+    let mut up = boot(g, places, me, &disk, &folder.join("second"), For::Build { seed: None })?;
     for step in &plan.second {
         up.step(&step.replace("{digest}", &digest), STEP)?;
     }
@@ -860,45 +947,86 @@ pub fn build(g: &Guest, places: &Places, me: &User) -> Result<Built, Fault> {
 }
 
 /// How a tree goes in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
-    /// As git sees it: What it tracks and what it does not yet, less what it
-    /// ignores, so uncommitted work is what the guest runs.
-    Git,
-    /// Everything under a folder git ignores or does not know.
+pub(crate) enum Kind {
+    /// As git saw it when the run was sent: What it tracks and what it does
+    /// not yet, less what it ignores, so uncommitted work is what the guest
+    /// runs.
+    Git(Frozen),
+    /// Everything under a folder git ignores or does not know, such as a
+    /// build's: It may be of any size, so it goes as it stands at the push.
     Whole,
-    /// One file.
-    Lone,
+    /// One file, as it stood when the run was sent: The folder its copy is
+    /// in.
+    Lone(PathBuf),
 }
 
-struct Tree {
-    source: PathBuf,
-    lands: String,
-    kind: Kind,
+pub(crate) struct Tree {
+    pub(crate) source: PathBuf,
+    pub(crate) lands: String,
+    pub(crate) kind: Kind,
 }
 
-/// The trees a run pushes, the file's and then the caller's, each with where
-/// it lands.
-fn trees(g: &Guest, me: &User, extra: &[PathBuf]) -> Result<Vec<Tree>, Fault> {
-    let mut trees: Vec<Tree> = Vec::new();
-    for path in g.run.push.iter().chain(extra) {
-        let source = fs::canonicalize(path).map_err(|e| Fault::Setup(format!("{} is not there to push: {}", path.display(), reason(&e))))?;
-        let lands = g.lands(&source).map_err(Fault::Setup)?;
-        if let Some(other) = trees.iter().find(|tree| tree.lands == lands) {
-            return Err(Fault::Setup(format!("{} and {} both land at {lands} in the guest", other.source.display(), source.display())));
+/// The trees a run pushes, taken as it is sent, ahead of its wait for the
+/// box: What is written to them while it waits is no part of it.
+pub struct Sent {
+    trees: Vec<Tree>,
+    /// The commit of the first.
+    git: String,
+}
+
+impl Sent {
+    /// Take the trees of `g`'s file and then `more`, each with where it lands.
+    /// The copies stand in a folder under `parent` that goes as PRISM's run
+    /// ends.
+    pub fn take(g: &Guest, me: &User, more: &[PathBuf], parent: &Path) -> Result<Sent, Fault> {
+        let mut trees: Vec<Tree> = Vec::new();
+        let mut copies = None;
+        for path in g.run.push.iter().chain(more) {
+            let source = fs::canonicalize(path).map_err(|e| Fault::Setup(format!("{} is not there to push: {}", path.display(), reason(&e))))?;
+            let lands = g.lands(&source).map_err(Fault::Setup)?;
+            if let Some(other) = trees.iter().find(|tree| tree.lands == lands) {
+                return Err(Fault::Setup(format!("{} and {} both land at {lands} in the guest", other.source.display(), source.display())));
+            }
+            let tracked = || rig::said(rig::git(&source, &["rev-parse", "--is-inside-work-tree"], me)).as_deref() == Some("true");
+            // check-ignore exits 0 for a path git ignores and 1 for one it
+            // does not.
+            let ignored = || rig::holds(rig::git(&source, &["check-ignore", "-q", "."], me));
+            let lone = !source.is_dir();
+            if !lone && (!tracked() || ignored()) {
+                log::info(format!("{} goes in as it stands when the box is this run's: git sees no folder there", source.display()));
+                trees.push(Tree { source, lands, kind: Kind::Whole });
+                continue;
+            }
+            let held = match &copies {
+                Some(dir) => dir,
+                None => copies.insert(tree::passing(parent, me).map_err(Fault::Setup)?.0),
+            };
+            let at = held.join(trees.len().to_string());
+            let kind = match lone {
+                true => lone_copy(&source, at, me).map(Kind::Lone),
+                false => Frozen::take(&source, at, me).map(Kind::Git),
+            };
+            trees.push(Tree { source, lands, kind: kind.map_err(Fault::Setup)? });
         }
-        let tracked = || rig::said(rig::git(&source, &["rev-parse", "--is-inside-work-tree"], me)).as_deref() == Some("true");
-        // check-ignore exits 0 for a path git ignores and 1 for one it does
-        // not.
-        let ignored = || rig::holds(rig::git(&source, &["check-ignore", "-q", "."], me));
-        let kind = match source.is_dir() {
-            false => Kind::Lone,
-            true if tracked() && !ignored() => Kind::Git,
-            true => Kind::Whole,
-        };
-        trees.push(Tree { source, lands, kind });
+        let git = trees.first().map_or_else(|| "unknown".to_string(), |tree| commit(&tree.source, me));
+        Ok(Sent { trees, git })
     }
-    Ok(trees)
+
+    /// The trees that go in as they stand at the push.
+    fn live(&self) -> impl Iterator<Item = &PathBuf> {
+        self.trees.iter().filter(|tree| matches!(tree.kind, Kind::Whole)).map(|tree| &tree.source)
+    }
+}
+
+/// Copy the file at `source` into the folder `at`, made for it.
+fn lone_copy(source: &Path, at: PathBuf, me: &User) -> Result<PathBuf, String> {
+    let failed = |e: io::Error| format!("{}: {}", source.display(), reason(&e));
+    if !fs::metadata(source).map_err(failed)?.is_file() {
+        return Err(format!("{} is no folder and no file", source.display()));
+    }
+    tree::copied(source, &at.join(source.file_name().unwrap_or_default())).and_then(|()| user::give_tree(&at, Some(me))).map_err(failed)?;
+    log::info(format!("TAKEN: {} as it stands now", source.display()));
+    Ok(at)
 }
 
 /// The commit of the tree at `tree` as its log lines name it, with -dirty
@@ -913,38 +1041,17 @@ fn commit(tree: &Path, me: &User) -> String {
     }
 }
 
-/// Push `tree` into the guest.
-fn push(up: &mut Up, g: &Guest, tree: &Tree, folder: &Path) -> Result<(), Fault> {
+/// Push `tree` whole into the guest.
+fn push(up: &mut Up, g: &Guest, tree: &Tree) -> Result<(), Fault> {
     log::info(format!("pushing {} to {}", tree.source.display(), tree.lands));
-    let unsent = |why: Fault| Fault::Failed(format!("{}: {why}", tree.source.display()));
-    let list = folder.join("push.list");
-    let mut argv: Vec<OsString> = vec!["tar".into(), "-C".into()];
-    match tree.kind {
-        Kind::Git => {
-            let names = rig::captured(rig::git(&tree.source, &["ls-files", "-co", "--exclude-standard", "-z"], up.me), "git")
-                .ok()
-                .filter(|out| out.ended.code == Some(0))
-                .ok_or_else(|| Fault::Failed(format!("git does not list {}", tree.source.display())))?;
-            // What git still tracks and the tree no longer holds is left out.
-            let there: Vec<u8> = names
-                .stdout
-                .split(|byte| *byte == 0)
-                .filter(|name| !name.is_empty() && tree.source.join(OsStr::from_bytes(name)).symlink_metadata().is_ok())
-                .flat_map(|name| name.iter().copied().chain([0]))
-                .collect();
-            fs::write(&list, there).and_then(|()| user::give(&list, Some(up.me))).map_err(|e| Fault::Failed(format!("{}: {}", list.display(), reason(&e))))?;
-            argv.extend([tree.source.clone().into(), "--null".into(), "--no-recursion".into(), "-T".into(), list.clone().into(), "-cf".into(), "-".into()]);
-        }
-        Kind::Whole => argv.extend([tree.source.clone().into(), "-cf".into(), "-".into(), ".".into()]),
-        Kind::Lone => {
-            let folder = tree.source.parent().unwrap_or(Path::new("/"));
-            let name = tree.source.file_name().unwrap_or_default();
-            argv.extend([folder.into(), "-cf".into(), "-".into(), name.into()]);
-        }
-    }
-    let went = up.carry_in(&argv, &g.unpack(&tree.lands, tree.kind == Kind::Lone));
-    let _ = fs::remove_file(&list);
-    went.map_err(unsent)
+    let (from, names) = match &tree.kind {
+        Kind::Git(copy) => (&copy.at, copy.names.iter().flat_map(|name| name.as_os_str().as_bytes().iter().copied().chain([0])).collect()),
+        Kind::Whole => (&tree.source, b".".to_vec()),
+        Kind::Lone(folder) => (folder, tree.source.file_name().unwrap_or_default().as_bytes().to_vec()),
+    };
+    let argv = ["tar".into(), "-C".into(), from.into(), "--null".into(), "-T".into(), "-".into(), "-cf".into(), "-".into()];
+    let went = up.carry_in(&argv, &names, &g.unpack(&tree.lands, matches!(tree.kind, Kind::Lone(_))));
+    went.map_err(|why| Fault::Failed(format!("{}: {why}", tree.source.display())))
 }
 
 /// What a run is asked beyond its guest's file.
@@ -954,8 +1061,11 @@ pub struct Ask<'a> {
     /// On the host beside the guest, with the guest's doors in its
     /// environment.
     pub beside: bool,
-    /// The trees the caller adds to the file's.
-    pub push: &'a [PathBuf],
+    /// The trees that go in ahead of it.
+    pub push: &'a Sent,
+    /// The one port of this box's that a command in the guest reaches, at
+    /// the guest's own 127.0.0.1.
+    pub reach: Option<u16>,
     /// The run's folder, where the caller names one.
     pub out: Option<&'a Path>,
     /// montauk's own words for a recording of the command, made in the
@@ -994,15 +1104,17 @@ impl Outcome {
     }
 }
 
-/// A fresh boot of `g`'s provision: The guest, the folder its boot writes
-/// and what removes its overlay.
-fn fresh<'a>(g: &Guest, places: &Places, me: &'a User, trees: &[PathBuf], out: Option<&Path>) -> Result<(Up<'a>, PathBuf, Cleanup), Fault> {
-    let (digest, kernel) = bootable(g, places, me, trees)?;
+/// A fresh boot of `g`'s provision: The guest, the disk its run keeps things
+/// on where it keeps any, the folder its boot writes and what removes its
+/// overlay.
+fn fresh<'a>(g: &Guest, places: &Places, me: &'a User, push: &Sent, out: Option<&Path>) -> Result<(Up<'a>, Option<Kept>, PathBuf, Cleanup), Fault> {
+    let (digest, kernel) = bootable(g, places, me, push.live())?;
     log::info(format!("GUEST: {}, provision {digest}, kernel {kernel}", g.name));
     let folder = out.map_or_else(|| places.tmp.join(&g.name).join(log::stamp()), Path::to_path_buf);
     user::make_dirs(&folder, Some(me)).map_err(|e| Fault::Setup(format!("{}: {}", folder.display(), reason(&e))))?;
     let folder = fs::canonicalize(&folder).unwrap_or(folder);
     log::info(format!("FOLDER: {}", folder.display()));
+    let kept = Kept::of(g, places, me)?;
     let overlay = places.overlay(g);
     let _ = fs::remove_file(&overlay);
     let gone = overlay.clone();
@@ -1026,9 +1138,10 @@ fn fresh<'a>(g: &Guest, places: &Places, me: &'a User, trees: &[PathBuf], out: O
         overlay.as_os_str(),
     ];
     log::section(&g.name, "boot");
-    let up = host(&create, me).and_then(|()| boot(g, places, me, &overlay, &folder, None, true));
+    let what = For::Run { keep: kept.as_ref().map(|kept| kept.file.as_path()) };
+    let up = host(&create, me).and_then(|()| boot(g, places, me, &overlay, &folder, what));
     match up {
-        Ok(up) => Ok((up, folder, cleanup)),
+        Ok(up) => Ok((up, kept, folder, cleanup)),
         Err(e) => {
             guard::undo_now(cleanup);
             Err(e)
@@ -1055,31 +1168,34 @@ fn listed(up: &mut Up, g: &Guest, places: &Places, me: &User) {
 }
 
 /// What a guest that is up gets ahead of its command: The proof of its
-/// firewall where its network is closed, then each tree.
-fn readied(up: &mut Up, g: &Guest, trees: &[Tree], folder: &Path) -> Result<(), Fault> {
+/// firewall where its network is closed, then what its runs keep and each
+/// tree, and the port it is to reach. A lone file goes in whole at every run.
+fn readied(up: &mut Up, g: &Guest, trees: &[Tree], kept: Option<&Kept>, reach: Option<u16>) -> Result<(), Fault> {
     if !g.run.network {
         match up.ask(guest::PROBE)? {
             said if said == guest::REFUSED => log::info("the guest's own firewall refuses what the guest sends"),
             said => return Err(Fault::Failed(format!("the guest's firewall is not up ({said}): {}", build_form(g)))),
         }
     }
-    for tree in trees {
-        push(up, g, tree, folder)?;
+    let (by_change, whole): (Vec<&Tree>, Vec<&Tree>) = trees.iter().partition(|tree| kept.is_some() && !matches!(tree.kind, Kind::Lone(_)));
+    if let Some(kept) = kept {
+        kept.stand(up, g, &by_change)?;
     }
-    Ok(())
+    whole.into_iter().try_for_each(|tree| push(up, g, tree))?;
+    reach.map_or(Ok(()), |reach| up.can_reach(reach))
 }
 
 /// Run a command in a fresh boot of `g`, or on the host beside one. The
-/// trees go in as git sees them, the command's lines come to the log as it
-/// prints them, and what the file names comes back from a failed run as
-/// from a passed one. A failed run's guest gives its journal too, which
-/// would go with the guest. A recording is under way before the command
-/// starts. An error is a run that never reached its command.
+/// command's lines come to the log as it prints them, and what the file names
+/// comes back from a failed run as from a passed one. A failed run's guest
+/// gives its journal too, which would go with the guest. A recording is under
+/// way before the command starts. An error is a run that never reached its
+/// command.
 pub fn run(g: &Guest, places: &Places, me: &User, ask: &Ask) -> Result<Outcome, Fault> {
-    let trees = trees(g, me, ask.push)?;
-    let (mut up, folder, cleanup) = fresh(g, places, me, ask.push, ask.out)?;
+    let Sent { trees, git } = ask.push;
+    let (mut up, kept, folder, cleanup) = fresh(g, places, me, ask.push, ask.out)?;
     listed(&mut up, g, places, me);
-    let recorder = readied(&mut up, g, &trees, &folder).and_then(|()| ask.montauk.map(|words| Recording::start(&mut up, words, ask.armed, &folder)).transpose());
+    let recorder = readied(&mut up, g, trees, kept.as_ref(), ask.reach).and_then(|()| ask.montauk.map(|words| Recording::start(&mut up, words, ask.armed, &folder)).transpose());
     let recorder = match recorder {
         Ok(recorder) => recorder,
         Err(e) => {
@@ -1088,18 +1204,17 @@ pub fn run(g: &Guest, places: &Places, me: &User, ask: &Ask) -> Result<Outcome, 
             return Err(e);
         }
     };
-    let git = trees.first().map_or_else(|| "unknown".to_string(), |tree| commit(&tree.source, me));
     let bound = Duration::from_secs(g.run.bound.unsigned_abs());
     log::section(&g.name, "run");
     let command = match ask.beside {
-        false => up.ssh(&g.command(ask.command, trees.first().map(|tree| tree.lands.as_str()), &git)),
+        false => up.reaching(ask.reach, &g.command(ask.command, trees.first().map(|tree| tree.lands.as_str()), git)),
         true => Spawn::new(ask.command)
             .as_user(me)
             .env("PRISM_VM_SSH_PORT", up.port.to_string())
             .env("PRISM_VM_SSH_KEY", &up.key)
             .env("PRISM_VM_SSH_USER", ADMIN)
             .env("PRISM_VM_RUN", &folder)
-            .env("PRISM_VM_GIT", &git),
+            .env("PRISM_VM_GIT", git),
     };
     let ran = ran(command, bound);
     guard::halt_if_exiting();
@@ -1121,18 +1236,17 @@ pub fn run(g: &Guest, places: &Places, me: &User, ask: &Ask) -> Result<Outcome, 
     Ok(Outcome { ended: ran.ended, timed_out: ran.timed_out, guest_down, folder, pulled, recording, journal })
 }
 
-/// A fresh boot of `g`, its trees and those of `push` in it as a run puts
-/// them, and a session in it, as the image's own user, on the terminal
-/// PRISM holds.
-pub fn shell(g: &Guest, places: &Places, me: &User, push: &[PathBuf]) -> Result<(), Fault> {
-    let trees = trees(g, me, push)?;
-    let (mut up, folder, cleanup) = fresh(g, places, me, push, None)?;
-    if let Err(e) = readied(&mut up, g, &trees, &folder) {
+/// A fresh boot of `g`, `push` in it as a run puts it, and a session in it,
+/// as the image's own user, on the terminal PRISM holds, which reaches the
+/// port `reach` of this box's as a run's command does.
+pub fn shell(g: &Guest, places: &Places, me: &User, push: &Sent, reach: Option<u16>) -> Result<(), Fault> {
+    let (mut up, kept, _, cleanup) = fresh(g, places, me, push, None)?;
+    if let Err(e) = readied(&mut up, g, &push.trees, kept.as_ref(), reach) {
         up.down();
         guard::undo_now(cleanup);
         return Err(e);
     }
-    let session = Spawn::new(guest::ssh(&up.key, up.port, true)).as_user(me).terminal().run();
+    let session = Spawn::new(guest::ssh(&up.key, up.port, reach, true)).as_user(me).terminal().run();
     guard::halt_if_exiting();
     up.down();
     guard::undo_now(cleanup);

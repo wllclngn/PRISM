@@ -5,7 +5,9 @@
 //! lifecycle; this lane links no scheduler lane.
 #![forbid(unsafe_code)]
 
+pub mod built;
 pub mod old;
+pub mod side;
 mod spec;
 
 use std::ffi::OsStr;
@@ -20,7 +22,7 @@ use prism_core::child::{Output, Spawn};
 use prism_core::guard;
 use prism_core::tools::quote;
 use prism_core::user::User;
-pub use spec::{parse_spec, split};
+pub use spec::{kernels_own, parse_spec, split};
 
 /// One arm of the field, as the command line names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,8 +30,12 @@ pub struct FieldArm {
     /// What it is called until the kernel names its scheduler.
     pub name: String,
     pub mode: Option<String>,
-    /// Its scheduler's command, {cpus} in it the width: None for EEVDF.
+    /// Its scheduler's command, {cpus} in it the width: None for an arm that
+    /// loads none.
     pub argv: Option<Vec<String>>,
+    /// The shell command its cells run as {cmd}, for an arm that is a build
+    /// of their program.
+    pub cmd: Option<String>,
 }
 
 /// What an arm is called until the kernel names its scheduler: Its
@@ -83,8 +89,9 @@ pub fn version_of(path: &Path, me: &User, bound: Duration) -> Result<String, Str
 }
 
 /// The field: EEVDF against what `schedulers` names, exactly what `only`
-/// names, and each of `specs`, an --arm's NAME=COMMAND, which alone are the
-/// whole field. Also the names no program on PATH answers.
+/// names, and each of `specs`, an --arm's NAME=COMMAND or eevdf by itself,
+/// which alone are the whole field. Also the names no program on PATH
+/// answers.
 pub fn field(only: Option<&str>, schedulers: Option<&str>, specs: &[String], home: &Path) -> Result<(Vec<FieldArm>, Vec<String>), String> {
     if only.is_some() && schedulers.is_some() {
         return Err("--only and --schedulers each name the field; give one".into());
@@ -96,29 +103,56 @@ pub fn field(only: Option<&str>, schedulers: Option<&str>, specs: &[String], hom
         }
     }
     let exact = only.is_some() || (schedulers.is_none() && !specs.is_empty());
+    let own = || FieldArm { name: "eevdf".into(), mode: None, argv: None, cmd: None };
     let mut arms = Vec::new();
     let mut missing = Vec::new();
-    if !exact || named.iter().any(|n| n.eq_ignore_ascii_case("eevdf")) {
-        arms.push(FieldArm { name: "eevdf".into(), mode: None, argv: None });
+    if !exact || named.iter().any(|n| kernels_own(n)) {
+        arms.push(own());
     }
-    for name in named.iter().filter(|n| !n.eq_ignore_ascii_case("eevdf")) {
+    for name in named.iter().filter(|n| !kernels_own(n)) {
         let label = program(name);
         match parse_spec(&format!("{label}={}", quote(name)), home) {
-            Ok((_, argv)) => arms.push(FieldArm { name: label, mode: None, argv: Some(argv) }),
+            Ok((_, argv)) => arms.push(FieldArm { name: label, mode: None, argv: Some(argv), cmd: None }),
             Err(_) => missing.push(name.clone()),
         }
     }
     for spec in specs {
-        let (mode, argv) = parse_spec(spec, home)?;
-        if arms.iter().any(|a| a.mode.as_deref() == Some(mode.as_str())) {
-            return Err(format!("--arm {mode}: the mode is given twice"));
+        // One arm however often it is named, as a list's names are.
+        if kernels_own(spec) {
+            if arms.iter().all(|a| a.argv.is_some()) {
+                arms.push(own());
+            }
+            continue;
         }
-        arms.push(FieldArm { name: program(&argv[0]), mode: Some(mode), argv: Some(argv) });
+        let (mode, argv) = parse_spec(spec, home)?;
+        once(&arms, &mode)?;
+        arms.push(FieldArm { name: program(&argv[0]), mode: Some(mode), argv: Some(argv), cmd: None });
     }
     if arms.is_empty() {
         return Err(format!("the field holds no arm: none of {} is on PATH", missing.join(", ")));
     }
     Ok((arms, missing))
+}
+
+/// Refuses a `mode` an arm of `arms` has.
+fn once(arms: &[FieldArm], mode: &str) -> Result<(), String> {
+    match arms.iter().any(|a| a.mode.as_deref() == Some(mode)) {
+        true => Err(format!("--arm {mode}: the mode is given twice")),
+        false => Ok(()),
+    }
+}
+
+/// The field of `specs`, an --arm's NAME=COMMAND each, where the cells run
+/// the command as {cmd}: Each a build of their program, under `scheduler`,
+/// which the box runs.
+pub fn field_of_builds(specs: &[String], scheduler: &str) -> Result<Vec<FieldArm>, String> {
+    let mut arms = Vec::new();
+    for spec in specs {
+        let (mode, command) = spec::labelled(spec)?;
+        once(&arms, mode)?;
+        arms.push(FieldArm { name: scheduler.into(), mode: Some(mode.into()), argv: None, cmd: Some(command.into()) });
+    }
+    Ok(arms)
 }
 
 /// Why a pass of `rounds` rounds cannot run as asked, None when it can. A
@@ -131,7 +165,7 @@ pub fn rounds_refusal(rounds: usize, iterations: bool, arms_alone: bool, arms: u
         return Some("--rounds and --iterations cannot be used together: A round is one iteration of every arm".into());
     }
     if !arms_alone || arms < 2 {
-        return Some("--rounds takes a field of two or more --arm flags and nothing else: A round turns the builds they name".into());
+        return Some("--rounds takes a field of two or more --arm flags and nothing else, --arm eevdf the kernel's own: A round turns the arms they name".into());
     }
     if !rounds.is_multiple_of(arms) {
         return Some(format!("--rounds {rounds}: {arms} arms take a multiple of {arms} rounds, so each arm runs in each place as often"));

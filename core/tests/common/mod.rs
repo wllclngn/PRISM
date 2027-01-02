@@ -110,7 +110,7 @@ pub fn fixture(name: &str) -> PathBuf {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     static SWEPT: Once = Once::new();
     let all = std::env::temp_dir().join("prism-tests");
-    SWEPT.call_once(|| sweep(&all));
+    SWEPT.call_once(|| sweep(&all, "", 2));
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
     let dir = all.join(format!("{name}-{}-{nanos}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     fs::create_dir_all(&dir).expect("scratch directory");
@@ -133,10 +133,11 @@ pub fn git(dir: &Path, words: &[&str]) -> String {
 }
 
 /// The same, for the caller to run: In `dir` alone, though a hook of
-/// another repository's started the suite.
+/// another repository's started the suite, and with no upkeep of git's own,
+/// which a commit starts and leaves to run beside the case.
 pub fn git_in(dir: &Path, words: &[&str]) -> Command {
     let mut git = Command::new("git");
-    git.arg("-C").arg(dir).args(words).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
+    git.arg("-C").arg(dir).args(["-c", "maintenance.auto=false"]).args(words).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1");
     for who in ["AUTHOR", "COMMITTER"] {
         git.env(format!("GIT_{who}_NAME"), "tester").env(format!("GIT_{who}_EMAIL"), "tester@example.org").env(format!("GIT_{who}_DATE"), "1700000000 +0000");
     }
@@ -146,12 +147,13 @@ pub fn git_in(dir: &Path, words: &[&str]) -> Command {
     git
 }
 
-/// Remove the directories of test processes that have ended: Each is named
-/// for its process, second to last but one of its name's parts.
-fn sweep(all: &Path) {
+/// Remove the directories in `all` of test processes that have ended: Each
+/// one's name opens with `opens` and holds its process, with `after` more
+/// parts behind it.
+pub fn sweep(all: &Path, opens: &str, after: usize) {
     for dir in fs::read_dir(all).into_iter().flatten().flatten().map(|entry| entry.path()) {
         let name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let maker = name.rsplit('-').nth(2).and_then(|pid| pid.parse::<u32>().ok());
+        let maker = name.strip_prefix(opens).and_then(|rest| rest.rsplit('-').nth(after)).and_then(|pid| pid.parse::<u32>().ok());
         if maker.is_some_and(|pid| !Path::new("/proc").join(pid.to_string()).exists()) {
             let _ = fs::remove_dir_all(&dir);
         }

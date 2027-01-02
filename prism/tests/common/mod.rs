@@ -9,12 +9,13 @@ mod lane;
 
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-pub use lane::{MKFS, QEMU, QEMU_IMG, as_a_user, booted, compile, fixture, git, image_needs, kept, on_its_own, program, signal, stand_in, wait_for};
+pub use lane::{MKFS, QEMU, QEMU_IMG, as_a_user, booted, compile, fixture, git, image_needs, kept, on_its_own, program, signal, stand_in, sweep, wait_for};
 use prism_core::user::User;
 
 /// The binary the build made.
@@ -81,20 +82,73 @@ while [ "$1" != -- ]; do mkdir -p "$1" "$2" && mount --bind "$1" "$2" || exit 99
 shift
 exec unshare -U --map-user="$u" --map-group="$g" "$@""#;
 
-/// prism vm for the case in `dir`: Its cache and its folder of runs the
-/// case's own, its PATH led by the case's stand-ins.
+/// prism vm for the case in `dir`, run to its end.
 pub fn vm(dir: &Path, words: &[&str]) -> Output {
+    apart(dir, &[&["vm"], words].concat()).output().expect("unshare, of util-linux")
+}
+
+/// PRISM for the case in `dir`, for the caller to start: Its cache and its
+/// folder of runs the case's own, its PATH led by the case's stand-ins. A
+/// case that holds a copy of the binary, as `have/prism`, has that one run.
+pub fn apart(dir: &Path, words: &[&str]) -> Command {
+    apart_over(dir, &[], words)
+}
+
+/// The same with each of `over`, a folder of the case's and the place it
+/// takes, laid ahead of those two.
+pub fn apart_over(dir: &Path, over: &[(&str, PathBuf)], words: &[&str]) -> Command {
     let me = User::invoking().expect("the invoking user");
     let (uid, gid) = (me.uid.to_string(), me.gid.to_string());
     let path = format!("{}:{}", dir.join("bin").display(), std::env::var("PATH").unwrap_or_default());
     let mut cmd = Command::new("unshare");
     cmd.args(["-Urm", "sh", "-c", APART, "sh", &uid, &gid]);
-    for (own, place) in [("cache", me.home.join(".cache/prism")), ("tmp", "/tmp/prism".into())] {
+    for (own, place) in over.iter().chain(&[("cache", me.home.join(".cache/prism")), ("tmp", "/tmp/prism".into())]) {
         cmd.arg(dir.join(own)).arg(place);
     }
-    cmd.arg("--").arg(PRISM).arg("vm").args(words);
+    let own = dir.join("have/prism");
+    cmd.arg("--").arg(if own.is_file() { own.as_path() } else { Path::new(PRISM) }).args(words);
     on_its_own(cmd.env("PATH", path).env("XDG_RUNTIME_DIR", dir).env("GIT_CONFIG_GLOBAL", "/dev/null"));
-    cmd.output().expect("unshare, of util-linux")
+    cmd
+}
+
+/// The box of the case in `dir`, held by a flock(1) until it is let go of.
+pub struct HeldBox(Child);
+
+impl HeldBox {
+    pub fn by(dir: &Path) -> HeldBox {
+        let lock = dir.join("cache/box.lock");
+        fs::create_dir_all(dir.join("cache")).unwrap();
+        let mut flock = Command::new("flock");
+        flock.arg("--no-fork").arg(lock).args(["sh", "-c", "echo HELD; exec sleep 60"]).stdout(Stdio::piped());
+        let mut held = HeldBox(flock.spawn().expect("flock, of util-linux, is on PATH"));
+        let mut said = [0u8; 5];
+        held.0.stdout.take().expect("its stdout is piped").read_exact(&mut said).expect("flock took the lock");
+        held
+    }
+}
+
+impl Drop for HeldBox {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Start `cmd` while the box of the case in `dir` is held, do `meanwhile` as
+/// it waits in the line, let the box go and wait for its end: What it
+/// printed on both its streams, in one, and its exit code.
+pub fn sent(dir: &Path, mut cmd: Command, meanwhile: impl FnOnce()) -> (String, Option<i32>) {
+    let held = HeldBox::by(dir);
+    let log = dir.join("sent.log");
+    let file = fs::File::create(&log).unwrap();
+    let mut run = cmd.stdin(Stdio::null()).stdout(file.try_clone().unwrap()).stderr(file).spawn().expect("the run starts");
+    let read = || fs::read_to_string(&log).unwrap_or_default();
+    let waits = wait_for(Duration::from_secs(20), Duration::from_millis(10), || read().contains(": waiting for it to finish") || run.try_wait().unwrap().is_some());
+    assert!(waits && run.try_wait().unwrap().is_none(), "it does not wait:\n{}", read());
+    meanwhile();
+    drop(held);
+    let ended = run.wait().expect("the run ends");
+    (read(), ended.code())
 }
 
 /// montauk --trace as it runs: Writes down what it was given and the probes
@@ -173,13 +227,14 @@ pub fn link(dir: &Path, name: &str) {
     symlink(real.unwrap_or_else(|| panic!("{name} is on PATH")), &link).unwrap_or_else(|e| panic!("{name}: {e}"));
 }
 
-/// A program that spins on a CPU under a name of its own, as many of it as
-/// asked, until this goes. The kernel ends each after 20 s of CPU time
+/// A program that spins on a CPU under a name of its own, until this goes:
+/// Six of it, since a run names the five busiest beside it, and a box that
+/// other tests load has others. The kernel ends each after 20 s of CPU time
 /// where nothing else does, so none outlives a case that is killed.
 pub struct Spinner(Vec<Child>);
 
 impl Spinner {
-    pub fn start(dir: &Path, name: &str, many: usize) -> Spinner {
+    pub fn start(dir: &Path, name: &str) -> Spinner {
         let path = dir.join(name);
         program(&path, "#!/bin/sh\nulimit -c 0\nulimit -t 20\nwhile :; do :; done\n");
         let start = Instant::now();
@@ -191,7 +246,7 @@ impl Spinner {
                 spun => return spun.expect("the spinner starts"),
             }
         };
-        Spinner((0..many).map(|_| spin()).collect())
+        Spinner((0..6).map(|_| spin()).collect())
     }
 }
 

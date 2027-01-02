@@ -7,13 +7,14 @@
 //! stderr in an output file of its own, and each file it is told to write is
 //! one of the series that file names, all under the iteration's directory. A
 //! process whose status is read gives its end to that series and fails no
-//! cell by it. A phase sleeps until the next thing it has to act on, and the
-//! kernel wakes it at a process's end: An end is stamped as it happens, and
-//! a stop the phase begins does not hold up the ends of the others. The arm
-//! the cell runs under is asked whether it still holds each time the kernel
-//! tells of a change to it, and on no clock.
+//! cell by it, and one whose CPU time is read gives what the kernel charged
+//! its cgroup, a background worker's over the phase. A phase sleeps until the
+//! next thing it has to act on, and the kernel wakes it at a process's end:
+//! An end is stamped as it happens, and a stop the phase begins does not hold
+//! up the ends of the others. The arm the cell runs under is asked whether it
+//! still holds each time the kernel tells of a change to it, and on no clock.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -114,7 +115,7 @@ pub fn run_cell(cell: &Cell, ctx: &Context, dir: &Path, arm: &mut dyn Holds) -> 
         run.failures.push(format!("{}: {e}", dir.display()));
         return run;
     }
-    let mut background: Vec<(String, Child)> = Vec::new();
+    let mut background: Vec<(&Proc, String, Child)> = Vec::new();
     for spec in &cell.background {
         let argvs = match expand(spec, ctx) {
             Ok(argvs) => argvs,
@@ -126,7 +127,7 @@ pub fn run_cell(cell: &Cell, ctx: &Context, dir: &Path, arm: &mut dyn Holds) -> 
         for argv in argvs {
             let label = shown(&argv);
             match start(&argv, spec, ctx, Output::Null, Output::Null) {
-                Ok(child) => background.push((label, child)),
+                Ok(child) => background.push((spec, label, child)),
                 Err(e) => {
                     run.failures.push(format!("background {label} did not start: {e}"));
                     return run;
@@ -138,22 +139,22 @@ pub fn run_cell(cell: &Cell, ctx: &Context, dir: &Path, arm: &mut dyn Holds) -> 
         if !ctx.has(&phase.needs) {
             continue;
         }
-        run_phase(phase, ctx, dir, arm, &mut run);
+        run_phase(phase, ctx, dir, arm, &background, &mut run);
         if !run.failures.is_empty() {
             break;
         }
     }
-    for (label, child) in &mut background {
+    for (_, label, child) in &mut background {
         if let Some(status) = child.status() {
             run.failures.push(format!("background {label} ended during the cell ({status})"));
         }
     }
     // Every worker is told to stop before any is waited on: They end
     // together, in the time the slowest takes.
-    for (_, child) in &mut background {
+    for (_, _, child) in &mut background {
         child.stop_begin();
     }
-    for (_, child) in &mut background {
+    for (_, _, child) in &mut background {
         child.stop();
         run.left.extend(child.left().iter().cloned());
     }
@@ -282,7 +283,7 @@ struct Live {
     end: Option<Ended>,
 }
 
-fn run_phase(phase: &Phase, ctx: &Context, dir: &Path, arm: &mut dyn Holds, run: &mut Run) {
+fn run_phase(phase: &Phase, ctx: &Context, dir: &Path, arm: &mut dyn Holds, background: &[(&Proc, String, Child)], run: &mut Run) {
     let mut order: Vec<(&Proc, usize, Option<u32>)> = Vec::new();
     for (group, spec) in phase.procs.iter().enumerate() {
         order.extend(copies(spec, ctx).into_iter().map(|cpu| (spec, group, cpu)));
@@ -320,6 +321,12 @@ fn run_phase(phase: &Phase, ctx: &Context, dir: &Path, arm: &mut dyn Holds, run:
     let mut live: Vec<Live> = Vec::with_capacity(plans.len());
     let mut next = 0;
     let mut aborted = false;
+    // Each background worker whose CPU time is read, as the phase begins.
+    let workers: Vec<(&str, &Child, Option<Duration>)> = background
+        .iter()
+        .filter(|_| phase.read())
+        .filter_map(|(spec, _, child)| Some((spec.cpu_time.as_deref()?, child, child.cpu())))
+        .collect();
     let t0 = Instant::now();
     loop {
         let seen = Instant::now();
@@ -489,6 +496,8 @@ fn run_phase(phase: &Phase, ctx: &Context, dir: &Path, arm: &mut dyn Holds, run:
         let ends = live.iter().filter(|l| l.ended.is_none() && (l.stopping || !plans[l.plan].spec.stop));
         child::wait_any(ends.map(|l| &l.child), &arm.events(), arm.ask(wait));
     }
+    let mut took: Vec<(&str, Option<Duration>)> =
+        workers.iter().map(|(name, child, before)| (*name, child.cpu().zip(*before).map(|(now, before)| now.saturating_sub(before)))).collect();
     let failed_before = run.failures.len();
     let mut told = None;
     for at in (0..live.len()).rev() {
@@ -560,9 +569,19 @@ fn run_phase(phase: &Phase, ctx: &Context, dir: &Path, arm: &mut dyn Holds, run:
         spans(phase, &plans, &live, dir, ctx.user, run);
         statuses(phase, &plans, &live, dir, ctx.user, run);
         summaries(phase, &plans, dir, ctx.user, run);
+        took.extend(live.iter().filter_map(|l| Some((plans[l.plan].spec.cpu_time.as_deref()?, l.child.cpu()))));
+        cpu_times(phase, &took, dir, ctx.user, run);
     }
     if fs::metadata(&stderr).is_ok_and(|m| m.len() == 0) || run.failures.len() == failed_before {
         let _ = fs::remove_file(&stderr);
+    }
+}
+
+/// `values`, a line each, as `file`, one of the series `name`.
+fn add(run: &mut Run, name: &str, file: PathBuf, values: &str, owner: Option<&User>) {
+    match user::new_file(&file, owner).and_then(|mut f| io::Write::write_all(&mut f, values.as_bytes())) {
+        Ok(()) => run.series.entry(name.to_string()).or_default().push(file),
+        Err(e) => run.failures.push(format!("{}: {e}", file.display())),
     }
 }
 
@@ -575,13 +594,7 @@ fn spans(phase: &Phase, plans: &[Planned], live: &[Live], dir: &Path, owner: Opt
         let first = members.iter().map(|l| l.started).min();
         let last = members.iter().filter_map(|l| l.ended).max();
         let (Some(first), Some(last)) = (first, last) else { continue };
-        let file = dir.join(format!("{}-{name}.txt", phase.name));
-        let written = user::new_file(&file, owner)
-            .and_then(|mut f| io::Write::write_all(&mut f, format!("{}\n", (last - first).as_secs_f64()).as_bytes()));
-        match written {
-            Ok(()) => run.series.entry(name.clone()).or_default().push(file),
-            Err(e) => run.failures.push(format!("{}: {e}", file.display())),
-        }
+        add(run, name, dir.join(format!("{}-{name}-{group}.txt", phase.name)), &format!("{}\n", (last - first).as_secs_f64()), owner);
     }
 }
 
@@ -594,13 +607,19 @@ fn statuses(phase: &Phase, plans: &[Planned], live: &[Live], dir: &Path, owner: 
             run.failures.push(format!("{}: {} left no status for series {name}", phase.name, shown(&plans[l.plan].argv)));
             continue;
         };
-        let file = dir.join(format!("{}-{name}-{}.txt", phase.name, l.plan));
-        let written = user::new_file(&file, owner).and_then(|mut f| io::Write::write_all(&mut f, format!("{value}\n").as_bytes()));
-        match written {
-            Ok(()) => run.series.entry(name.clone()).or_default().push(file),
-            Err(e) => run.failures.push(format!("{}: {e}", file.display())),
-        }
+        add(run, name, dir.join(format!("{}-{name}-{}.txt", phase.name, l.plan)), &format!("{value}\n"), owner);
         run.statuses.entry(name.clone()).or_default().push(value);
+    }
+}
+
+/// The CPU seconds `took` gives each series, a line a process.
+fn cpu_times(phase: &Phase, took: &[(&str, Option<Duration>)], dir: &Path, owner: Option<&User>, run: &mut Run) {
+    for name in took.iter().map(|(name, _)| *name).collect::<BTreeSet<_>>() {
+        let of = took.iter().filter(|(series, _)| *series == name);
+        match of.map(|(_, cpu)| cpu.map(|cpu| format!("{}\n", cpu.as_secs_f64()))).collect::<Option<String>>() {
+            Some(values) => add(run, name, dir.join(format!("{}-{name}.cpu.txt", phase.name)), &values, owner),
+            None => run.failures.push(format!("{}: the kernel gave no CPU time for series {name}", phase.name)),
+        }
     }
 }
 
@@ -619,12 +638,7 @@ fn summaries(phase: &Phase, plans: &[Planned], dir: &Path, owner: Option<&User>,
         let pairs: Vec<(&str, &str)> = text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim(), v.trim())).collect();
         for key in &p.spec.summary {
             let values: String = pairs.iter().filter(|(k, _)| k == key).map(|(_, v)| format!("{v}\n")).collect();
-            let file = dir.join(format!("{}-{key}-{next}.txt", phase.name));
-            let written = user::new_file(&file, owner).and_then(|mut f| io::Write::write_all(&mut f, values.as_bytes()));
-            match written {
-                Ok(()) => run.series.entry(key.clone()).or_default().push(file),
-                Err(e) => run.failures.push(format!("{}: {e}", file.display())),
-            }
+            add(run, key, dir.join(format!("{}-{key}-{next}.txt", phase.name)), &values, owner);
         }
     }
 }

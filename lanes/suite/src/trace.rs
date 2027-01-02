@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 
 use prism_core::log::listed;
 
-use crate::file::{Need, Project, Step};
+use crate::file::{Need, Project, Step, falls_under};
 use crate::graph::Suite;
 
 /// A file one step touched and another wrote, each step by its place.
@@ -31,6 +31,8 @@ pub enum Finding {
     Beside { step: usize, whose: String, files: Vec<String> },
     /// These write the same files under `folder` with no order among them.
     Both { steps: Vec<usize>, folder: String, files: Vec<String> },
+    /// It leaves files at `at`, which its project's file does not declare.
+    Undeclared { step: usize, at: String, files: Vec<String> },
     /// It goes after `lean` and read nothing that one wrote. An order can
     /// have a reason no file shows, so this is a note.
     Unused { step: usize, lean: usize },
@@ -116,6 +118,24 @@ pub fn findings(suite: &Suite, traced: &BTreeMap<usize, &BTreeSet<String>>, read
     found
 }
 
+/// What `step` leaves outside its project's tree that its file does not
+/// declare, of the files it `left` standing: Those in one of `roots`, the
+/// folders a project builds in, by the path right under it. What is in one of
+/// `own`, which are PRISM's, is no project's to declare.
+pub fn undeclared(suite: &Suite, step: usize, left: &BTreeSet<String>, roots: &[PathBuf], own: &[PathBuf]) -> Vec<Finding> {
+    let project = suite.project(step);
+    let declared: Vec<&PathBuf> = project.writes.iter().map(|written| &written.path).chain(own).chain([&project.root]).collect();
+    let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for file in left {
+        let path = Path::new(file);
+        let under = |root: &PathBuf| Some(root.join(path.strip_prefix(root).ok()?.components().next()?));
+        if let Some(at) = roots.iter().find_map(under).filter(|_| !declared.iter().any(|known| falls_under(path, known))) {
+            found.entry(at.to_string_lossy().into_owned()).or_default().push(file.clone());
+        }
+    }
+    found.into_iter().map(|(at, files)| Finding::Undeclared { step, at, files }).collect()
+}
+
 impl Finding {
     /// Whether it is a word missing from a file, and not a note.
     pub fn missing(&self) -> bool {
@@ -140,6 +160,9 @@ impl Finding {
             Finding::Both { steps, folder, files } => {
                 let names: Vec<String> = steps.iter().map(|step| suite.name(*step)).collect();
                 format!("BOTH: {} write {} in {folder} in no order: {}", listed(&names), count(files), first(files))
+            }
+            Finding::Undeclared { step, at, files } => {
+                format!("UNDECLARED: {} leaves {} at {at}, which its file does not declare under writes: {}", suite.name(*step), count(files), first(files))
             }
             Finding::Unused { step, lean } => format!("UNUSED: {} goes after {} and read nothing it wrote", suite.name(*step), suite.name(*lean)),
         }

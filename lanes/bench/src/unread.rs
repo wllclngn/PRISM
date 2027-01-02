@@ -120,6 +120,9 @@ pub struct Kept {
     /// run names them.
     #[serde(default)]
     pub mapped: Vec<KeptMap>,
+    /// How many milliseconds it took, from its rest to its end.
+    #[serde(default)]
+    pub took_ms: Option<u64>,
 }
 
 /// One field of a scheduler's map as a run's folder keeps what was read of
@@ -169,6 +172,7 @@ impl Kept {
             left: run.left.iter().map(|left| (left.pid, left.name.clone())).collect(),
             gone,
             mapped: Vec::new(),
+            took_ms: None,
         })
     }
 

@@ -657,6 +657,12 @@ pub struct Proc {
     /// first start to the last end.
     #[serde(default)]
     pub span: Option<String>,
+    /// The series each of its copies adds one value to: The seconds of CPU
+    /// time it and whatever it started took, as the kernel charged them. What
+    /// a worker of the cell's background took counts over each phase that
+    /// gives a series, so over no warmup.
+    #[serde(default)]
+    pub cpu_time: Option<String>,
     /// Run as the invoking user rather than root.
     #[serde(default)]
     pub as_user: bool,
@@ -883,7 +889,7 @@ fn positive(x: f64) -> bool {
 
 /// The metrics a prom holds beside the readings, each prism_BENCH_NAME, as
 /// report::prom writes them; a recorded draw's are all prism_BENCH_recorded_*.
-const OWN_METRICS: [&str; 13] = [
+const OWN_METRICS: [&str; 14] = [
     "info",
     "timestamp_seconds",
     "cpu_max_c",
@@ -894,6 +900,7 @@ const OWN_METRICS: [&str; 13] = [
     "stop_held",
     "output_flagged",
     "other_work_pct",
+    "took_s",
     "counted",
     "served",
     "map",
@@ -975,16 +982,12 @@ impl Bench {
 
     /// The widths a run takes on a box of `max` CPUs, ascending and each
     /// once: The box's count alone for a bench of the box's width, else
-    /// --cores' `cores` within the box with the box's count always, or the
-    /// bench's own, a sweep's being `sweep`.
+    /// --cores' `cores`, each from 2 to the box's count, or the bench's own,
+    /// a sweep's being `sweep`.
     pub fn widths(&self, cores: Option<&[usize]>, max: usize, sweep: &[usize]) -> Vec<usize> {
         let mut list: Vec<usize> = match (cores, &self.widths) {
             _ if self.at_max() => vec![max],
-            (Some(list), _) => {
-                let mut list: Vec<usize> = list.iter().copied().filter(|c| (2..=max).contains(c)).collect();
-                list.push(max);
-                list
-            }
+            (Some(list), _) => list.iter().copied().filter(|c| (2..=max).contains(c)).collect(),
             (None, Widths::Named(_)) => sweep.to_vec(),
             (None, Widths::List(list)) => list.iter().copied().filter(|&c| c <= max).collect(),
         };
@@ -1230,14 +1233,18 @@ impl Cell {
         }
         for (i, p) in self.background.iter().enumerate() {
             p.check(&[&self.needs], given).map_err(|e| format!("background {}: {e}", i + 1))?;
-            if !p.gives().is_empty() || p.at != 0.0 || p.stop || p.timeout.is_some() || p.output {
+            let gives = p.gives().iter().any(|name| p.cpu_time.as_deref() != Some(name));
+            if gives || p.at != 0.0 || p.stop || p.timeout.is_some() || p.output {
                 return Err(format!(
                     "background {}: a worker runs the whole cell and takes no series, summary, span, status, output, at, stop, until or timeout",
                     i + 1
                 ));
             }
+            if p.cpu_time.is_some() && !self.phases.iter().any(Phase::read) {
+                return Err(format!("background {}: cpu_time counts over the phases that give a series, and none does", i + 1));
+            }
         }
-        let mut produced = BTreeSet::new();
+        let mut produced: BTreeSet<&str> = self.background.iter().filter_map(|p| p.cpu_time.as_deref()).collect();
         let mut phases = BTreeSet::new();
         for phase in &self.phases {
             if !phases.insert(phase.name.as_str()) {
@@ -1507,6 +1514,11 @@ impl DrawReading {
 }
 
 impl Phase {
+    /// Whether anything is read of it: One of its processes gives a series.
+    pub fn read(&self) -> bool {
+        self.procs.iter().any(|p| !p.gives().is_empty())
+    }
+
     fn check<'a>(&'a self, cell_needs: &Option<String>, given: &[&str], produced: &mut BTreeSet<&'a str>) -> Result<(), String> {
         if self.name.is_empty() || !self.name.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) {
             return Err("its name: letters, digits, '-' and '_'".into());
@@ -1554,6 +1566,7 @@ impl Proc {
             series: None,
             summary: Vec::new(),
             span: None,
+            cpu_time: None,
             as_user: true,
         }
     }
@@ -1568,16 +1581,18 @@ impl Proc {
     }
 
     /// The series it adds to: Its stdout's, its summary's keys, the series of
-    /// each {series:NAME} it writes and its span's.
+    /// each {series:NAME} it writes, its span's, its status's and its CPU
+    /// time's.
     pub fn gives(&self) -> Vec<&str> {
         let mut names = self.printed();
         names.extend(self.span.as_deref());
         names.extend(self.status.as_deref());
+        names.extend(self.cpu_time.as_deref());
         names
     }
 
     /// The series it writes itself, which know its pid: Every one it gives
-    /// but its span and its status.
+    /// but its span, its status and its CPU time.
     pub fn printed(&self) -> Vec<&str> {
         let files = self.run.iter().flat_map(|w| placeholders(w).unwrap_or_default()).filter_map(series_file);
         self.series.as_deref().into_iter().chain(self.summary.iter().map(String::as_str)).chain(files).collect()

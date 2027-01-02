@@ -17,8 +17,7 @@ use prism_core::tools::{self, MONTAUK, quote};
 
 use crate::boot::{self, Fault, Up};
 
-/// Where montauk and what it writes lie in the guest. The path of its own
-/// socket is under here, and one past 107 bytes does not bind.
+/// Where montauk and what it writes lie in the guest.
 const AT: &str = "/var/tmp/prism-montauk";
 /// Its capture's name, there and in the run's folder.
 pub const CAPTURE: &str = "events.bin";
@@ -57,15 +56,17 @@ pub(crate) struct Recording {
 
 impl Recording {
     /// Start montauk in the guest with `words`, its own, and `armed` in its
-    /// environment, what it prints kept in `folder`: Back once it has attached, so the command is followed
-    /// from its first process. One that does not attach is no recording, and
-    /// the run ends ahead of its command.
+    /// environment, what it prints kept in `folder`: Back once it has
+    /// attached, so the command is followed from its first process. Nothing
+    /// else is in its environment, so it finds what the guest's programs
+    /// serve it where they serve any montauk of root's. One that does not
+    /// attach is no recording, and the run ends ahead of its command.
     pub(crate) fn start(up: &mut Up, words: &[String], armed: &[(String, String)], folder: &Path) -> Result<Recording, Fault> {
         let montauk = montauk().map_err(Fault::Setup)?;
         log::info(format!("montauk records in the guest: {}", words.join(" ")));
         // The file itself where the name is a link, under no folder of the host's.
         let pack = ["tar", "-P", "-h", "--transform", "s,.*/,,", "-cf", "-"].into_iter().map(OsString::from).chain([montauk.into()]);
-        up.carry_in(&pack.collect::<Vec<_>>(), &format!("sudo mkdir -p {AT}/run/montauk/providers && sudo tar --no-same-owner -xf - -C {AT}"))
+        up.carry_in(&pack.collect::<Vec<_>>(), &[], &format!("sudo mkdir -p {AT} && sudo tar --no-same-owner -xf - -C {AT}"))
             .map_err(|e| Fault::Failed(format!("montauk: {e}")))?;
         let words: Vec<String> = words.iter().map(|word| quote(word)).collect();
         let own = format!("echo $$ >{AT}/pid; exec {AT}/{MONTAUK} {} {TRACE_OUT} {AT}/{CAPTURE}", words.join(" "));
@@ -74,7 +75,7 @@ impl Recording {
         // What a run before this one left there is no word of this one.
         let before = fs::read(&kept).map_or(0, |said| said.len());
         let mut told = Changes::within(folder);
-        let session = up.ssh(&format!("sudo env XDG_RUNTIME_DIR={AT}/run{armed} sh -c {}", quote(&own)));
+        let session = up.ssh(&format!("sudo env{armed} sh -c {}", quote(&own)));
         let mut montauk = session.stdout(Output::Path(kept.clone())).stderr(Output::Path(kept.clone())).start().map_err(|e| boot::undone("ssh", &e))?;
         // What it prints lands in the run's folder as it comes, and the
         // kernel tells of each write there.

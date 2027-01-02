@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::{fixture, program};
-use prism_arms::{FieldArm, field, parse_spec, rotation, rounds_refusal, split, version_of};
+use prism_arms::{FieldArm, field, field_of_builds, parse_spec, rotation, rounds_refusal, split, version_of};
 use prism_core::tools::{quote, single_quoted};
 use prism_core::user::User;
 
@@ -114,13 +114,13 @@ fn a_bad_arm_spec_says_what_to_write() {
     let plain = home.join("plain");
     fs::write(&plain, "not executable").unwrap();
     let cases = [
-        ("no-equals", "write NAME=/path/to/scheduler"),
-        ("=/bin/sh", "write NAME=/path/to/scheduler"),
-        ("x=  ", "write NAME=/path/to/scheduler"),
+        ("no-equals", "write NAME=COMMAND"),
+        ("=/bin/sh", "write NAME=COMMAND"),
+        ("x=  ", "write NAME=COMMAND"),
         ("bad label=/bin/sh", "a label is letters, digits"),
         ("-dash=/bin/sh", "a label is letters, digits"),
-        ("EEVDF=/bin/sh", "EEVDF is the kernel's own arm"),
-        ("eevdf=/bin/sh", "EEVDF is the kernel's own arm"),
+        ("EEVDF=/bin/sh", "--arm EEVDF=/bin/sh: EEVDF is the kernel's own arm and takes no command: --arm eevdf alone names it"),
+        ("eevdf=eevdf", "--arm eevdf=eevdf: EEVDF is the kernel's own arm"),
         ("x=/nonexistent/prism/sched", "is not an executable file"),
         ("x=prism-no-such-scheduler", "is not on PATH"),
         ("x='unclosed", "no closing quotation"),
@@ -152,9 +152,9 @@ fn the_field_is_eevdf_against_the_schedulers_named_exactly_the_ones_only_names_o
     executable(&one);
     executable(&two);
     let (one, two) = (one.to_string_lossy().into_owned(), two.to_string_lossy().into_owned());
-    let eevdf = || FieldArm { name: "eevdf".into(), mode: None, argv: None };
-    let named = |path: &str, name: &str| FieldArm { name: name.into(), mode: None, argv: Some(vec![path.into()]) };
-    let armed = |path: &str, name: &str, mode: &str| FieldArm { name: name.into(), mode: Some(mode.into()), argv: Some(vec![path.into()]) };
+    let eevdf = || FieldArm { name: "eevdf".into(), mode: None, argv: None, cmd: None };
+    let named = |path: &str, name: &str| FieldArm { name: name.into(), mode: None, argv: Some(vec![path.into()]), cmd: None };
+    let armed = |path: &str, name: &str, mode: &str| FieldArm { name: name.into(), mode: Some(mode.into()), argv: Some(vec![path.into()]), cmd: None };
     let specs = |pairs: &[(&str, &str)]| -> Vec<String> { pairs.iter().map(|(m, p)| format!("{m}={p}")).collect() };
     let of = |only: Option<&str>, schedulers: Option<&str>, arms: &[String]| field(only, schedulers, arms, &home);
 
@@ -176,10 +176,30 @@ fn the_field_is_eevdf_against_the_schedulers_named_exactly_the_ones_only_names_o
         [eevdf(), named(&two, "scx_two"), armed(&one, "scx_one", "a")],
         "an arm beside --schedulers keeps EEVDF"
     );
+    // By its name alone EEVDF is an arm like any other, in its place among
+    // them and once.
+    let among = |specs: &[&str]| -> Vec<FieldArm> { of(None, None, &specs.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap().0 };
+    assert_eq!(among(&[&ab[0], "eevdf"]), [armed(&one, "scx_one", "a"), eevdf()]);
+    assert_eq!(among(&["EEVDF", &ab[0], "eevdf"]), [eevdf(), armed(&one, "scx_one", "a")]);
+    assert_eq!(of(None, Some(&two), &["eevdf".to_string()]).unwrap().0, [eevdf(), named(&two, "scx_two")]);
 
     let refused = |only: Option<&str>, schedulers: Option<&str>, arms: &[String]| of(only, schedulers, arms).unwrap_err();
     assert_eq!(refused(Some("eevdf"), Some(&one), &[]), "--only and --schedulers each name the field; give one");
     assert_eq!(refused(None, None, &specs(&[("a", &one), ("a", &two)])), "--arm a: the mode is given twice");
     assert_eq!(refused(Some("nonesuch_sched_q"), None, &[]), "the field holds no arm: none of nonesuch_sched_q is on PATH");
     assert!(refused(None, None, &specs(&[("a", "/nonexistent/prism/sched")])).contains("is not an executable file"));
+}
+
+/// A command the cells run is the shell's to read, so it is kept as written:
+/// An assignment, a path not there yet and a quote of its own among its
+/// words.
+#[test]
+fn builds_of_the_cells_program_are_arms_under_what_the_box_runs() {
+    let build = |mode: &str, cmd: &str| FieldArm { name: "own".into(), mode: Some(mode.into()), argv: None, cmd: Some(cmd.into()) };
+    let specs = ["old= A=1 /tmp/x-old/build/x --n 2".to_string(), "new=cd sub && ./x 'two words'".to_string()];
+    assert_eq!(field_of_builds(&specs, "own").unwrap(), [build("old", "A=1 /tmp/x-old/build/x --n 2"), build("new", "cd sub && ./x 'two words'")]);
+    let refused = |specs: &[&str]| field_of_builds(&specs.iter().map(|s| s.to_string()).collect::<Vec<_>>(), "own").unwrap_err();
+    assert_eq!(refused(&["a=x", "a=y"]), "--arm a: the mode is given twice");
+    assert_eq!(refused(&["make"]), "--arm 'make': write NAME=COMMAND, with its flags if any");
+    assert!(refused(&["a b=x"]).contains("a label is letters, digits"));
 }

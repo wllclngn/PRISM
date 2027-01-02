@@ -247,17 +247,18 @@ fn a_run_reads_the_counters_the_stream_gates_only_while_it_plays() {
 }
 
 #[test]
-fn a_run_s_widths_ascend_once_each_within_the_box_its_own_count_always_among_them() {
+fn a_run_s_widths_ascend_once_each_within_the_box_and_a_line_s_own_are_the_ones_it_names() {
     let of = |widths: &str| parse(&one_cell(widths, PHASE)).expect("the bench");
     let sweep = [2, 4, 8, 12];
     let swept = of("");
     assert_eq!(swept.widths(None, 12, &sweep), sweep, "no --cores, the bench's own: The box's sweep");
-    assert_eq!(swept.widths(Some(&[8, 4, 4]), 12, &sweep), [4, 8, 12], "--cores ascending and once, the box's count beside them");
-    assert_eq!(swept.widths(Some(&[1, 2, 64]), 12, &sweep), [2, 12], "a width the box cannot be is left out, and so is one CPU");
-    assert_eq!(swept.widths(Some(&[]), 12, &sweep), [12]);
+    assert_eq!(swept.widths(Some(&[8, 4, 4]), 12, &sweep), [4, 8], "--cores ascending and once, and no width beside them");
+    assert_eq!(swept.widths(Some(&[12, 3]), 12, &sweep), [3, 12], "the box's own where it is named");
+    assert_eq!(swept.widths(Some(&[1, 2, 64]), 12, &sweep), [2], "a width the box cannot be is left out, and so is one CPU");
+    assert!(swept.widths(Some(&[64]), 12, &sweep).is_empty());
     let listed = of("widths = [16, 4, 2]");
     assert_eq!(listed.widths(None, 12, &sweep), [2, 4], "a bench's own list within the box");
-    assert_eq!(listed.widths(Some(&[8]), 12, &sweep), [8, 12], "--cores in its place");
+    assert_eq!(listed.widths(Some(&[8]), 12, &sweep), [8], "--cores in its place");
     let boxed = of("widths = \"max\"");
     assert!(boxed.at_max() && !swept.at_max() && !listed.at_max());
     assert_eq!(boxed.widths(None, 12, &sweep), [12]);
@@ -639,6 +640,9 @@ fn a_bad_bench_is_refused_with_what_is_wrong() {
         ),
         (one_cell("", &format!("background = [{{ run = [\"true\"], output = true }}]\n{PHASE}")), "takes no series, summary, span, status, output"),
         (one_cell("", &format!("background = [{{ run = [\"true\"], status = \"st\" }}]\n{PHASE}")), "takes no series, summary, span, status, output"),
+        (one_cell("", &format!("background = [{{ run = [\"true\"], span = \"st\", cpu_time = \"cpu\" }}]\n{PHASE}")), "takes no series, summary, span, status, output"),
+        (one_cell("", "background = [{ run = [\"true\"], cpu_time = \"cpu\" }]\n[[cell.phase]]\nname = \"p\"\nseconds = 1\n"), "background 1: cpu_time counts over the phases that give a series, and none does"),
+        (proc("span = \"cpu\", cpu_time = \"cpu\""), "series 'cpu' is given twice by the one process"),
         (proc("timeout = \"{cmd}\""), "timeout '{cmd}': a number, or {duration}, the seconds --duration gives"),
         (proc("timeout = \"ten\""), "timeout 'ten': a number, or {duration}"),
         (proc("timeout = -1"), "timeout: above 0"),
@@ -656,6 +660,7 @@ fn a_bad_bench_is_refused_with_what_is_wrong() {
         (named("held", "count"), "a metric of PRISM's own takes the name"),
         (named("other_work_pct", "count"), "a metric of PRISM's own takes the name"),
         (named("counted", "count"), "a metric of PRISM's own takes the name"),
+        (named("took_s", "count"), "a metric of PRISM's own takes the name"),
         (named("served", "count"), "a metric of PRISM's own takes the name"),
         (named("recorded_n", "count"), "the recorded draws' metrics take recorded_*"),
         (named("cpu", "hist"), "PRISM's own cpu_max_c"),

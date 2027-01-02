@@ -11,6 +11,7 @@ pub mod ci;
 pub mod cpio;
 pub mod guest;
 pub mod image;
+mod kept;
 pub mod kernel;
 pub mod kernels;
 pub mod matrix;
@@ -85,8 +86,10 @@ const SCHEDULER_KEYS: [&str; 18] = [
     "inputs", "note",
 ];
 const EXPECT_KEYS: [&str; 9] = ["kernels", "schedulers", "veristat", "fail_progs", "error", "attach", "phases", "detach", "exit"];
-const RUN_KEYS: [&str; 14] =
-    ["smp", "threads", "sockets", "numa", "mem", "duration", "reps", "phases", "attach_hold_s", "timeout", "stall_s", "pin_vcpus", "append", "scratch"];
+const RUN_KEYS: [&str; 15] = [
+    "smp", "threads", "sockets", "numa", "mem", "duration", "reps", "phases", "attach_hold_s", "sysrq_after_ms", "timeout", "stall_s", "pin_vcpus",
+    "append", "scratch",
+];
 const BENCH_KEYS: [&str; 6] = ["name", "cells", "iterations", "probes", "maps", "trace"];
 const SCRATCH_KEYS: [&str; 2] = ["fs", "iops"];
 const CI_KEYS: [&str; 2] = ["workflow", "jobs"];
@@ -282,6 +285,10 @@ pub struct TicketRun {
     /// Seconds the thread that loads a scheduler is held still in its load,
     /// every other thread of the program running on: 0 for not at all.
     pub attach_hold_s: i64,
+    /// Milliseconds from a scheduler's attach to the SysRq-S the phase sysrq
+    /// sends, which goes at once where the phases between took longer: 0 for
+    /// at once.
+    pub sysrq_after_ms: i64,
     /// Wall seconds for one cell, its boot included.
     pub timeout: i64,
     /// Seconds with no output on any port that reap the guest: 0 never.
@@ -309,6 +316,7 @@ impl Default for TicketRun {
             reps: 1,
             phases: PHASES.iter().map(|p| p.to_string()).collect(),
             attach_hold_s: 0,
+            sysrq_after_ms: 0,
             timeout: 1800,
             stall_s: 180,
             pin_vcpus: false,
@@ -674,6 +682,7 @@ fn run_of(raw: &Table) -> Result<TicketRun, String> {
     set(&mut r.reps, f.int("reps"))?;
     set(&mut r.phases, f.texts("phases"))?;
     set(&mut r.attach_hold_s, f.int("attach_hold_s"))?;
+    set(&mut r.sysrq_after_ms, f.int("sysrq_after_ms"))?;
     set(&mut r.timeout, f.int("timeout"))?;
     set(&mut r.stall_s, f.int("stall_s"))?;
     set(&mut r.pin_vcpus, f.flag("pin_vcpus"))?;
@@ -1047,6 +1056,12 @@ fn validate_run(t: &Ticket) -> Result<(), String> {
     }
     if r.attach_hold_s > 0 && !names("attach") {
         return Err("run.attach_hold_s holds a scheduler's load still in its attach: Add attach".into());
+    }
+    if r.sysrq_after_ms < 0 || r.sysrq_after_ms / 1000 >= r.timeout {
+        return Err(format!("run.sysrq_after_ms {} is the ms from a scheduler's attach to its SysRq-S, 0 for at once and under run.timeout {} s", r.sysrq_after_ms, r.timeout));
+    }
+    if r.sysrq_after_ms > 0 && !names("sysrq") {
+        return Err("run.sysrq_after_ms is when the phase sysrq sends SysRq-S: Add sysrq".into());
     }
     if r.sockets < 0 {
         return Err(format!("run.sockets {} is the guest's sockets, or 0 for one a NUMA node", r.sockets));
@@ -1437,6 +1452,7 @@ pub fn to_toml(t: &Ticket) -> String {
         format!("phases = {}", toml_list(&r.phases)),
     ]);
     out.extend((r.attach_hold_s > 0).then(|| format!("attach_hold_s = {}", r.attach_hold_s)));
+    out.extend((r.sysrq_after_ms > 0).then(|| format!("sysrq_after_ms = {}", r.sysrq_after_ms)));
     out.extend([
         format!("timeout = {}", r.timeout),
         format!("stall_s = {}", r.stall_s),

@@ -19,7 +19,7 @@ use common::booted::{IMAGE, staged};
 use common::{as_helper, git, gone, kept, places, printed, qemu_pid, role, runs, said, signal, stand_in};
 use prism_core::user::User;
 use prism_core::{SIGKILL, SIGTERM, guard, journal};
-use prism_vm::boot::{self, Ask, Fault};
+use prism_vm::boot::{self, Ask, Fault, Sent};
 use prism_vm::{guest, recording};
 
 /// A guest with a step for each boot, a further disk and a closed network.
@@ -63,8 +63,13 @@ fn helper() {
             let push: Vec<PathBuf> = listed("PRISM_TEST_PUSH").into_iter().map(PathBuf::from).collect();
             let montauk = listed("PRISM_TEST_MONTAUK");
             let out = dir.join("out");
+            let reach = std::env::var("PRISM_TEST_REACH").ok().and_then(|port| port.parse().ok());
             let armed: Vec<(String, String)> = listed("PRISM_TEST_ARMED").iter().filter_map(|pair| pair.split_once('=')).map(|(name, value)| (name.into(), value.into())).collect();
-            let ask = Ask { command: &command, beside: role == "drive", push: &push, out: Some(&out), montauk: (!montauk.is_empty()).then_some(&montauk), armed: &armed };
+            let sent = match Sent::take(&g, &me, &push, &dir.join("sent")) {
+                Ok(sent) => sent,
+                Err(e) => return fault(e),
+            };
+            let ask = Ask { command: &command, beside: role == "drive", push: &sent, reach, out: Some(&out), montauk: (!montauk.is_empty()).then_some(&montauk), armed: &armed };
             match boot::run(&g, &places, &me, &ask) {
                 Ok(ran) => {
                     let pulled: Vec<String> = ran.pulled.iter().map(|path| path.display().to_string()).collect();
@@ -332,7 +337,6 @@ fn a_run_boots_a_fresh_overlay_pushes_what_git_sees_runs_the_command_and_brings_
     assert_eq!(archived(&dir, 0), [".gitignore", "a.txt", "new.txt", "sub/b.txt"]);
     assert_eq!(archived(&dir, 1), ["./", "./x.txt"]);
     assert_eq!(archived(&dir, 2), ["lone.conf"]);
-    assert!(!folder.join("push.list").exists());
 
     // One boot, of an overlay of the provision that is gone again, the
     // console and the file's serial port in the run's folder.
@@ -471,6 +475,32 @@ fn a_provision_with_no_list_beside_it_is_listed_at_its_next_run_ahead_of_all_els
     assert!(said(&out, "RAN ").starts_with("code=Some(0) ") && !p.packages(&g).exists(), "{out}");
 }
 
+/// A port of the box's is the command's own to reach: No other session with
+/// the guest has it. Where the guest holds a port of that number, the run
+/// ends with ssh's word and no command started.
+#[test]
+fn a_command_that_reaches_a_port_of_the_boxs_does_not_start_where_the_guests_own_is_taken() {
+    let dir = staged("reach", RUN);
+    built_with_a_tree(&dir);
+    let run = || {
+        let mut helper = as_helper("run", &dir);
+        helper.env("PRISM_TEST_CMD", "make").env("PRISM_TEST_REACH", "8080");
+        printed(helper)
+    };
+    let out = run();
+    assert!(said(&out, "RAN ").starts_with("code=Some(0) "), "{out}");
+    assert!(out.contains("[INFO]   REACHES: port 8080 of this box, at the guest's own 127.0.0.1:8080"), "{out}");
+    assert_eq!(kept(&dir, "reach.log"), ["127.0.0.1:8080:127.0.0.1:8080 true", "127.0.0.1:8080:127.0.0.1:8080 cd"]);
+
+    for log in ["reach.log", "ssh.log"] {
+        fs::remove_file(dir.join("state").join(log)).unwrap();
+    }
+    fs::write(dir.join("state/fail-step"), "true").unwrap();
+    assert_eq!(said(&run(), "FAILED "), "port 8080 of this box cannot be had in the guest: ssh exited 7: the step's own complaint");
+    assert_eq!(kept(&dir, "reach.log").len(), 1);
+    assert_eq!(kept(&dir, "ssh.log").last().map(String::as_str), Some("sudo systemctl poweroff"));
+}
+
 #[test]
 fn a_journal_cut_short_is_kept_for_what_came_and_one_that_did_not_come_fails_no_run() {
     let dir = staged("journal", RUN);
@@ -583,8 +613,8 @@ fn a_command_is_recorded_in_its_guest_by_the_boxs_own_montauk() {
     let own = "echo $$ >/var/tmp/prism-montauk/pid; exec /var/tmp/prism-montauk/montauk --trace '\\''make,the shell'\\'' --trace-syscall-set --trace-out /var/tmp/prism-montauk/events.bin";
     let order = [
         at("sudo mkdir -p /opt/tree "),
-        at("sudo mkdir -p /var/tmp/prism-montauk/run/montauk/providers && sudo tar --no-same-owner -xf - -C /var/tmp/prism-montauk"),
-        at(&format!("sudo env XDG_RUNTIME_DIR=/var/tmp/prism-montauk/run sh -c '{own}'")),
+        at("sudo mkdir -p /var/tmp/prism-montauk && sudo tar --no-same-owner -xf - -C /var/tmp/prism-montauk"),
+        at(&format!("sudo env sh -c '{own}'")),
         at("cd /opt/tree && sudo env "),
         at("sudo kill -INT $(cat /var/tmp/prism-montauk/pid)"),
         at("sudo tar -C /var/tmp/prism-montauk -cf - events.bin"),
@@ -612,9 +642,8 @@ fn a_recording_takes_what_the_run_arms_in_its_environment() {
     let out = printed(helper);
     assert!(said(&out, "RAN ").starts_with("code=Some(0) "), "{out}");
     let steps = kept(&dir, "ssh.log");
-    let started: Vec<&String> = steps.iter().filter(|step| step.starts_with("sudo env XDG_RUNTIME_DIR=")).collect();
+    let started: Vec<&String> = steps.iter().filter(|step| step.starts_with("sudo env MONTAUK_SCX_DSQ=1 A_WORD='two words' sh -c '")).collect();
     assert_eq!(started.len(), 1, "{steps:#?}");
-    assert!(started[0].starts_with("sudo env XDG_RUNTIME_DIR=/var/tmp/prism-montauk/run MONTAUK_SCX_DSQ=1 A_WORD='two words' sh -c '"), "{}", started[0]);
 }
 
 /// A montauk that does not attach is no recording, and the command does not
@@ -755,7 +784,7 @@ fn a_prism_killed_mid_boot_is_cleaned_up_after_by_its_watcher() {
 
 #[test]
 fn a_box_without_the_tools_names_each_with_its_package() {
-    let dir = staged("lacks", RUN);
+    let dir = staged("lacks", &format!("{RUN}keep = [\"/var/tmp/build\"]\n"));
     let mut helper = as_helper("lacks", &dir);
     helper.env("PATH", dir.join("nowhere"));
     let out = printed(helper);
@@ -768,6 +797,7 @@ fn a_box_without_the_tools_names_each_with_its_package() {
         ("curl", "curl"),
         ("git", "git"),
         ("tar", "tar"),
+        ("mkfs.ext4", "e2fsprogs"),
     ] {
         let line = format!("{tool} is not on PATH: Install it, Arch's package being {package}");
         assert!(lacks.contains(&line.as_str()), "{line:?} is not among {lacks:#?}");

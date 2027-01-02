@@ -464,6 +464,10 @@ impl Cgroup {
         File::open(&self.dir)
     }
 
+    /// The CPU time of everything that ever ran in it.
+    pub(crate) fn cpu(&self) -> Option<Duration> {
+        cpu_of(&self.dir)
+    }
 
     /// The processes inside, at any depth.
     pub(crate) fn members(&self) -> Vec<u32> {

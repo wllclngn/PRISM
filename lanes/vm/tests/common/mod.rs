@@ -18,7 +18,7 @@ use std::time::Duration;
 use prism_vm::boot::Places;
 use prism_vm::rig::Rig;
 use prism_vm::{Ticket, read_ticket, ticket_of};
-pub use shared::{as_a_user, fixture, git, git_in, gone, on_its_own, program, role, runs, signal, wait_for};
+pub use shared::{as_a_user, fixture, git, git_in, gone, on_its_own, program, role, runs, signal, sweep, wait_for};
 
 /// This test binary run again as the process that boots: The stand-ins
 /// ahead of the box's own tools, its journal in the case's directory.
@@ -302,11 +302,13 @@ if argv[0] == "create":
         f.write("a stand-in's disk\n")
 "#;
 
+/// mkfs: It keeps its words, and what a rooted guest's disk held is gone.
 pub const MKFS: &str = r#"#!/usr/bin/python3 -I
-import os, sys
+import os, shutil, sys
 state = "@STATE@"
 with open(os.path.join(state, "mkfs.log"), "a") as f:
     f.write(" ".join([os.path.basename(sys.argv[0])] + sys.argv[1:]) + "\n")
+shutil.rmtree(os.path.join(state, "disks", str(os.stat(sys.argv[-1]).st_ino)), ignore_errors=True)
 sys.exit(1 if os.path.exists(os.path.join(state, "mkfs-fails")) else 0)
 "#;
 

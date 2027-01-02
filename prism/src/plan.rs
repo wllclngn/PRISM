@@ -3,18 +3,20 @@
 //! set out here beside each cell's loads, probes and readings, as text or as
 //! one JSON document.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use prism_arms::FieldArm;
-use prism_bench::plan::{Ask, At, Plan, Span};
+use prism_bench::plan::{Ask, At, Plan, Span, Took};
 use prism_bench::report::head;
 use prism_bench::spec::{NARROW, gives};
 use prism_bench::{self as pb, Bench, Cell, Order, Phase, Proc, Trace};
 use prism_capture as pc;
 use prism_core::table::{self, left, right};
-use prism_core::tools;
+use prism_core::{log, tools};
 use prism_host::Cpus;
+use prism_records::Layout;
 
 use crate::json::Json;
 use crate::{Opts, print_json, print_out, setup_error};
@@ -40,9 +42,14 @@ pub struct Asked<'a> {
     pub cells: &'a [&'a Cell],
     pub field: &'a [FieldArm],
     pub cores: Option<&'a [usize]>,
+    /// Each arm is the box as it stands, at its one width.
+    pub standing: bool,
     /// The widths --cores lays across sockets, each count with how many.
     pub across: &'a [crate::bench::Across],
+    /// The command line's variables.
     pub vars: &'a [(String, String)],
+    /// What the bench's words are given: The line's, and an arm's own.
+    pub words: &'a [(String, String)],
     pub iterations: usize,
     pub order: Order,
     pub settle: f64,
@@ -65,19 +72,57 @@ pub(crate) struct Shown<'a> {
 
 impl Asked<'_> {
     fn shown(&self) -> Shown<'_> {
-        Shown { draws: self.draws, probes: &self.o.probes, maps: &self.o.maps, vars: self.vars }
+        Shown { draws: self.draws, probes: &self.o.probes, maps: &self.o.maps, vars: self.words }
     }
+}
+
+/// What each cell of `bench` took as it last ran at each width on this box,
+/// by montauk's rows of the .prom files at `cache`, a guest's left out: The
+/// median over that run's arms and iterations.
+fn last_took(bench: &Bench, cache: &Path) -> Result<BTreeMap<(String, usize), Took>, String> {
+    let lead = format!("prism-{}-", bench.name);
+    let of_bench = |path: &PathBuf| path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(&lead)) && path.extension().is_some_and(|end| end == "prom");
+    let proms: Vec<PathBuf> = std::fs::read_dir(cache).into_iter().flatten().flatten().map(|entry| entry.path()).filter(of_bench).collect();
+    if proms.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let [timed, drawn] = pb::took_families(bench);
+    let montauk = tools::montauk("It reads how long the last runs took")?;
+    // Each cell's last run at each width, by the stamp in its files' names.
+    let mut last: BTreeMap<(String, usize, bool), (String, Vec<f64>)> = BTreeMap::new();
+    let rows = crate::compare::readings(montauk.as_os_str(), &proms, Some("took_s"))?;
+    for row in rows.iter().filter(|row| (row.metric == timed || row.metric == drawn) && !row.labels.contains_key(crate::guests::TOPOLOGY)) {
+        let (Some(cell), Some(cores), Some(took)) = (row.labels.get("cell"), row.labels.get("cores").and_then(|n| n.parse().ok()), row.value) else { continue };
+        let (run, values) = last.entry((cell.clone(), cores, row.metric == drawn)).or_default();
+        if row.capture > *run {
+            (*run, *values) = (row.capture.clone(), Vec::new());
+        }
+        if row.capture == *run {
+            values.push(took);
+        }
+    }
+    let values: Vec<Vec<f64>> = last.values().map(|(_, values)| values.clone()).collect();
+    let mut took: BTreeMap<(String, usize), Took> = BTreeMap::new();
+    for ((cell, cores, drawn), median) in last.into_keys().zip(pb::stats::medians(&values)?) {
+        let cell = took.entry((cell, cores)).or_default();
+        *if drawn { &mut cell.draw } else { &mut cell.timed } = Some(median);
+    }
+    Ok(took)
 }
 
 pub fn show(a: &Asked) -> crate::Ends {
     let max = crate::bench::present(&Cpus::system()).map_err(setup_error)?.len();
-    let widths = crate::bench::widths_on(a.bench, a.cores, max).map_err(setup_error)?;
+    let widths = crate::bench::widths_on(a.bench, a.cores, a.standing, max).map_err(setup_error)?;
     let across = crate::bench::across_of(a.bench, &widths, a.across);
     let arms: Vec<(String, bool)> = a.field.iter().map(|arm| (pb::label(&arm.name, arm.mode.as_deref()), arm.argv.is_some())).collect();
+    let took = last_took(a.bench, &Layout::for_user(&crate::invoking()?).cache).unwrap_or_else(|why| {
+        log::warn(format!("the plan says no ABOUT: {why}"));
+        BTreeMap::new()
+    });
     let plan = pb::plan(&Ask {
         bench: a.bench,
         cells: a.cells,
-        vars: a.vars,
+        vars: a.words,
         arms: &arms,
         widths: &widths,
         iterations: a.iterations,
@@ -85,6 +130,7 @@ pub fn show(a: &Asked) -> crate::Ends {
         settle: a.settle,
         draws: a.draws,
         quiet: pc::QUIET.as_secs_f64(),
+        took: &took,
     });
     match a.o.json {
         true => print_json(doc(a, &arms, (&widths, &across), &plan)),
@@ -121,6 +167,11 @@ fn lasts(span: Span) -> String {
         (true, None) => format!("{} at least, then as long as its work takes", length(span.least)),
         (false, None) => "as long as its work takes".into(),
     }
+}
+
+/// One run of a cell: Its bounds, and what it took as it last ran.
+fn one_run(span: Span, took: Option<f64>) -> String {
+    took.map_or_else(|| lasts(span), |took| format!("{}, about {} as it last ran", lasts(span), length(took)))
 }
 
 /// How many copies of a process run, where it is not one at every width.
@@ -266,10 +317,10 @@ pub(crate) fn cell_text(out: &mut String, a: &Shown, cell: &Cell, widths: &[usiz
     }
     let Some((_, at)) = at_widths(plan, cell).last() else { return };
     if let Some(timed) = at.timed {
-        let _ = writeln!(out, "{}", head("ONE RUN", &lasts(timed)));
+        let _ = writeln!(out, "{}", head("ONE RUN", &one_run(timed, at.took.timed)));
     }
     if let Some(draw) = at.draw {
-        let _ = writeln!(out, "{}", head("ONE DRAW", &lasts(draw)));
+        let _ = writeln!(out, "{}", head("ONE DRAW", &one_run(draw, at.took.draw)));
     }
 }
 
@@ -284,17 +335,30 @@ fn draws_said(a: &Asked) -> String {
     }
 }
 
+/// Whether the plan says ABOUT of any of its rows.
+fn timed(plan: &Plan) -> bool {
+    plan.rows.iter().any(|row| row.about.is_some())
+}
+
+/// The run's rows, each arm's at each width and the whole run's.
 fn runs_text(out: &mut String, plan: &Plan) {
     let most = |span: Span| span.most.map_or_else(|| "no bound".to_string(), length);
-    let row = |cores: String, arm: &str, counts: [usize; 4], span: Span| {
+    let about = |about: Option<f64>| about.map_or_else(|| "not known".to_string(), length);
+    let row = |cores: String, arm: &str, counts: [usize; 4], known: Option<f64>, span: Span| {
         let [loads, primed, draws, timed] = counts.map(|n| n.to_string());
-        [cores, arm.to_string(), loads, primed, draws, timed, length(span.least), most(span)]
+        vec![cores, arm.to_string(), loads, primed, draws, timed, about(known), length(span.least), most(span)]
     };
     let sum = |of: fn(&pb::plan::Row) -> usize| plan.rows.iter().map(of).sum::<usize>();
-    let mut rows: Vec<[String; 8]> = plan.rows.iter().map(|r| row(r.cores.to_string(), &r.arm, [r.loads, r.primed, r.draws, r.timed], r.span)).collect();
-    rows.push(row("ALL".into(), "", [sum(|r| r.loads), sum(|r| r.primed), sum(|r| r.draws), sum(|r| r.timed)], plan.span()));
-    let columns = [right(0, 0), left(2, 0), right(2, 0), right(2, 0), right(2, 0), right(2, 0), right(2, 12), right(2, 12)];
-    for line in table::laid(&columns, &["CORES", "ARM", "LOADS", "PRIMED", "DRAWS", "TIMED", "AT LEAST", "AT MOST"], &rows) {
+    let mut rows: Vec<Vec<String>> = plan.rows.iter().map(|r| row(r.cores.to_string(), &r.arm, [r.loads, r.primed, r.draws, r.timed], r.about, r.span)).collect();
+    rows.push(row("ALL".into(), "", [sum(|r| r.loads), sum(|r| r.primed), sum(|r| r.draws), sum(|r| r.timed)], plan.about(), plan.span()));
+    let mut columns = vec![right(0, 0), left(2, 0), right(2, 0), right(2, 0), right(2, 0), right(2, 0), right(2, 12), right(2, 12), right(2, 12)];
+    let mut header = vec!["CORES", "ARM", "LOADS", "PRIMED", "DRAWS", "TIMED", "ABOUT", "AT LEAST", "AT MOST"];
+    if !timed(plan) {
+        columns.remove(6);
+        header.remove(6);
+        rows.iter_mut().for_each(|row| drop(row.remove(6)));
+    }
+    for line in table::laid(&columns, &header, &rows) {
         let _ = writeln!(out, "{line}");
     }
 }
@@ -333,6 +397,9 @@ fn text(a: &Asked, arms: &[(String, bool)], (widths, across): (&[usize], &[crate
     for (name, value) in a.vars {
         line(&name.to_uppercase(), value);
     }
+    for cmd in crate::bench::run_by(a.field) {
+        line("CMD", &cmd);
+    }
     for cell in a.cells {
         out.push('\n');
         cell_text(&mut out, &a.shown(), cell, widths, plan);
@@ -340,12 +407,23 @@ fn text(a: &Asked, arms: &[(String, bool)], (widths, across): (&[usize], &[crate
     out.push_str("\nRUNS\n");
     runs_text(&mut out, plan);
     out.push('\n');
+    if timed(plan) {
+        let _ = writeln!(out, "{}", head("ABOUT", "each run as long as its cell last took at the width, montauk's start and reports in it"));
+    }
     listed(&mut out, "NOT COUNTED", &NOT_COUNTED);
     out
 }
 
 fn span_json(span: Span) -> Json {
-    Json::obj([("least_s", Json::Num(span.least)), ("most_s", span.most.map_or(Json::Null, Json::Num))])
+    Json::obj(lengths(span))
+}
+
+fn lengths(span: Span) -> [(&'static str, Json); 2] {
+    [("least_s", Json::Num(span.least)), ("most_s", span.most.map_or(Json::Null, Json::Num))]
+}
+
+fn about_s(about: Option<f64>) -> (&'static str, Json) {
+    ("about_s", about.map_or(Json::Null, Json::Num))
 }
 
 pub(crate) fn strs<S: AsRef<str>>(words: impl IntoIterator<Item = S>) -> Json {
@@ -386,13 +464,14 @@ pub(crate) fn cell_json(a: &Shown, cell: &Cell, widths: &[usize], plan: &Plan) -
             ("procs", Json::Arr(phase.procs.iter().map(|p| proc_json(p, widths, a.vars)).collect())),
         ])
     });
+    let one = |span: Option<Span>, took: Option<f64>| span.map_or(Json::Null, |span| Json::obj(lengths(span).into_iter().chain([about_s(took)])));
     let at = at_widths(plan, cell).map(|(cores, at)| {
         Json::obj([
             ("cores", Json::Int(cores as i64)),
             ("not_run", Json::opt_str(at.sits_out.clone())),
             ("no_draw", Json::opt_str(at.narrow.then_some(NARROW))),
-            ("run", at.timed.map_or(Json::Null, span_json)),
-            ("draw", at.draw.map_or(Json::Null, span_json)),
+            ("run", one(at.timed, at.took.timed)),
+            ("draw", one(at.draw, at.took.draw)),
         ])
     });
     Json::obj([
@@ -424,12 +503,13 @@ fn doc(a: &Asked, arms: &[(String, bool)], (widths, across): (&[usize], &[crate:
             ("timed", Json::Int(row.timed as i64)),
             ("least_s", Json::Num(row.span.least)),
             ("most_s", row.span.most.map_or(Json::Null, Json::Num)),
+            about_s(row.about),
         ])
     });
     Json::obj([
         ("bench", Json::str(&a.bench.name)),
         ("command", Json::str(command())),
-        ("arms", Json::Arr(arms.iter().map(|(label, loads)| Json::obj([("arm", Json::str(label)), ("loads", Json::Bool(*loads))])).collect())),
+        ("arms", Json::Arr(arms.iter().zip(a.field).map(|((label, loads), arm)| Json::obj([("arm", Json::str(label)), ("loads", Json::Bool(*loads)), ("cmd", Json::opt_str(arm.cmd.as_deref()))])).collect())),
         ("widths", Json::Arr(widths.iter().map(|&cores| Json::Int(cores as i64)).collect())),
         ("across", crate::bench::across_json(across)),
         ("iterations", Json::Int(a.iterations as i64)),
@@ -445,6 +525,7 @@ fn doc(a: &Asked, arms: &[(String, bool)], (widths, across): (&[usize], &[crate:
         ("runs", Json::Arr(rows.collect())),
         ("least_s", Json::Num(whole.least)),
         ("most_s", whole.most.map_or(Json::Null, Json::Num)),
+        about_s(plan.about()),
         ("not_counted", strs(NOT_COUNTED)),
     ])
 }

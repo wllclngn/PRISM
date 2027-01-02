@@ -706,10 +706,10 @@ pub fn kernel_image(k: &kernels::Built, fs: &str, rig: &Rig, me: &User) -> Resul
     Ok(Some(built))
 }
 
-/// A cell's image: The parts `k`, `s` and a scratch disk of `fs` need end
-/// to end, and what it is made of.
-pub fn initramfs(k: &kernels::Built, s: &schedulers::Built, fs: &str, rig: &Rig, me: &User) -> Result<(PathBuf, Map<String, Value>), Fault> {
-    let mut parts = vec![("base", base_image(rig, me)?), ("sched", scheduler_image(s, rig, me)?)];
+/// A cell's image: `base` and the parts `k`, `s` and a scratch disk of `fs`
+/// need end to end, and what it is made of.
+pub fn initramfs(base: &Path, k: &kernels::Built, s: &schedulers::Built, fs: &str, rig: &Rig, me: &User) -> Result<(PathBuf, Map<String, Value>), Fault> {
+    let mut parts = vec![("base", base.to_path_buf()), ("sched", scheduler_image(s, rig, me)?)];
     parts.extend(kernel_image(k, fs, rig, me)?.map(|kmod| ("kmod", kmod)));
     let mut of_parts = Map::new();
     of_parts.insert("kmod".to_string(), Value::Null);
@@ -723,15 +723,19 @@ pub fn initramfs(k: &kernels::Built, s: &schedulers::Built, fs: &str, rig: &Rig,
     let key = rig::digest(&digests.iter().map(|(name, digest)| (*name, digest.as_str())).collect::<Vec<_>>());
     let out = rig.images().join(format!("initrd-{key}.cpio"));
     let side = sidecar(&out);
-    if !(out.is_file() && digest_of(&rig::read_json(&side)) == key) {
+    let kept = out.is_file() && digest_of(&rig::read_json(&side)) == key;
+    if !kept {
         let tmp = out.with_file_name(format!(".{}.tmp", name_of(&out)));
         let joined = File::create(&tmp).and_then(|mut whole| parts.iter().try_for_each(|(_, path)| File::open(path).and_then(|mut part| io::copy(&mut part, &mut whole)).map(drop)));
         joined.and_then(|()| user::give(&tmp, Some(me))).and_then(|()| fs::rename(&tmp, &out)).map_err(|e| unkept(&out, e))?;
+    }
+    let sha256 = rig::hashed(&out)?;
+    if !kept {
         let names: Vec<String> = parts.iter().map(|(_, path)| name_of(path)).collect();
-        let record = json!({"digest": key, "parts": names, "sha256": rig::hashed(&out)?, "built": log::stamp_utc(SystemTime::now())});
+        let record = json!({"digest": key, "parts": names, "sha256": sha256, "built": log::stamp_utc(SystemTime::now())});
         rig::write_json(&side, &record, me).map_err(|e| unkept(&side, e))?;
     }
     let bytes = fs::metadata(&out).map_err(|e| unkept(&out, e))?.len();
-    let identity = rig::object(json!({"digest": key, "file": name_of(&out), "sha256": rig::hashed(&out)?, "bytes": bytes, "parts": of_parts}));
+    let identity = rig::object(json!({"digest": key, "file": name_of(&out), "sha256": sha256, "bytes": bytes, "parts": of_parts}));
     Ok((out, identity))
 }

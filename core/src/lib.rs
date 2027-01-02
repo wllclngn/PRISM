@@ -1,7 +1,7 @@
 //! PRISM's core: The child lifecycle and the cgroup each child runs in, the
 //! exit guard with its journal and watcher, the logger, the box lock and the
-//! line for it, the programs PRISM runs by name and the kernel's BPF
-//! objects as it tells of them.
+//! line for it, the programs PRISM runs by name, a project's folder as git
+//! sees it and the kernel's BPF objects as it tells of them.
 //! Every lane stands on these and on nothing else.
 
 pub mod affinity;
@@ -21,6 +21,7 @@ pub mod paths;
 pub mod sha256;
 pub mod table;
 pub mod tools;
+pub mod tree;
 pub mod user;
 
 mod cgroup;

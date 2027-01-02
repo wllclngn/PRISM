@@ -73,7 +73,7 @@ fn report(suite: &Suite, only: &[&str], outcomes: &[Outcome]) -> String {
 
 fn waited(suite: &Suite, only: &[&str], outcomes: &[Outcome], waited: Duration) -> String {
     let picked = suite.pick(&words(only), &[], &[]).unwrap();
-    run_text(&Run { version: "0.1.0", made: "2026-12-23 16:20:11", suite, picked: &picked, outcomes, took: Duration::from_millis(95_260), waited, beside: None, left: None })
+    run_text(&Run { version: "0.1.0", made: "2026-12-23 16:20:11", suite, picked: &picked, outcomes, took: Duration::from_millis(95_260), waited, facts: &[] })
 }
 
 #[test]
@@ -155,42 +155,25 @@ fn a_report_names_what_was_said_to_have_passed_under_what_ran_after_it() {
     let picked = s.pick(&words(&["gk", "cargo"]), &[], &words(&["image"])).unwrap();
     let outcomes = [out(&s, "demiurge:cargo", Verdict::Pass, "", Some(1.0)), out(&s, "demiurge:gk", Verdict::Skip, "sh is not on PATH", None)];
     let took = Duration::from_millis(1_000);
-    let said = run_text(&Run { version: "0.1.0", made: "2026-12-23 16:20:11", suite: &s, picked: &picked, outcomes: &outcomes, took, waited: Duration::ZERO, beside: None, left: None });
+    let said = run_text(&Run { version: "0.1.0", made: "2026-12-23 16:20:11", suite: &s, picked: &picked, outcomes: &outcomes, took, waited: Duration::ZERO, facts: &[] });
     assert!(said.ends_with("\n\nTAKEN AS IT STANDS\ndemiurge:cargo is after demiurge:image, said to have passed in a run before\n"), "{said}");
 }
 
-/// What else took the CPUs beside the steps stands in the report's head as
-/// the run says it, after how long the run took and waited, and a run that
-/// read none holds no line of it.
+/// What the run says of the box stands in the report's head, after how long
+/// the run took and waited, each under its name and in the order given, and a
+/// run that says nothing holds no line of it.
 #[test]
-fn a_report_holds_what_else_took_the_cpus_beside_its_steps() {
+fn a_report_holds_what_its_run_says_of_the_box() {
     let s = over();
     let picked = s.pick(&words(&["docs"]), &[], &[]).unwrap();
     let outcomes = [out(&s, "demiurge:docs", Verdict::Pass, "", Some(1.0))];
-    let report = |waited: u64, beside: Option<&str>| {
-        run_text(&Run { version: "0.1.0", made: "2026-12-23 16:20:11", suite: &s, picked: &picked, outcomes: &outcomes, took: Duration::from_secs(1), waited: Duration::from_secs(waited), beside, left: None })
+    let report = |waited: u64, facts: &[(&str, String)]| {
+        run_text(&Run { version: "0.1.0", made: "2026-12-23 16:20:11", suite: &s, picked: &picked, outcomes: &outcomes, took: Duration::from_secs(1), waited: Duration::from_secs(waited), facts })
     };
-    let said = report(0, Some("1012.4% of one CPU (sh 392%, chromium 12%)"));
-    assert!(said.contains("\nSECONDS:     1.0\nOTHER WORK:  1012.4% of one CPU (sh 392%, chromium 12%)\n\nSTEP "), "{said}");
-    let said = report(2, Some("0.4% of one CPU"));
-    assert!(said.contains("\nWAITED:      2.0 for the box\nOTHER WORK:  0.4% of one CPU\n\nSTEP "), "{said}");
-    assert!(!report(0, None).contains("OTHER WORK"), "{}", report(0, None));
-}
-
-/// What the steps left behind stands in the report's head as the run says
-/// it, after what else took the CPUs, and a run that read none holds no
-/// line of it.
-#[test]
-fn a_report_holds_what_its_steps_left_behind() {
-    let s = over();
-    let picked = s.pick(&words(&["docs"]), &[], &[]).unwrap();
-    let outcomes = [out(&s, "demiurge:docs", Verdict::Pass, "", Some(1.0))];
-    let report = |beside: Option<&str>, left: Option<&str>| {
-        run_text(&Run { version: "0.1.0", made: "2026-12-23 16:20:11", suite: &s, picked: &picked, outcomes: &outcomes, took: Duration::from_secs(1), waited: Duration::ZERO, beside, left })
-    };
-    let said = report(Some("0.4% of one CPU"), Some("none"));
-    assert!(said.contains("\nOTHER WORK:  0.4% of one CPU\nLEFT BEHIND: none\n\nSTEP "), "{said}");
-    let said = report(None, Some("spins (pid 4242), running under systemd for 12.5s"));
-    assert!(said.contains("\nSECONDS:     1.0\nLEFT BEHIND: spins (pid 4242), running under systemd for 12.5s\n\nSTEP "), "{said}");
-    assert!(!report(None, None).contains("LEFT BEHIND"), "{}", report(None, None));
+    let facts = [("OTHER WORK", "1012.4% of one CPU (sh 392%, chromium 12%)".to_string()), ("LEFT BEHIND", "none".into())];
+    let said = report(0, &facts);
+    assert!(said.contains("\nSECONDS:     1.0\nOTHER WORK:  1012.4% of one CPU (sh 392%, chromium 12%)\nLEFT BEHIND: none\n\nSTEP "), "{said}");
+    let said = report(2, &facts[1..]);
+    assert!(said.contains("\nWAITED:      2.0 for the box\nLEFT BEHIND: none\n\nSTEP "), "{said}");
+    assert!(report(0, &[]).contains("\nSECONDS:     1.0\n\nSTEP "), "{}", report(0, &[]));
 }

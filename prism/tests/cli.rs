@@ -98,7 +98,7 @@ fn a_usage_error_names_itself_and_exits_2() {
             &["arm", "--trace", "--scheduler", "scx_x", "true"],
             "--trace records under the scheduler the box runs now, and --scheduler loads one: prism bench workload --cmd records a command under each arm of a field",
         ),
-        (&["arm", "--attach", "x", "--duration", "5", "--scratch"], "--attach records its command as a bench records a draw, the box held, and takes no --no-lock or --scratch"),
+        (&["arm", "--attach", "x", "--duration", "5", "--scratch"], "--attach records its command as a bench records a draw, the box held, and takes no --no-lock, --scratch, --freeze or --builds"),
         (&["bench", "--trace", "scale"], "--trace goes with arm, not bench: A bench records its own draws"),
         (&["load", "--no-lock", "scx_x"], "--no-lock goes with arm, not load"),
         (&["state", "--scratch"], "--scratch goes with arm, not state"),
@@ -349,6 +349,14 @@ fn a_bench_that_cannot_run_says_why_before_it_asks_for_root() {
         (vec!["bench", "sys", "--duration", "0"], "--duration 0: seconds above 0 and at most 86400, as in 60".into()),
         (vec!["bench", "scale", "--cells", "compile"], "every cell of the run runs only with --cmd, and none is given".into()),
         (vec!["bench", "workload"], "every cell of the run runs only with --cmd, and none is given".into()),
+        (vec!["bench", "workload", "--only", "eevdf", "--arm", "a=/bin/true"], "every cell of the run runs only with --cmd, and none is given".into()),
+        (vec!["bench", "workload", "--arm", "a=nonesuch_cmd_q --flag"], "--arm a runs nonesuch_cmd_q, and ".into()),
+        (vec!["bench", "workload", "--arm", "a=A=1 B=2"], "--arm a names no program to run".into()),
+        (vec!["bench", "workload", "--arm", "a=true", "--arm", "a=true"], "--arm a: the mode is given twice".into()),
+        (
+            vec!["bench", "scale", "--cells", "compile", "--arm", "a=true", "--cores", "2"],
+            "--cores takes CPUs offline, and each --arm here is a build of the cells' program, run on the box as it stands".into(),
+        ),
         (vec!["bench", "workload", "--cmd", "nonesuch_cmd_q --flag"], "--cmd runs nonesuch_cmd_q, and ".into()),
         (vec!["bench", "workload", "--cmd", "CARGO_TARGET_DIR=/x /nonexistent/prog"], "--cmd runs /nonexistent/prog, and ".into()),
         (vec!["bench", "workload", "--cmd", "A=1 B=2"], "--cmd names no program to run".into()),
@@ -402,7 +410,7 @@ fn a_bench_that_cannot_run_says_why_before_it_asks_for_root() {
             "montauk is not on PATH: The recorded draws need it, so install it or run with --no-trace".into(),
         ),
         (vec!["bench", "fork_thread", "--no-trace"], "montauk is not on PATH: The cells' counters need it, so install it".into()),
-        (vec!["bench", "power"], "montauk is not on PATH: The cells' counters need it, so install it".into()),
+        (vec!["bench", "power", "--no-trace"], "montauk is not on PATH: The cells' counters need it, so install it".into()),
         (
             vec!["bench", "migration", "--cells", "nope"],
             "--cells: migration has no cell nope (price, room_16k_50us, room_256k_50us, room_4m_50us, room_16k_2ms, room_256k_2ms, room_4m_2ms, full_16k, full_256k, full_4m, turn)"
@@ -448,7 +456,7 @@ fn a_bench_that_cannot_run_says_why_before_it_asks_for_root() {
         (vec!["bench", "scale", "--cores", "0x4"], "--cores 0x4: comma-separated widths, each a count or SxN, N CPUs of each of S sockets".into()),
         (vec!["bench", "scale", "--cores", "4,2x2"], "--cores 4,2x2: 4 CPUs twice, laid two ways: A run holds one width of a count".into()),
         (vec!["bench", "scale", "--only", "a", "--schedulers", "b"], "--only and --schedulers each name the field".into()),
-        (vec!["bench", "scale", "--arm", "eevdf=/bin/true"], "--arm EEVDF: EEVDF is the kernel's own arm".into()),
+        (vec!["bench", "scale", "--arm", "eevdf=/bin/true"], "--arm eevdf=/bin/true: EEVDF is the kernel's own arm and takes no command: --arm eevdf alone names it".into()),
         (vec!["bench", "scale", "--arm", "x=/nonexistent/sched"], "--arm x: /nonexistent/sched is not an executable".into()),
         (vec!["bench", "scale", "--arm", "a=/bin/true", "--arm", "a=/bin/true"], "--arm a: the mode is given twice".into()),
         (vec!["bench", "scale", "--only", "nonesuch_sched_q"], "the field holds no arm: none of nonesuch_sched_q is on PATH".into()),
@@ -456,6 +464,9 @@ fn a_bench_that_cannot_run_says_why_before_it_asks_for_root() {
         (vec!["bench", "scale", "--info", "iteration=3"], "--info iteration: PRISM writes that label itself".into()),
         (vec!["bench", "scale", "--info", "kernel=7.3.11"], "--info kernel: PRISM writes that label itself".into()),
         (vec!["bench", "scale", "--info=version=1", "--info", "version=2"], "--info version: the label is given twice".into()),
+        (vec!["bench", "scale", "--arm", "a=/bin/true", "--info", "a:tree=x"], "--info a:tree: PRISM writes that label itself".into()),
+        (vec!["bench", "scale", "--arm", "a=/bin/true", "--info", "b:note=x"], "--info b:note: b is no arm of this run with a program of its own (a)".into()),
+        (vec!["bench", "scale", "--only", "eevdf", "--info", "eevdf:note=x"], "--info eevdf:note: eevdf is no arm of this run with a program of its own".into()),
         (
             vec!["bench", "scale", "--cells", "burst,latency"],
             "montauk is not on PATH: The recorded draws need it, so install it or run with --no-trace".into(),
@@ -530,9 +541,9 @@ fn a_plan_says_the_run_a_command_line_would_make_and_runs_none_of_it() {
     assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
     assert_eq!(doc.lines().count(), 1, "{doc}");
     assert!(doc.starts_with("{\"bench\":\"t\",\"command\":\"prism bench "), "{doc}");
-    let rows = "\"runs\":[{\"cores\":2,\"arm\":\"eevdf\",\"loads\":0,\"primed\":0,\"draws\":1,\"timed\":3,\"least_s\":47,\"most_s\":127},\
-                {\"cores\":2,\"arm\":\"true (a)\",\"loads\":1,\"primed\":0,\"draws\":1,\"timed\":3,\"least_s\":52,\"most_s\":132}],\
-                \"least_s\":99,\"most_s\":259,";
+    let rows = "\"runs\":[{\"cores\":2,\"arm\":\"eevdf\",\"loads\":0,\"primed\":0,\"draws\":1,\"timed\":3,\"least_s\":47,\"most_s\":127,\"about_s\":null},\
+                {\"cores\":2,\"arm\":\"true (a)\",\"loads\":1,\"primed\":0,\"draws\":1,\"timed\":3,\"least_s\":52,\"most_s\":132,\"about_s\":null}],\
+                \"least_s\":99,\"most_s\":259,\"about_s\":null,";
     assert!(doc.contains(rows), "{doc}");
     assert!(doc.contains("\"probes\":[\"dsq\",\"storm\"]"), "{doc}");
     assert!(doc.contains("\"name\":\"work\",\"not_run\":null,\"lasts\":{\"least_s\":0,\"most_s\":20}"), "{doc}");
@@ -549,6 +560,13 @@ fn a_plan_says_the_run_a_command_line_would_make_and_runs_none_of_it() {
     assert!(read.contains("READINGS:    worst\nMAPS:        knobs.slice_ns, ring\nONE RUN:     11s at least, 31s at most\n"), "{read}");
     let out = prism_on(&path, &[&asked[..], &["--json"]].concat());
     assert!(text(&out.stdout).contains("\"counters\":[],\"maps\":[\"knobs.slice_ns\",\"ring\"],"), "{}", text(&out.stdout));
+    // A pass in rounds turns the kernel's own among its arms, where its line
+    // names it.
+    let out = prism_on(&path, &["bench", &bench, "--rounds", "2", "--arm", "a=/bin/true", "--arm", "eevdf", "--no-trace", "--plan"]);
+    let said = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{said}{}", text(&out.stderr));
+    assert!(said.contains("\nARMS:        true (a), eevdf\n"), "{said}");
+    assert!(said.contains("\x20   2  true (a)      2       0      0      2           32s        1m 12s\n\x20   2  eevdf         0       0      0      2           22s        1m 02s\n"), "{said}");
     // With no draws the run is its timed runs alone, and work no timeout
     // bounds leaves the whole run no most.
     let unbounded = dir.join("unbounded.toml");
@@ -591,18 +609,22 @@ fn a_width_across_sockets_is_planned_as_it_lies_and_refused_where_the_box_lacks_
         1 => ("1x2".to_string(), 2, "all of one socket".to_string()),
         n => (format!("{n}x1"), n, format!("1 of each of {n} sockets")),
     };
-    let (text_widths, json_widths) = match count == max {
-        true => (format!("{count} ({lies})"), count.to_string()),
-        false => (format!("{count} ({lies}), {max}"), format!("{count},{max}")),
-    };
     let out = plan(&form, &[]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
-    assert!(text(&out.stdout).contains(&format!("\nCORES:       {text_widths}\n")), "{}", text(&out.stdout));
+    assert!(text(&out.stdout).contains(&format!("\nCORES:       {count} ({lies})\n")), "{}", text(&out.stdout));
     let out = plan(&form, &["--json"]);
-    let across = format!("\"widths\":[{json_widths}],\"across\":[{{\"cores\":{count},\"sockets\":{sockets}}}],");
+    let across = format!("\"widths\":[{count}],\"across\":[{{\"cores\":{count},\"sockets\":{sockets}}}],");
     assert!(text(&out.stdout).contains(&across), "{}", text(&out.stdout));
-    // A plain width is laid across nothing.
-    assert!(text(&plan("2", &["--json"]).stdout).contains("],\"across\":[],"));
+    // A plain width is laid across nothing, and it alone is run.
+    assert!(text(&plan("2", &["--json"]).stdout).contains("\"widths\":[2],\"across\":[],"));
+    // One the box cannot be is left out and said, and a line that names no
+    // other runs nothing.
+    let out = plan(&format!("2,{}", max + 1), &[]);
+    assert!(text(&out.stdout).contains("\nCORES:       2\n"), "{}", text(&out.stdout));
+    assert!(text(&out.stderr).contains(&format!("--cores: {} left out: A width is from 2 to the box's {max} CPUs\n", max + 1)), "{}", text(&out.stderr));
+    let out = plan(&(max + 1).to_string(), &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stdout));
+    assert!(text(&out.stderr).contains(&format!("no width of t fits this box's {max} CPUs")), "{}", text(&out.stderr));
     // One socket more than the box has.
     let out = plan(&format!("{}x1", sockets + 1), &[]);
     let shows = format!("this box shows {sockets} socket{}", if sockets == 1 { "" } else { "s" });
@@ -974,15 +996,15 @@ fn arm_json_is_one_document_on_stdout_alone_and_says_how_its_command_ended() {
         assert_eq!(out.status.code(), Some(code), "{command:?}: {}", text(&out.stderr));
         let words: Vec<String> = command.iter().map(|w| format!("\"{w}\"")).collect();
         let doc = format!(
-            "{{\"arm\":\"{}\",\"mode\":\"bpf\",\"command\":[{}],\"exit\":{exit},\"background\":[],\"ejected\":null,\"unloaded\":null,\"set_aside\":null,\"kernel_crash\":null,\"other_work_pct\":",
+            "{{\"arm\":\"{}\",\"mode\":\"bpf\",\"command\":[{}],\"exit\":{exit},\"background\":[],\"built\":[],\"ejected\":null,\"unloaded\":null,\"set_aside\":null,\"kernel_crash\":null,\"other_work_pct\":",
             kernel_arm(),
             words.join(",")
         );
         // What ran beside the command is the box's own: A share, and no
         // program where the case's PATH holds no sublimation to name one.
         let stdout = text(&out.stdout);
-        let beside = stdout.strip_prefix(&doc).and_then(|rest| rest.strip_suffix(",\"beside\":[],\"left\":null}\n"));
-        assert!(beside.is_some_and(|share| share.parse::<f64>().is_ok()), "{command:?}: {stdout}");
+        let beside = stdout.strip_prefix(&doc).and_then(|rest| rest.split_once(",\"beside\":[],\"left\":null,\"added\":["));
+        assert!(beside.is_some_and(|(share, _)| share.parse::<f64>().is_ok()) && stdout.ends_with("}\n"), "{command:?}: {stdout}");
         let said = text(&out.stderr);
         assert!(said.contains("prism arm v"), "{command:?}: the log is on stderr: {said}");
         let named = match command {
@@ -1021,7 +1043,7 @@ fn an_arm_names_a_program_that_spins_beside_its_command() {
     link(&path, "sublimation");
     let runtime = path.join("runtime");
     fs::create_dir_all(&runtime).expect("a runtime directory");
-    let _spins = Spinner::start(&path, "spins-for-arm", 2);
+    let _spins = Spinner::start(&path, "spins-for-arm");
     let arm = |more: &[&str]| {
         let out = prism_with(&path).args(["arm", "--no-lock"]).args(more).args(["/usr/bin/sleep", "0.5"]).env("XDG_RUNTIME_DIR", &runtime).output().expect("prism runs");
         drop_log(&out);
@@ -1034,9 +1056,9 @@ fn an_arm_names_a_program_that_spins_beside_its_command() {
     let at = lines.iter().position(|line| line.starts_with("OTHER WORK: ")).unwrap_or_else(|| panic!("{stdout}"));
     assert_eq!(lines[at - 1], "COMMAND: exited 0", "it is said as the command ends: {stdout}");
     let (all, spun) = beside(&lines[at]["OTHER WORK: ".len()..], "spins-for-arm");
-    assert!(spun >= 10.0 && all >= 10.0, "two of it spin beside a command that sleeps: {stdout}");
+    assert!(spun >= 10.0 && all >= 10.0, "it spins beside a command that sleeps: {stdout}");
     let doc = text(&arm(&["--json"]).stdout);
-    assert!(doc.contains(",\"kernel_crash\":null,\"other_work_pct\":") && doc.contains("{\"comm\":\"spins-for-arm\",\"cpu_pct\":") && doc.ends_with("}],\"left\":null}\n"), "{doc}");
+    assert!(doc.contains(",\"kernel_crash\":null,\"other_work_pct\":") && doc.contains("{\"comm\":\"spins-for-arm\",\"cpu_pct\":") && doc.contains("}],\"left\":null,\"added\":["), "{doc}");
 }
 
 /// An arm says what its command left behind as the command ends: What
@@ -1069,14 +1091,14 @@ fn an_arm_names_what_its_command_left_behind() {
     assert!(lines[..at].contains(&"[INFO]   COMMAND: exited 0".to_string()), "it is said as the command ends: {lines:#?}");
     listing_montauk(&path, began);
     let doc = text(&arm(&path, &["--json"]).stdout);
-    let left = ",\"left\":[{\"pid\":4242,\"name\":\"spins-for-left\",\"cmd\":\"/bin/sh /tmp/spins-for-left\",\"state\":\"R\",\"age_s\":12.5,\"under\":\"systemd\",\"below\":1}]}\n";
-    assert!(doc.ends_with(left), "{doc}");
+    let left = ",\"left\":[{\"pid\":4242,\"name\":\"spins-for-left\",\"cmd\":\"/bin/sh /tmp/spins-for-left\",\"state\":\"R\",\"age_s\":12.5,\"under\":\"systemd\",\"below\":1}],\"added\":[";
+    assert!(doc.contains(left), "{doc}");
     // A command that left nothing.
     listing_montauk(&path, "");
     assert!(said(&arm(&path, &[])).contains(&"[INFO]   LEFT BEHIND: none".to_string()));
     listing_montauk(&path, "");
     let doc = text(&arm(&path, &["--json"]).stdout);
-    assert!(doc.ends_with(",\"left\":[]}\n"), "{doc}");
+    assert!(doc.contains(",\"left\":[],\"added\":["), "{doc}");
     // A montauk that lists nothing, and a box without one.
     program(&path.join("montauk"), "#!/bin/sh\necho \"[18:47:49] [ERROR]  unrecognized argument '$1' (see --help)\" >&2; exit 2\n");
     let (old, none) = (arm(&path, &[]), arm(&path_dir("empty"), &[]));
@@ -1091,7 +1113,7 @@ fn an_arm_names_what_its_command_left_behind() {
         assert!(!lines.iter().any(|line| line.contains("LEFT BEHIND")), "{lines:#?}");
     }
     let doc = text(&arm(&path, &["--json"]).stdout);
-    assert!(doc.ends_with(",\"left\":null}\n"), "{doc}");
+    assert!(doc.contains(",\"left\":null,\"added\":["), "{doc}");
 }
 
 /// An arm's loads are up from before its command starts until after it ends,
@@ -1119,7 +1141,7 @@ fn an_arm_holds_its_loads_beside_its_command_and_fails_where_one_ends_first() {
         (out.status.code(), text(&out.stdout), text(&out.stderr))
     };
     let ended = |code: i32, load: &str, held: bool, exit: &str| {
-        format!("\"exit\":{{\"code\":{code},\"signal\":null,\"sent\":null}},\"background\":[{{\"load\":\"{load}\",\"held\":{held},\"exit\":{exit}}}],\"ejected\":null,")
+        format!("\"exit\":{{\"code\":{code},\"signal\":null,\"sent\":null}},\"background\":[{{\"load\":\"{load}\",\"held\":{held},\"exit\":{exit}}}],\"built\":[],\"ejected\":null,")
     };
 
     // The command ends once it has seen the load's process, whose words had
@@ -1197,6 +1219,11 @@ fn an_elevated_run_names_each_program_as_the_user_s_path_finds_it() {
     let log = text(&out.stdout);
     let elevating = log.lines().find(|l| l.contains("elevating: sudo ")).unwrap_or_else(|| panic!("{log}"));
     assert!(elevating.contains("--cmd cd /tmp && fake_cmd"), "{elevating}");
+    // So does an arm's that is a build of what the cells run.
+    let out = prism_on(&dir, &["bench", "workload", "-v", "--no-trace", "--arm", "a=FOO=1 fake_cmd --x && fake_cmd", "--arm=b=cd /tmp && fake_cmd"]);
+    let log = text(&out.stdout);
+    let elevating = log.lines().find(|l| l.contains("elevating: sudo ")).unwrap_or_else(|| panic!("{log}"));
+    assert!(elevating.ends_with(&format!("--arm a=FOO=1 {} --x && fake_cmd --arm=b=cd /tmp && fake_cmd", found("fake_cmd"))), "{elevating}");
     // An arm that records elevates as a bench does: Its command's program
     // as the file the user's PATH finds, the words after it the command's
     // own, and a running program's name as it was given.
@@ -1260,12 +1287,13 @@ fn options_listed() -> Vec<(String, bool)> {
 }
 
 /// A value each option that reads one takes.
-const VALUES: [(&str, &str); 20] = [
+const VALUES: [(&str, &str); 22] = [
     ("--after", "job"),
     ("--job", "job"),
     ("--mode", "bpf"),
     ("--scheduler", "eevdf"),
     ("--settle", "1"),
+    ("--freeze", "."),
     ("--background", "fake_cmd x"),
     ("--attach", "name"),
     ("--schedulers", "a"),
@@ -1279,6 +1307,7 @@ const VALUES: [(&str, &str); 20] = [
     ("--clean-cmd", "true"),
     ("--duration", "5"),
     ("--info", "k=v"),
+    ("--builds", "x"),
     ("--probes", "dsq"),
     ("--maps", "stats"),
 ];
@@ -1328,10 +1357,11 @@ fn an_elevated_run_names_its_program_past_each_option_s_value() {
         symlink("/usr/bin/true", &link).expect("a program on PATH");
     }
     let found = dir.join("fake_cmd").display().to_string();
-    let shapes: [(&[&str], &[&str]); 3] = [
+    let shapes: [(&[&str], &[&str]); 4] = [
         (&["load", "-v"], &["--after", "--job", "--mode", "--settle"]),
         (&["arm", "-v", "--trace"], &["--background", "--duration", "--info", "--probes", "--maps"]),
         (&["arm", "-v"], &["--scheduler"]),
+        (&["arm", "-v", "--scheduler", "eevdf"], &["--freeze", "--builds"]),
     ];
     let alone = ["--attach", "--schedulers", "--only", "--arm", "--cells", "--cores", "--iterations", "--rounds", "--cmd", "--clean-cmd"];
     for (shape, options) in shapes {

@@ -118,6 +118,32 @@ pub enum Output {
     File(File),
 }
 
+/// A file or folder laid over another for a child, which finds `from` at
+/// `at`'s path. No other process finds it there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Laid {
+    pub from: PathBuf,
+    pub at: PathBuf,
+    pub writes: Writes,
+}
+
+/// Where what a child writes to something laid for it goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Writes {
+    /// To `from` itself.
+    There,
+    /// Nowhere: The child only reads it, and a write is refused.
+    Nowhere,
+    /// To this folder, which tree::aside makes, with `from`, a folder, left
+    /// as it is.
+    Aside(PathBuf),
+}
+
+/// The two folders of what is written aside: What an overlay shows over the
+/// folder it stands for, and the one it works in.
+pub(crate) const WRITTEN: &str = "written";
+pub(crate) const WORK: &str = "work";
+
 pub struct Spawn {
     argv: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
@@ -140,12 +166,22 @@ pub struct Spawn {
     terminal: bool,
     /// The bytes of memory it is let lock.
     locked: Option<u64>,
+    /// What it finds laid over the box's own files.
+    laid: Vec<Laid>,
+    bare: bool,
 }
 
 /// The limit on the memory PRISM locks, soft then hard, in bytes, which a
 /// child starts under unless it is let lock more: u64::MAX is no limit.
 pub fn locked_limit() -> io::Result<(u64, u64)> {
     sys::locked_limit()
+}
+
+/// Say whether what PRISM starts from here on may leave a core file where a
+/// signal ends it, as far as PRISM's own hard limit allows one. Without one
+/// the kernel still hands the crash to what keeps the journal's record of it.
+pub fn core_files(kept: bool) -> io::Result<()> {
+    sys::core_files(kept)
 }
 
 /// What a child printed, and how it ended.
@@ -182,6 +218,8 @@ impl Spawn {
             unset: Vec::new(),
             terminal: false,
             locked: None,
+            laid: Vec::new(),
+            bare: false,
         }
     }
 
@@ -193,6 +231,14 @@ impl Spawn {
     /// Leave `key` out of the child's environment, though PRISM's holds it.
     pub fn env_remove(mut self, key: impl AsRef<OsStr>) -> Spawn {
         self.unset.push(key.as_ref().to_os_string());
+        self
+    }
+
+    /// Start it with no more of PRISM's environment than says where programs
+    /// are, who runs it and how it speaks: Nothing of the session PRISM was
+    /// started in, or of its caller's settings.
+    pub fn bare(mut self) -> Spawn {
+        self.bare = true;
         self
     }
 
@@ -287,6 +333,20 @@ impl Spawn {
         self
     }
 
+    /// Lay each of `laid` in turn for it and what it starts, one laid inside
+    /// another showing there. Where PRISM is not root that takes a user
+    /// namespace, in which its user is the one user there is: sudo and a
+    /// file's own capabilities give nothing there.
+    pub fn laid(mut self, laid: &[Laid]) -> Spawn {
+        if laid.is_empty() {
+            return self;
+        }
+        self.laid.extend_from_slice(laid);
+        // A folder laid over its own path is a mount, and git looks no
+        // further up than one for the repository the folder stands in.
+        self.env("GIT_DISCOVERY_ACROSS_FILESYSTEM", "1")
+    }
+
     /// Start it under the exit guard, in a process group and a cgroup of its
     /// own.
     pub fn start(self) -> io::Result<Child> {
@@ -359,6 +419,8 @@ impl Spawn {
             unset,
             terminal,
             locked,
+            laid,
+            bare,
         } = self;
         let Some(program) = argv.first() else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "an empty command"));
@@ -401,6 +463,7 @@ impl Spawn {
         for key in &unset {
             vars.remove(key);
         }
+        vars.retain(|key, _| !bare || key.to_str().is_some_and(|key| BARE.contains(&key) || key.starts_with("LC_")));
         let typed_sudo = carried.is_none() && user::is_root();
         for (key, value) in user.iter().flat_map(User::env) {
             if typed_sudo {
@@ -426,6 +489,9 @@ impl Spawn {
                 c_string(&pair)
             })
             .collect::<io::Result<Vec<_>>>()?;
+        // The folder PRISM stands in is the one under what is laid there, so
+        // a child that finds something laid goes to it again by its path.
+        let cwd = if laid.is_empty() { cwd } else { Some(cwd.map_or_else(std::env::current_dir, Ok)?) };
         let dir = cwd.as_deref().map(|dir| c_string(dir.as_os_str())).transpose()?;
         let handed = reads_ours && sys::holds_terminal();
         let stderr_path = match &stderr {
@@ -447,6 +513,7 @@ impl Spawn {
             }
             None => None,
         };
+        let view = (!laid.is_empty()).then(|| view(&laid)).transpose()?;
         let fd = |held: &Option<OwnedFd>| held.as_ref().map(AsRawFd::as_raw_fd);
         let start = sys::Start {
             tries: &files,
@@ -460,6 +527,7 @@ impl Spawn {
             keep: fd(&keep),
             cpus: cpus.as_deref(),
             terminal: handed,
+            view: view.as_ref(),
         };
         let begin = || {
             let (pid, process) = sys::start(&start)?;
@@ -501,6 +569,7 @@ impl Spawn {
             cgroup,
             record,
             left: Vec::new(),
+            used: None,
         })
     }
 }
@@ -510,6 +579,41 @@ impl Spawn {
 fn c_string(word: &OsStr) -> io::Result<CString> {
     CString::new(word.as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("{} holds a NUL", word.to_string_lossy())))
+}
+
+/// What a child started bare keeps of the environment, with every LC_ beside
+/// it.
+const BARE: [&str; 8] = ["PATH", "USER", "LOGNAME", "SHELL", "TERM", "TZ", "LANG", "LANGUAGE"];
+
+/// `laid` as the kernel takes it, with the user and the group a PRISM that
+/// is not root has to map to make a mount at all.
+fn view(laid: &[Laid]) -> io::Result<sys::View> {
+    let own = || -> io::Result<[CString; 2]> {
+        let mapped = |id: u32| c_string(OsStr::new(&format!("{id} {id} 1")));
+        Ok([mapped(sys::euid())?, mapped(sys::egid())?])
+    };
+    let each = |laid: &Laid| -> io::Result<sys::Mount> {
+        let how = match &laid.writes {
+            Writes::There => sys::How::Itself,
+            Writes::Nowhere => sys::How::Sealed,
+            Writes::Aside(folder) => sys::How::Overlay(overlay(&laid.from, folder)?),
+        };
+        Ok(sys::Mount { from: c_string(laid.from.as_os_str())?, at: c_string(laid.at.as_os_str())?, how })
+    };
+    Ok(sys::View { own: (!user::is_root()).then(own).transpose()?, laid: laid.iter().map(each).collect::<io::Result<_>>()? })
+}
+
+/// An overlay's options that show `from` with what is written kept in
+/// `aside`, by the names tree::aside gives its two folders. A user who is not
+/// root marks there what was removed by attributes of their own.
+fn overlay(from: &Path, aside: &Path) -> io::Result<CString> {
+    let mut options = b"userxattr".to_vec();
+    for (name, path) in [("lowerdir", from.to_path_buf()), ("upperdir", aside.join(WRITTEN)), ("workdir", aside.join(WORK))] {
+        options.extend_from_slice(format!(",{name}=").as_bytes());
+        // The kernel ends an option at a comma and a folder at a colon.
+        options.extend(path.as_os_str().as_bytes().iter().flat_map(|byte| if b",:\\".contains(byte) { vec![b'\\', *byte] } else { vec![*byte] }));
+    }
+    c_string(OsStr::from_bytes(&options))
 }
 
 /// The files a child's start tries for `program`, as execvp does: The
@@ -782,6 +886,8 @@ pub struct Child {
     /// The journal's record of it, where no undo of the guard's holds that.
     record: Option<journal::Entry>,
     left: Vec<Left>,
+    /// What its cgroup had taken of the CPUs as it was ended.
+    used: Option<Duration>,
 }
 
 impl Child {
@@ -905,6 +1011,13 @@ impl Child {
         self.cgroup.members()
     }
 
+    /// The CPU time it and whatever it started have taken, up to now, or to
+    /// its end once its stop or its wait has run: None where the kernel gives
+    /// none.
+    pub fn cpu(&self) -> Option<Duration> {
+        self.used.or_else(|| self.cgroup.cpu())
+    }
+
     /// The last `lines` lines of its stderr, when that went to a file.
     pub fn tail(&self, lines: usize) -> String {
         self.stderr_path.as_deref().map(|p| tail(p, lines)).unwrap_or_default()
@@ -965,6 +1078,7 @@ impl Child {
     fn release(&mut self) {
         let undo = self.cleanup.take().and_then(guard::take);
         self.held.end_rest();
+        self.used = self.cpu();
         self.left.extend(self.cgroup.end(&self.label));
         if std::mem::take(&mut self.terminal) {
             sys::take_terminal();

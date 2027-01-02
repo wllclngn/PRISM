@@ -101,7 +101,7 @@ fn the_guide_lists_the_folders_the_module_names() {
         .map(|rest| rest.split(['(', ':']).next().expect("a name"))
         .collect();
     let read = [
-        "TMP", "RUN", "OLD_TREES", "cache", "box_lock", "old_kept", "vm_kept", "vm_tmp", "montauk_clone", "loaded", "scheduler_lock", "user_run", "carried",
+        "TMP", "RUN", "OLD_TREES", "build_roots", "cache", "box_lock", "old_kept", "vm_kept", "vm_tmp", "montauk_clone", "loaded", "scheduler_lock", "user_run", "carried",
         "runtime", "journals", "workloads",
     ];
     assert_eq!(names, read.into_iter().collect::<BTreeSet<_>>());

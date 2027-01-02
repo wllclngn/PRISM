@@ -3,8 +3,8 @@ mod common;
 use std::collections::BTreeMap;
 
 use prism_bench::{
-    ArmResult, BUILD, Bench, Build, CellResult, Counted, Described, Draw, Held, Hist, Iteration, Load, Mapped, Meta, Offender, Outside, PairCount, Served, Tree,
-    Turn, Value, Verdict, busiest, captured, info_label, kept_families, most_disturbed, paired_table, pool_counted, prom, risen, still, text,
+    ArmResult, BUILD, Bench, Build, CellResult, Counted, Described, Draw, Held, Hist, Info, Iteration, Load, Mapped, Meta, Offender, Outside, PairCount, Served,
+    Tree, Turn, Value, Verdict, busiest, captured, info_label, kept_families, labels_on, most_disturbed, paired_table, pool_counted, prom, risen, still, text,
 };
 
 use common::{bench, one_cell};
@@ -340,8 +340,8 @@ fn each_arm_s_build_is_one_sample_of_the_prom_and_a_line_of_the_report() {
         cells: vec![CellResult { cell: "c".into(), iterations: vec![Iteration { readings: Some(readings(11.0)), ..Iteration::default() }], ..CellResult::default() }],
         ..ArmResult::default()
     };
-    let old_build = Build { binary: old.clone(), tree: Some(tree.clone()), version: None };
-    let new_build = Build { binary: new.clone(), tree: None, version: Some("sched 1.2.3".into()) };
+    let old_build = Build { binary: old.clone(), tree: Some(tree.clone()), ..Build::default() };
+    let new_build = Build { binary: new.clone(), version: Some("sched 1.2.3".into()), ..Build::default() };
     let mut arms = vec![ran("old", 2, Some(old_build.clone())), ran("new", 2, Some(new_build.clone())), ran("old", 4, Some(old_build)), ran("new", 4, Some(new_build))];
     arms.push(ArmResult { scheduler: "eevdf".into(), cores: 2, ..ArmResult::default() });
     arms.push(ArmResult { not_up: Some("exited 1".into()), ..ran("late", 2, Some(Build { binary: "e".repeat(64), ..Build::default() })) });
@@ -371,14 +371,21 @@ fn each_arm_s_build_is_one_sample_of_the_prom_and_a_line_of_the_report() {
         "{report}"
     );
     // A tree all committed, and one that stood on no commit.
-    let clean = Build { binary: old.clone(), tree: Some(Tree { dirty: false, ..tree.clone() }), version: Some("sched 1.2.3".into()) };
+    let clean = Build { binary: old.clone(), tree: Some(Tree { dirty: false, ..tree.clone() }), version: Some("sched 1.2.3".into()), info: Vec::new() };
     assert_eq!(clean.said(), "sched 1.2.3, binary aaaaaaaaaaaa, of the tree cccccccccccc at dddddddddddd");
     // The version stands between the digest and the tree on its row, and
     // what it holds is written as any label's value is.
     let quoted = Build { version: Some("sched \"1.2.3\"".into()), ..clean.clone() };
     let p = prom(&b, &meta(&cells), &[ran("old", 2, Some(quoted))], 0, 0);
     assert!(p.contains(&format!("binary=\"{old}\",version=\"sched \\\"1.2.3\\\"\",tree=\"{}\",commit=\"{}\",dirty=\"0\"}} 1", "c".repeat(64), "d".repeat(40))), "{p}");
-    let bare = Build { binary: old, tree: Some(Tree { commit: String::new(), ..tree }), version: None };
+    // The labels one arm alone was given stand after its own, and a commit
+    // among them in the place of the tree's.
+    let labels = [("commit", "v1.2.3"), ("note", "a \"b\"")].map(|(name, value)| (name.to_string(), value.to_string())).to_vec();
+    let labelled = Build { info: labels, ..clean.clone() };
+    assert_eq!(labelled.said(), "sched 1.2.3, binary aaaaaaaaaaaa, of the tree cccccccccccc at dddddddddddd, commit=v1.2.3, note=a \"b\"");
+    let p = prom(&b, &meta(&cells), &[ran("old", 2, Some(labelled))], 0, 0);
+    assert!(p.contains(&format!(",tree=\"{}\",dirty=\"0\",commit=\"v1.2.3\",note=\"a \\\"b\\\"\"}} 1", "c".repeat(64))), "{p}");
+    let bare = Build { binary: old, tree: Some(Tree { commit: String::new(), ..tree }), ..Build::default() };
     assert_eq!(bare.said(), "binary aaaaaaaaaaaa, of the tree cccccccccccc at no commit, with work not committed");
     let named = ran("bare", 2, Some(bare));
     let p = prom(&b, &meta(&cells), &[named], 0, 0);
@@ -658,7 +665,7 @@ label = "WAKES BY CPU"
 fn an_iteration_s_prom_keeps_what_its_recording_held_each_counter_by_its_label_and_each_series_served() {
     let b = the_bench();
     let cells: Vec<_> = b.cells.iter().collect();
-    assert_eq!(kept_families(&b), ["prism_t_counted", "prism_t_served", "prism_t_map"]);
+    assert_eq!(kept_families(&b), ["prism_t_counted", "prism_t_served", "prism_t_map", "prism_t_took_s", "prism_t_recorded_took_s"]);
     let plain = prom(&b, &meta(&cells), &arms(), 0, 0);
     assert!(!plain.contains("_counted") && !plain.contains("_served") && !plain.contains("_map"), "an iteration that kept nothing writes no such family:\n{plain}");
 
@@ -838,8 +845,16 @@ fn what_an_arm_read_of_its_scheduler_s_maps_is_a_row_a_field_and_a_gauge_a_stati
 
 #[test]
 fn an_info_word_is_a_label_prism_does_not_write_given_once() {
-    let given = vec![("version".to_string(), "1".to_string())];
-    assert_eq!(info_label("git_commit=ab=c", &given), Ok(("git_commit".into(), "ab=c".into())));
+    let label = |arm: Option<&str>, key: &str, value: &str| Info { arm: arm.map(String::from), key: key.into(), value: value.into() };
+    let given = vec![label(None, "version", "1"), label(Some("old"), "note", "2"), label(Some("old"), "version", "3")];
+    assert_eq!(info_label("git_commit=ab=c", &given), Ok(label(None, "git_commit", "ab=c")));
+    // One that opens with an arm's name is that arm's, where the run or
+    // another arm may have one of the same name.
+    assert_eq!(info_label("new:note=a:b=c", &given), Ok(label(Some("new"), "note", "a:b=c")));
+    assert_eq!(info_label("a:b:kernel=x", &given), Ok(label(Some("a:b"), "kernel", "x")));
+    assert_eq!(labels_on(&given, None), [("version".to_string(), "1".to_string())]);
+    assert_eq!(labels_on(&given, Some("old")), [("note".to_string(), "2".to_string()), ("version".to_string(), "3".to_string())]);
+    assert!(labels_on(&given, Some("new")).is_empty());
     for (word, says) in [
         ("version", "--info version: write KEY=VALUE"),
         ("1st=x", "--info '1st': a label name"),
@@ -852,6 +867,9 @@ fn an_info_word_is_a_label_prism_does_not_write_given_once() {
         ("version=2", "--info version: the label is given twice"),
         ("dirty=", "--info dirty: give it a value"),
         ("note=a\nb", "--info note: a value is one line"),
+        ("old:note=x", "--info old:note: the label is given twice"),
+        ("old:tree=x", "--info old:tree: PRISM writes that label itself"),
+        ("old:=x", "--info '': a label name"),
     ] {
         let e = info_label(word, &given).expect_err(word);
         assert!(e.starts_with(says), "{word:?}: {e}");
@@ -907,7 +925,7 @@ fn a_run_s_own_labels_stand_on_every_row_of_an_arm_and_on_nothing_else() {
     let rows: Vec<(String, String)> = [("kernel", "stock"), ("topology", "2x3x2")].map(|(k, v)| (k.into(), v.into())).into();
     let tree = Tree { digest: "c".repeat(64), commit: String::new(), dirty: false };
     let mut ran = arms();
-    ran[1].build = Some(Build { binary: "a".repeat(64), tree: Some(tree), version: None });
+    ran[1].build = Some(Build { binary: "a".repeat(64), tree: Some(tree), ..Build::default() });
     let p = prom(&b, &Meta { rows: &rows, ..meta(&cells) }, &ran, 0, 1_800_000_000);
     let lines: Vec<&str> = p.lines().collect();
     let has = |l: &str| assert!(lines.contains(&l), "no {l:?} in:\n{p}");
@@ -1368,6 +1386,28 @@ fn the_first_prom_alone_carries_each_recorded_draw() {
     assert_eq!(unrecorded, [&"prism_t_recorded{scheduler=\"scx_x\",cores=\"4\",cell=\"c\"} 0"], "a draw never recorded says only that");
     let second = prom(&b, &meta(&cells), &drawn_arms(), 1, 1_800_000_000);
     assert!(!second.contains("_recorded"), "a draw counts once:\n{second}");
+}
+
+/// How long a run and a recorded draw took stands on the prom of its own
+/// iteration where it held: A failed one's seconds say nothing of the next.
+#[test]
+fn a_prom_says_how_long_each_run_and_draw_that_held_took() {
+    let b = drawn_bench();
+    let cells: Vec<_> = b.cells.iter().collect();
+    let mut arms = drawn_arms();
+    for cell in arms.iter_mut().map(|arm| &mut arm.cells[0]) {
+        cell.draws[0].took = Some(19.5);
+        cell.iterations[0].took = Some(31.048);
+        cell.iterations.push(Iteration { failures: vec!["boom".into()], took: Some(600.25), ..Iteration::default() });
+    }
+    let said = |k: usize| prom(&b, &meta(&cells), &arms, k, 0).lines().filter(|l| l.contains("took_s{")).map(String::from).collect::<Vec<_>>();
+    let want = [
+        "prism_t_took_s{scheduler=\"eevdf\",cores=\"4\",cell=\"c\"} 31.048",
+        "prism_t_took_s{scheduler=\"scx_x\",cores=\"4\",cell=\"c\"} 31.048",
+        "prism_t_recorded_took_s{scheduler=\"eevdf\",cores=\"4\",cell=\"c\"} 19.5",
+    ];
+    assert_eq!(said(0), want, "montauk recorded no draw under the second arm");
+    assert!(said(1).is_empty(), "{:?}", said(1));
 }
 
 #[test]

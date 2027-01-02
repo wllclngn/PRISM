@@ -107,9 +107,10 @@ pub fn build(t: &Ticket, rig: &Rig, me: &User, keep_build: bool) -> Result<Built
         log::info(format!("scheduler {}: {}, {} BPF objects", s.label, made.kind, made.objects.len()));
         built.schedulers.push(made);
     }
+    let base = image::base_image(rig, me)?;
     for k in &built.kernels {
         for s in &built.schedulers {
-            let made = image::initramfs(k, s, &t.run.scratch_fs, rig, me)?;
+            let made = image::initramfs(&base, k, s, &t.run.scratch_fs, rig, me)?;
             log::info(format!("initramfs {} x {}: {}", k.label, s.label, made.0.display()));
             built.initrds.push(made);
         }

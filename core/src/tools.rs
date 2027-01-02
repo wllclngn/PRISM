@@ -9,7 +9,7 @@ use std::io;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use crate::child::Spawn;
+use crate::child::{Captured, Spawn};
 use crate::sys;
 use crate::user::User;
 
@@ -77,6 +77,15 @@ pub fn git<S: AsRef<OsStr>>(dir: &Path, words: &[S], me: &User) -> Spawn {
     let argv = [OsStr::new("git"), OsStr::new("-C"), dir.as_os_str()].into_iter().chain(words.iter().map(AsRef::as_ref));
     let spawn = Spawn::new(argv).as_user(me).env("GIT_TERMINAL_PROMPT", "0").env("GIT_OPTIONAL_LOCKS", "0");
     GIT_REDIRECT.into_iter().fold(spawn, Spawn::env_remove)
+}
+
+/// What git answered `what` with: What it printed, or why it gave no answer.
+pub fn answered(what: &str, out: io::Result<Captured>) -> Result<Vec<u8>, String> {
+    let out = out.map_err(|e| format!("git did not run: {e}"))?;
+    match out.ended.code {
+        Some(0) => Ok(out.stdout),
+        _ => Err(format!("git {what} {}: {}", out.ended, String::from_utf8_lossy(&out.stderr).trim())),
+    }
 }
 
 /// A file with no name, for what a program reads on its stdin: Made in the

@@ -294,6 +294,15 @@ fn an_axis_a_row_does_not_name_is_read_from_its_run_s_info() {
     for axis in ["scheduler", "backend", "version", "commit", "capture"] {
         assert_eq!(informed(rows.clone(), &Ask::by(axis)), rows, "{axis}");
     }
+    // What a run's _info does not name is read from the own sample of the
+    // row's arm: Its tree, and its version where the run was given none.
+    let arms = prom("arms.prom", "prism_arm{scheduler=\"s (old)\",binary=\"b\",version=\"1.0\",tree=\"t1\"} 1\nprism_arm{scheduler=\"s (new)\",binary=\"c\",version=\"1.1\",kernel=\"k\"} 1\nprism_t_info{kernel=\"7.3\"} 1");
+    let given = Row { version: "9".into(), ..row(&arms, &[("scheduler", "s (new)")], 3.0) };
+    let of_arms = vec![row(&arms, &[("scheduler", "s (old)")], 1.0), row(&arms, &[("scheduler", "s (new)")], 2.0), given, row(&arms, &[], 4.0)];
+    for (axis, want) in [("tree", [Some("t1"), None, None, None]), ("version", [Some("1.0"), Some("1.1"), None, None]), ("kernel", [Some("7.3"); 4])] {
+        let read = informed(of_arms.clone(), &Ask::by(axis));
+        assert_eq!(read.iter().map(|row| row.labels.get(axis).map(String::as_str)).collect::<Vec<_>>(), want, "{axis}");
+    }
     // Two runs a kernel apart are two groups of one cell, which takes no
     // other label of either run's _info.
     let c = compared(&by_kernel[..2], &Ask::by("kernel")).unwrap();

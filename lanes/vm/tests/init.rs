@@ -51,6 +51,33 @@ fn a_held_load_stands_still_while_every_other_thread_of_its_program_runs_on() {
     assert_eq!((number(&out, "HELD "), said(&out, "WHY "), said(&out, "END ")), (-1, "its program had no BPF object", "3"), "{out}");
 }
 
+/// sysrq_after_ms is waited out from the attach in one sleep, with nothing of
+/// the first process's running beside the scheduler, and no longer than the
+/// scheduler's program lives.
+#[test]
+fn a_stop_waits_for_its_time_after_the_attach_and_wakes_for_nothing_else() {
+    let dir = fixture("init-after");
+    let init = built(&dir);
+    let after = |ms: &str, ago: &str, lives: &str| {
+        let mut run = Command::new(&init);
+        run.args(["after", ms, ago, lives]);
+        let out = printed(run);
+        let number = |key: &str| said(&out, key).parse::<i64>().unwrap_or_else(|_| panic!("{key} is a number in:\n{out}"));
+        (number("SINCE "), number("SLEPT "))
+    };
+    let (since, slept) = after("300", "0", "60000");
+    assert!((300..1000).contains(&since) && slept <= 2, "{since} ms after the attach, in {slept} sleeps");
+    // What the phases ahead took is counted in it, all of it where they took
+    // longer.
+    let (since, slept) = after("300", "200", "60000");
+    assert!((300..1000).contains(&since) && slept <= 2, "{since} ms after the attach, in {slept} sleeps");
+    assert!((500..1500).contains(&after("300", "500", "60000").0));
+    assert!((0..500).contains(&after("0", "0", "60000").0), "at once");
+    // A program that ends by itself is waited for no longer. Its life began
+    // ahead of the attach, by as much as the box was busy.
+    assert!((0..30_000).contains(&after("30000", "0", "100").0));
+}
+
 /// montauk starts by the command line the image gives the first process, and
 /// is waited for by what the image says it prints once attached: The words
 /// are the ones this process wrote out itself before the image held them.

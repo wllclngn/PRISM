@@ -48,7 +48,7 @@ impl Manifest {
     /// to go by until one has loaded.
     pub fn of(bench: &Bench, arms: Vec<String>, completeness: &str) -> Manifest {
         let (completeness, captured) = report::captured(bench, completeness);
-        Manifest { bench: bench.name.clone(), arms, rounds: Vec::new(), kept: report::kept_families(bench).to_vec(), completeness, captured }
+        Manifest { bench: bench.name.clone(), arms, rounds: Vec::new(), kept: report::kept_families(bench), completeness, captured }
     }
 
     /// Take iteration `k` as a round, its arms by their places in the order

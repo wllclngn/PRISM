@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::{fixture, parsed, project};
-use prism_suite::file::{self, Found, Hold, Kept, Need, Step};
+use prism_suite::file::{self, Found, Hold, Kept, Need, Scratch, Step, Written};
 
 fn pair(name: &str, value: &str) -> (String, String) {
     (name.into(), value.into())
@@ -86,14 +86,14 @@ bench = "it loads the box for a minute"
             warn: vec![3],
             skip: vec![77, 78],
             hold: Hold::Hold,
-            scratch: true,
+            scratch: Scratch::Tmp,
             kept: None,
             env: vec![pair("RUST_BACKTRACE", "1")],
         }
     );
     assert_eq!(card.kept, Some(Kept::Held("it ends the desktop session".into())));
     assert_eq!((media.kept.as_ref(), media.limit), (Some(&Kept::Bench("it loads the box for a minute".into())), Duration::from_secs(90)));
-    assert_eq!((card.hold, card.scratch), (Hold::None, false), "a step that says neither is light and takes no folder");
+    assert_eq!((card.hold, card.scratch), (Hold::None, Scratch::None), "a step that says neither is light and takes no folder");
 }
 
 #[test]
@@ -102,6 +102,7 @@ fn a_path_is_the_projects_own_unless_it_opens_with_the_home_or_names_the_folder_
         "vector",
         r#"
 project = "vector"
+freeze = [".", "{beside}/montauk", "~/notes"]
 env = { CACHE = "~/.cache/vector", HERE = "build" }
 [[step]]
 name = "suite"
@@ -111,6 +112,7 @@ needs = { paths = ["~/models", "{beside}/serpent", "/dev/shm", "fixtures"], prog
 "#,
     );
     assert_eq!(read.faults, Vec::<String>::new());
+    assert_eq!(read.project.freeze, ["/work/vector/.", "/work/montauk", "/home/u/notes"].map(PathBuf::from));
     assert_eq!(read.project.env, [pair("CACHE", "/home/u/.cache/vector"), pair("HERE", "build")]);
     let step = &read.project.steps[0];
     assert_eq!(step.run, ["/home/u/bin/run", "-DROOT=/work/montauk/build", "/work/serpent/tests/guest.toml", "a~/b", "/home/u"]);
@@ -182,7 +184,7 @@ needs = ["cargo"]
     assert_eq!(
         read.faults,
         [
-            "the file: include is no word of a suite's: Its words are project, env and step".to_string(),
+            "the file: include is no word of a suite's: Its words are project, freeze, env, writes and step".to_string(),
             format!("project = \"a project\": {label}"),
             "the file: env holds \"1X\", which is no variable's name".into(),
             "the file: env N = 3: Write it as a string".into(),
@@ -197,7 +199,7 @@ needs = ["cargo"]
             format!("step build: warn = [0]: {codes}"),
             format!("step build: skip = \"77\": {codes}"),
             "step build: box = \"held\": Write it as \"hold\", where PRISM holds the box for the step, or \"wait\", where the step's command takes the box itself".into(),
-            "step build: scratch = \"yes\": Write it as true or false".into(),
+            "step build: scratch = \"yes\": Write it as true, for a TMPDIR that goes with the step, or \"all\", where all it writes does".into(),
             "step build: run names no program: Its first word is empty".into(),
             "step build: limit is not given: The time the step gets, such as limit = \"30m\"".into(),
             "step build: after holds an empty word".into(),
@@ -219,6 +221,75 @@ needs = ["cargo"]
     );
     assert_eq!(read.project.name, "demiurge", "a name that is none falls back to the folder's");
     assert_eq!(read.project.steps.len(), 5, "a step with a fault is still among the steps");
+}
+
+/// What a project writes outside its tree stands in a folder projects build
+/// in, with the step of its own file that makes it again or the word that none
+/// does.
+#[test]
+fn what_a_project_writes_outside_its_tree_is_declared_with_the_step_that_makes_it_again() {
+    let read = |writes: &str| parsed("x", &format!("project = \"x\"\nwrites = {writes}\n[[step]]\nname = \"build\"\nrun = [\"true\"]\nlimit = \"1m\"\n"));
+    let good = read(r#"{ "/tmp/x-build" = "build", "~/.cache/x/notes-*" = false, "/var/tmp/x" = "build" }"#);
+    assert_eq!(good.faults, Vec::<String>::new());
+    let written = |path: &str, by: Option<&str>| Written { path: path.into(), by: by.map(String::from) };
+    let mut writes = good.project.writes;
+    writes.sort_by(|a, b| a.path.cmp(&b.path));
+    assert_eq!(writes, [written("/home/u/.cache/x/notes-*", None), written("/tmp/x-build", Some("build")), written("/var/tmp/x", Some("build"))]);
+
+    let step = "Write it as the step of this file that makes it again, or false where none does";
+    let elsewhere = "is no path under /tmp, /var/tmp or ~/.cache: What a project writes anywhere else is its tree's, an install or its user's settings";
+    for (writes, fault) in [
+        (r#"["/tmp/x"]"#, "the file: writes = [\"/tmp/x\"]: Write it as a table of paths, such as { \"/tmp/NAME-build\" = \"build\" }".to_string()),
+        (r#"{ "/tmp/x" = "biuld" }"#, format!("writes: /tmp/x = \"biuld\": {step}")),
+        (r#"{ "/tmp/x" = true }"#, format!("writes: /tmp/x = true: {step}")),
+        (r#"{ "~/.config/x" = false }"#, format!("writes: ~/.config/x {elsewhere}")),
+        (r#"{ "build" = "build" }"#, format!("writes: build {elsewhere}")),
+        (r#"{ "/tmp/x/../../usr/local" = false }"#, format!("writes: /tmp/x/../../usr/local {elsewhere}")),
+        (r#"{ "/tmp" = false }"#, format!("writes: /tmp {elsewhere}")),
+        (r#"{ "~/.cache/*" = false }"#, format!("writes: ~/.cache/* {elsewhere}")),
+        (r#"{ "/tmp/x-*/build" = "build" }"#, "writes: /tmp/x-*/build holds a * that is not its end: One at the end stands for every path that opens so".into()),
+        (r#"{ "/tmp/prism/x" = "build" }"#, "writes: /tmp/prism/x takes in /tmp/prism, which is PRISM's own".into()),
+        (r#"{ "~/.cache/pri*" = false }"#, "writes: ~/.cache/pri* takes in /home/u/.cache/prism, which is PRISM's own".into()),
+    ] {
+        let bad = read(writes);
+        assert_eq!((bad.faults, bad.project.writes), (vec![fault], Vec::new()), "{writes}");
+    }
+}
+
+/// A path that ends with * is each one there that opens so, and any other is
+/// itself, there or not.
+#[test]
+fn a_path_that_ends_with_a_star_stands_for_each_that_opens_so() {
+    let dir = fixture("matched");
+    for name in ["x-build", "x-notes", "y-build"] {
+        fs::create_dir(dir.join(name)).unwrap();
+    }
+    let matched = |name: &str| {
+        let mut found = file::matched(&dir.join(name));
+        found.sort();
+        found
+    };
+    assert_eq!(matched("x-*"), ["x-build", "x-notes"].map(|name| dir.join(name)));
+    assert_eq!(matched("*"), ["x-build", "x-notes", "y-build"].map(|name| dir.join(name)));
+    assert_eq!((matched("z-*"), matched("gone/*")), (Vec::new(), Vec::new()));
+    assert_eq!(matched("gone"), [dir.join("gone")]);
+    let under = |path: &str, other: &str| file::falls_under(Path::new(path), Path::new(other));
+    assert!(under("/tmp/x-build/a", "/tmp/x-build") && under("/tmp/x-build/a", "/tmp/x-*") && under("/tmp/x-b*", "/tmp/x-*") && under("/tmp/x/*", "/tmp/x"));
+    assert!(!under("/tmp/x-builder", "/tmp/x-build") && !under("/tmp/x*", "/tmp/x") && !under("/tmp/y", "/tmp/x-*"));
+}
+
+/// A step whose writes are all scratch has nothing of its caller's, so what
+/// uses the caller's home or session is refused beside it, and so is a home
+/// of the file's own.
+#[test]
+fn a_step_whose_writes_are_all_scratch_takes_nothing_that_is_its_callers() {
+    let read = |more: &str| parsed("x", &format!("project = \"x\"\n[[step]]\nname = \"a\"\nrun = [\"true\"]\nlimit = \"1s\"\nscratch = \"all\"\n{more}"));
+    let plain = read("box = \"hold\"\nenv = { EDITOR = \"ed\" }");
+    assert_eq!((plain.faults, plain.project.steps[0].scratch), (Vec::new(), Scratch::All));
+    let closes = |what: &str| format!("step a: scratch = \"all\" closes its caller's home and session to the step, and {what} is for one that uses them");
+    assert_eq!(read("box = \"wait\"").faults, [closes("box = \"wait\"")]);
+    assert_eq!(read("needs = { pipewire = true, guests = [\"guest.toml\"] }").faults, [closes("a need of pipewire"), closes("a need of a guest")]);
+    assert_eq!(read("env = { TMPDIR = \"/tmp\", HOME = \"/tmp\" }").faults, ["HOME", "TMPDIR"].map(|name| format!("step a: env sets {name}, which scratch hands the step itself")));
 }
 
 /// What is nearly a word is refused as what is none: One of blanks alone, one

@@ -5,9 +5,11 @@
 //! is its whole answer, and a step that fails stops only what named it.
 #![forbid(unsafe_code)]
 
+pub mod against;
 pub mod file;
 pub mod graph;
 pub mod needs;
 pub mod report;
 pub mod run;
+pub mod scratch;
 pub mod trace;

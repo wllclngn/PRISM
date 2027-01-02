@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use prism_capture::files::{self, Files};
 use prism_capture::{Recorder, Recording};
-use prism_core::log;
+use prism_core::{log, paths};
 use prism_core::tools::{self, SUBLIMATION};
 use prism_core::user::User;
 use prism_suite::graph::Suite;
@@ -50,9 +50,10 @@ impl Tracer {
     }
 
     /// Run the step at `at`, which starts in `root`, by `run`, handed what to
-    /// start it through. A step montauk could not record runs all the same,
-    /// and is said to be untraced.
-    pub fn over(&self, at: usize, root: &Path, run: impl FnOnce(Option<&Path>) -> Ran) -> Ran {
+    /// start it through. What it writes under `goes` goes with it, and is no
+    /// file another step finds. A step montauk could not record runs all the
+    /// same, and is said to be untraced.
+    pub fn over(&self, at: usize, root: &Path, goes: &[PathBuf], run: impl FnOnce(Option<&Path>) -> Ran) -> Ran {
         // As long as a process's name can be, and no other's.
         let name = format!("ps{}x{at}", std::process::id());
         let (link, dir) = (self.folder.join(&name), self.folder.join(format!("{name}.recording")));
@@ -69,8 +70,13 @@ impl Tracer {
                 let ran = run(Some(&link));
                 let ended = recording.stop(Duration::ZERO);
                 // What it could not write out it says by its exit alone.
+                let stays = |file: &String| !goes.iter().any(|folder| Path::new(file).starts_with(folder));
                 let seen = match ended.code {
-                    Some(0) => files::touched(&self.montauk, &events, &root.to_string_lossy()),
+                    Some(0) => files::touched(&self.montauk, &events, &root.to_string_lossy()).map(|mut files| {
+                        files.written.retain(stays);
+                        files.removed.retain(stays);
+                        files
+                    }),
                     _ => Err(format!("montauk {ended} on its stop, so its recording is not whole")),
                 };
                 (ran, seen)
@@ -111,7 +117,9 @@ impl Tracer {
         };
         let (reads, both) = (shared(&touched)?, shared(&wrote)?);
         let traced: BTreeMap<usize, &BTreeSet<String>> = steps.iter().zip(&touches).map(|((at, _), files)| (*at, files)).collect();
-        let found = trace::findings(suite, &traced, &reads, &both);
+        let mut found = trace::findings(suite, &traced, &reads, &both);
+        let (roots, own) = (paths::build_roots(&self.me.home), [paths::cache(&self.me.home), PathBuf::from(paths::TMP)]);
+        found.extend(steps.iter().flat_map(|(at, files)| trace::undeclared(suite, *at, &files.written, &roots, &own)));
         for finding in &found {
             match finding.missing() {
                 true => log::warn(finding.said(suite)),
@@ -153,6 +161,9 @@ fn told(finding: &Finding, suite: &Suite) -> Json {
             ("folder", Json::str(folder)),
             ("files", list(files)),
         ]),
+        Finding::Undeclared { step, at, files } => {
+            Json::obj([("kind", Json::str("undeclared")), ("step", Json::str(suite.name(*step))), ("at", Json::str(at)), ("files", list(files))])
+        }
         Finding::Unused { step, lean } => Json::obj([("kind", Json::str("unused")), ("step", Json::str(suite.name(*step))), ("after", Json::str(suite.name(*lean)))]),
     }
 }
